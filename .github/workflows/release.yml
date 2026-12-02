@@ -1,0 +1,91 @@
+name: Release macOS DMG (arm64 + Universal)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.0.0)"
+        required: true
+        default: "1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          if [[ -n "${{ github.event.inputs.version }}" ]]; then
+            VER="${{ github.event.inputs.version }}"
+            TAG="v${VER}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            VER="${TAG#v}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Optional Developer ID certificate import
+        if: ${{ secrets.DEVELOPER_ID_CERT_BASE64 != '' }}
+        env:
+          CERT_BASE64: ${{ secrets.DEVELOPER_ID_CERT_BASE64 }}
+          CERT_PASS: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/oclix-signing.keychain-db"
+          security create-keychain -p "oclix-temp" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "oclix-temp" "$KEYCHAIN"
+          echo "$CERT_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -P "$CERT_PASS" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security list-keychain -d user -s "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "oclix-temp" "$KEYCHAIN"
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Build Apple Silicon native DMG (arm64)
+        env:
+          OCLIX_SIGN_IDENTITY: ${{ secrets.DEVELOPER_ID_IDENTITY || '-' }}
+        run: bash scripts/build_app.sh --arch arm64 --version "${{ steps.meta.outputs.version }}"
+
+      - name: Build Universal DMG (arm64 + x86_64)
+        env:
+          OCLIX_SIGN_IDENTITY: ${{ secrets.DEVELOPER_ID_IDENTITY || '-' }}
+        run: bash scripts/build_app.sh --arch universal --version "${{ steps.meta.outputs.version }}"
+
+      - name: Optional Apple Notarization
+        if: ${{ secrets.APPLE_ID != '' && secrets.APPLE_APP_PASSWORD != '' && secrets.APPLE_TEAM_ID != '' }}
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          for dmg in dist/Oclix-*.dmg; do
+            xcrun notarytool submit "$dmg" \
+              --apple-id "$APPLE_ID" \
+              --password "$APPLE_APP_PASSWORD" \
+              --team-id "$APPLE_TEAM_ID" \
+              --wait
+            xcrun stapler staple "$dmg"
+          done
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Oclix ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/Oclix-${{ steps.meta.outputs.version }}-arm64.dmg
+            dist/Oclix-${{ steps.meta.outputs.version }}-arm64.dmg.sha256
+            dist/Oclix-${{ steps.meta.outputs.version }}-universal.dmg
+            dist/Oclix-${{ steps.meta.outputs.version }}-universal.dmg.sha256

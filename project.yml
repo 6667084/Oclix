@@ -1,0 +1,97 @@
+name: Oclix
+options:
+  bundleIdPrefix: io.github.6667084
+  deploymentTarget:
+    macOS: "15.0"
+  xcodeVersion: "16.0"
+  defaultConfig: Release
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MACOSX_DEPLOYMENT_TARGET: "15.0"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ARCHS: "arm64 x86_64"
+    ONLY_ACTIVE_ARCH: NO
+    CODE_SIGN_IDENTITY: "-"
+    CODE_SIGNING_REQUIRED: NO
+
+targets:
+  OclixCore:
+    type: framework.static
+    platform: macOS
+    sources:
+      - path: Sources/OclixCore
+    settings:
+      base:
+        APPLICATION_EXTENSION_API_ONLY: YES
+
+  OclixFinderSync:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: Sources/OclixFinderSync
+    info:
+      path: Resources/FinderSync-Info.plist
+    entitlements:
+      path: Resources/FinderSync.entitlements
+    dependencies:
+      - target: OclixCore
+      - sdk: FinderSync.framework
+      - sdk: AppKit.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.6667084.oclix.FinderSync
+        APPLICATION_EXTENSION_API_ONLY: YES
+
+  OclixCLI:
+    type: tool
+    platform: macOS
+    sources:
+      - path: Sources/OclixCLI
+    dependencies:
+      - target: OclixCore
+      - sdk: AppKit.framework
+      - sdk: Vision.framework
+      - sdk: PDFKit.framework
+    settings:
+      base:
+        PRODUCT_NAME: oclix-cli
+
+  Oclix:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources/OclixApp
+      - path: Resources/Assets/AppIcon.icns
+        buildPhase: resources
+      - path: Resources/Templates
+        type: folder
+        buildPhase: resources
+    info:
+      path: Resources/Info.plist
+    entitlements:
+      path: Resources/Oclix.entitlements
+    dependencies:
+      - target: OclixCore
+      - target: OclixFinderSync
+        embed: true
+      - target: OclixCLI
+        embed: false
+      - sdk: AppKit.framework
+      - sdk: SwiftUI.framework
+      - sdk: Vision.framework
+      - sdk: Translation.framework
+      - sdk: ScreenCaptureKit.framework
+      - sdk: NaturalLanguage.framework
+      - sdk: AVFoundation.framework
+      - sdk: Carbon.framework
+      - sdk: PDFKit.framework
+      - sdk: CoreServices.framework
+      - sdk: ServiceManagement.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.6667084.oclix
+        PRODUCT_NAME: Oclix
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

@@ -1,0 +1,50 @@
+import Foundation
+
+public enum OclixURLCommand: Sendable {
+    case captureOCR
+    case captureTranslate
+    case unifiedCapture
+    case clipboardOCR
+    case selectionTranslate
+    case translateText(String)
+    case toggleHover
+    case openSettings
+    case openHistory
+    case openPermissions
+}
+
+public enum URLSchemeHandler {
+    /// Parses `oclix://...` automation URLs used by CLI, Shortcuts, Raycast, and Alfred.
+    public static func parse(_ url: URL) -> OclixURLCommand? {
+        guard url.scheme?.lowercased() == "oclix" else { return nil }
+        let host = (url.host ?? "").lowercased()
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let queryText = components?.queryItems?.first(where: { $0.name == "text" })?.value
+
+        switch host {
+        case "ocr", "capture-ocr":
+            return .captureOCR
+        case "translate", "capture-translate":
+            if let text = queryText, !text.isEmpty {
+                return .translateText(text)
+            }
+            return .captureTranslate
+        case "capture", "unified":
+            return .unifiedCapture
+        case "clipboard", "clipboard-ocr":
+            return .clipboardOCR
+        case "selection", "selection-translate":
+            return .selectionTranslate
+        case "hover-toggle":
+            return .toggleHover
+        case "settings", "preferences":
+            return .openSettings
+        case "history", "dashboard", "vocab":
+            return .openHistory
+        case "permissions", "doctor":
+            return .openPermissions
+        default:
+            return nil
+        }
+    }
+}

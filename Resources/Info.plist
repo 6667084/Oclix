@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>zh-Hans</string>
+    <key>CFBundleDisplayName</key>
+    <string>Oclix</string>
+    <key>CFBundleExecutable</key>
+    <string>Oclix</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>io.github.6667084.oclix</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>zh-Hans</string>
+        <string>en</string>
+    </array>
+    <key>CFBundleName</key>
+    <string>Oclix</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.productivity</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright © 2026 Oclix Contributors (6667084). Apache-2.0 License.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Oclix 需要屏幕录制权限以进行截图框选、离线 OCR 文字识别与悬停识图翻译。所有本地识别均在您的 Mac 上离线完成。</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Oclix 需要发送系统事件以在访达中新建文件后自动进入重命名，或按需在终端运行您配置的自定义动作。</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key>
+            <string>Editor</string>
+            <key>CFBundleURLName</key>
+            <string>io.github.6667084.oclix.url</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>oclix</string>
+            </array>
+        </dict>
+    </array>
+</dict>
+</plist>

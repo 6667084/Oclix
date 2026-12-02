@@ -1,0 +1,25 @@
+# Build artifacts
+.build/
+.swiftpm/
+build/
+dist/
+DerivedData/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+*.dmg
+*.zip
+*.dSYM
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon?
+._*
+
+# Local secrets / signing
+*.p12
+*.mobileprovision
+*.provisionprofile
+.env
+.env.*
