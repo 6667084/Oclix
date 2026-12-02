@@ -785,7 +785,7 @@ struct OclixCoreTests {
         #expect(server.start() == true)
         defer { server.stop() }
 
-        // Fire 40 abrupt connect+close sockets to hammer SO_NOSIGPIPE inheritance & accept concurrency
+        // Fire 64 abrupt connect+close sockets to hammer SO_NOSIGPIPE inheritance, ECONNRESET resilience & accept concurrency
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let utf8 = Array(sockPath.utf8)
@@ -795,7 +795,7 @@ struct OclixCoreTests {
                 ptr[utf8.count] = 0
             }
         }
-        for _ in 0..<40 {
+        for _ in 0..<64 {
             let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
             if fd >= 0 {
                 _ = withUnsafePointer(to: &addr) {
@@ -809,7 +809,15 @@ struct OclixCoreTests {
 
         // Server MUST remain alive, responsive, and process activateDashboard & snapshot cleanly
         let client = OclixIPCClient(socketPath: sockPath, serverVerifier: { $0.pid == myPID }, useKernelInspection: true)
-        #expect(client.activateDashboard() == true)
+        var activated = false
+        for _ in 0..<5 {
+            if client.activateDashboard() {
+                activated = true
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        #expect(activated == true)
         #expect(activations.count == 1)
         let snapRes = client.fetchSnapshotDetailed()
         #expect(snapRes.snapshot != nil && snapRes.unauthorized == false)

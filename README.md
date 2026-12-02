@@ -85,7 +85,7 @@ macOS 日常高频工作流里，我们常常要同时安装 3～4 个菜单栏�
 打开 `.dmg` 后将 **Oclix.app** 拖入「应用程序」文件夹即可。验证下载完整性：
 
 ```bash
-shasum -a 256 -c Oclix-1.2.0-arm64.dmg.sha256
+shasum -a 256 -c Oclix-1.2.1-arm64.dmg.sha256
 ```
 
 > **关于开源免签版本的首次打开提示**：  
@@ -163,10 +163,10 @@ cd Oclix
 swift test
 
 # 构建 Apple Silicon 原生版 .app 与 .dmg
-bash scripts/build_app.sh --arch arm64 --version 1.2.0
+bash scripts/build_app.sh --arch arm64 --version 1.2.1
 
 # 构建 Universal (arm64 + x86_64) 通用版 .app 与 .dmg
-bash scripts/build_app.sh --arch universal --version 1.2.0
+bash scripts/build_app.sh --arch universal --version 1.2.1
 ```
 
 如需在 Xcode 中打开工程，可使用仓库内置的 `project.yml` 执行 `xcodegen generate`（采用只读引用 `INFOPLIST_FILE` 与 `CODE_SIGN_ENTITLEMENTS`，不会覆盖仓库配置文件，并自动内置签名 CLI）。

@@ -859,7 +859,7 @@ public final class OclixIPCServer: @unchecked Sendable {
         var st = stat()
         let inode: (dev: dev_t, ino: ino_t)? = (lstat(socketPath, &st) == 0) ? (st.st_dev, st.st_ino) : nil
 
-        guard Darwin.listen(fd, 32) == 0 else {
+        guard Darwin.listen(fd, 128) == 0 else {
             let errMsg = String(cString: strerror(errno))
             Darwin.close(fd)
             unlink(socketPath)
@@ -931,7 +931,7 @@ public final class OclixIPCServer: @unchecked Sendable {
                 if err == EAGAIN || err == EWOULDBLOCK {
                     return
                 }
-                if err == EINTR || err == ECONNABORTED {
+                if err == EINTR || err == ECONNABORTED || err == ECONNRESET || err == EPROTO {
                     continue
                 }
                 if err == EMFILE || err == ENFILE || err == ENOBUFS || err == ENOMEM {

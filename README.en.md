@@ -69,7 +69,7 @@ Download from [GitHub Releases](https://github.com/6667084/Oclix/releases):
 
 Verify checksum:
 ```bash
-shasum -a 256 -c Oclix-1.2.0-arm64.dmg.sha256
+shasum -a 256 -c Oclix-1.2.1-arm64.dmg.sha256
 ```
 
 If opening an ad-hoc signed community release for the first time, clear the quarantine flag once:
@@ -95,8 +95,8 @@ git clone https://github.com/6667084/Oclix.git
 cd Oclix
 
 swift test
-bash scripts/build_app.sh --arch arm64 --version 1.2.0
-bash scripts/build_app.sh --arch universal --version 1.2.0
+bash scripts/build_app.sh --arch arm64 --version 1.2.1
+bash scripts/build_app.sh --arch universal --version 1.2.1
 ```
 
 ---
