@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import OclixCore
+import QuartzCore
 import SwiftUI
 
 public enum CaptureMode: Sendable {
@@ -23,6 +24,7 @@ public enum CaptureFinalAction: Sendable {
 public final class CaptureOverlayController {
     private var panels: [OverlayPanel] = []
     private var toolbarPanel: NSPanel?
+    private var toolbarState = CaptureToolbarState()
     private var frozenFrames: [CGDirectDisplayID: CapturedDisplayFrame] = [:]
     private var currentMode: CaptureMode = .unifiedToolbar
     private var currentLanguage: AppLanguage = .system
@@ -31,10 +33,11 @@ public final class CaptureOverlayController {
     private var onComplete: ((CaptureFinalAction) -> Void)?
     private var activeSelectionScreen: NSScreen?
     private var activeSelectionGlobalRect: CGRect = .zero
-    private var activeTool: AnnotationTool = .none
     private var annotations: [AnnotationElement] = []
     private weak var activeCanvasView: CaptureSelectionCanvasView?
     private var keyMonitor: Any?
+    private var screenParamsObserver: NSObjectProtocol?
+    private var previouslyActiveApp: NSRunningApplication?
 
     // Session lifecycle isolation prevents overlapping captures & leaked monitors
     private var activeSessionID = UUID()
@@ -44,6 +47,10 @@ public final class CaptureOverlayController {
 
     public init() {}
 
+    deinit {
+        // Explicit cleanup is performed via dismiss() on MainActor
+    }
+
     public func beginCapture(
         mode: CaptureMode,
         freezeScreen: Bool,
@@ -52,7 +59,7 @@ public final class CaptureOverlayController {
         enableTranslate: Bool = true,
         completion: @escaping (CaptureFinalAction) -> Void
     ) {
-        dismiss()
+        dismiss(restorePreviousApp: false)
         let sessionID = UUID()
         self.activeSessionID = sessionID
         self.currentMode = mode
@@ -61,7 +68,9 @@ public final class CaptureOverlayController {
         self.enableTranslateButton = enableTranslate
         self.onComplete = completion
         self.annotations = []
-        self.activeTool = .none
+        self.toolbarState = CaptureToolbarState()
+        let front = NSWorkspace.shared.frontmostApplication
+        self.previouslyActiveApp = (front?.bundleIdentifier != Bundle.main.bundleIdentifier) ? front : nil
 
         pendingCaptureTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -76,15 +85,17 @@ public final class CaptureOverlayController {
                 self.frozenFrames = captured
                 self.pendingCaptureTask = nil
                 self.presentOverlayPanels(sessionID: sessionID)
+            } catch is CancellationError {
+                return
             } catch {
                 guard !Task.isCancelled, self.activeSessionID == sessionID else { return }
                 self.pendingCaptureTask = nil
-                self.finish(with: .cancelled, expectedSessionID: sessionID)
+                self.finish(with: .failed(error.localizedDescription), expectedSessionID: sessionID)
             }
         }
     }
 
-    public func dismiss() {
+    public func dismiss(restorePreviousApp: Bool = false) {
         activeSessionID = UUID()
         pendingCaptureTask?.cancel()
         pendingCaptureTask = nil
@@ -92,6 +103,10 @@ public final class CaptureOverlayController {
         if let monitor = keyMonitor {
             NSEvent.removeMonitor(monitor)
             keyMonitor = nil
+        }
+        if let obs = screenParamsObserver {
+            NotificationCenter.default.removeObserver(obs)
+            screenParamsObserver = nil
         }
         toolbarPanel?.orderOut(nil)
         toolbarPanel = nil
@@ -104,8 +119,26 @@ public final class CaptureOverlayController {
         activeSelectionGlobalRect = .zero
         activeCanvasView = nil
         annotations = []
-        activeTool = .none
+        toolbarState.activeTool = .none
+        toolbarState.canUndo = false
         NSCursor.arrow.set()
+
+        let appToRestore = previouslyActiveApp
+        previouslyActiveApp = nil
+        if restorePreviousApp, let appToRestore, !appToRestore.isTerminated {
+            appToRestore.activate()
+        }
+    }
+
+    private func hintTextForCurrentMode() -> String {
+        switch currentMode {
+        case .directOCR:
+            return L10n.tr("capture.hint.ocr", language: currentLanguage)
+        case .directTranslate:
+            return L10n.tr("capture.hint.translate", language: currentLanguage)
+        case .unifiedToolbar:
+            return L10n.tr("capture.hint", language: currentLanguage)
+        }
     }
 
     private func presentOverlayPanels(sessionID: UUID) {
@@ -113,6 +146,22 @@ public final class CaptureOverlayController {
             NSEvent.removeMonitor(monitor)
             keyMonitor = nil
         }
+        if let obs = screenParamsObserver {
+            NotificationCenter.default.removeObserver(obs)
+            screenParamsObserver = nil
+        }
+
+        screenParamsObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.finish(with: .cancelled, expectedSessionID: sessionID)
+            }
+        }
+
+        let hint = hintTextForCurrentMode()
 
         for screen in NSScreen.screens {
             guard let displayID = screen.oclixDisplayID else { continue }
@@ -136,12 +185,11 @@ public final class CaptureOverlayController {
                 frame: NSRect(origin: .zero, size: screen.frame.size),
                 screen: screen,
                 frozenImage: frozen?.image,
-                hintText: L10n.tr("capture.hint", language: currentLanguage)
+                hintText: hint
             )
 
             canvas.onNewSelectionStarted = { [weak self, weak canvas] in
                 guard let self, self.activeSessionID == sessionID else { return }
-                // Single source of truth: hide toolbar and reset selection/tool/annotations across all canvases
                 self.clearActiveSelectionState(exceptCanvas: canvas)
             }
 
@@ -159,7 +207,7 @@ public final class CaptureOverlayController {
             canvas.onAnnotationsChanged = { [weak self] updated in
                 guard let self, self.activeSessionID == sessionID else { return }
                 self.annotations = updated
-                self.refreshToolbar(sessionID: sessionID)
+                self.toolbarState.canUndo = !updated.isEmpty
             }
 
             canvas.onCancelRequested = { [weak self] in
@@ -171,6 +219,8 @@ public final class CaptureOverlayController {
             panels.append(panel)
         }
 
+        // Activate briefly so our overlay panels reliably receive ESC / Space / ⌘Z / ⌘C / Return even in LSUIElement mode
+        NSApp.activate(ignoringOtherApps: true)
         let mouse = NSEvent.mouseLocation
         if let targetPanel = panels.first(where: { $0.frame.contains(mouse) }) ?? panels.first {
             targetPanel.makeKeyAndOrderFront(nil)
@@ -179,11 +229,37 @@ public final class CaptureOverlayController {
 
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, self.activeSessionID == sessionID else { return event }
+            let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+
             if event.keyCode == 53 { // ESC
-                self.finish(with: .cancelled, expectedSessionID: sessionID)
+                if self.toolbarState.activeTool != .none {
+                    self.toolbarState.activeTool = .none
+                    self.activeCanvasView?.activeAnnotationTool = .none
+                } else {
+                    self.finish(with: .cancelled, expectedSessionID: sessionID)
+                }
                 return nil
             }
-            if event.keyCode == 49 { // Space -> select entire active screen (clearing any prior annotations/tool)
+            if mods == [.command] && event.keyCode == 6 { // ⌘Z -> undo annotation
+                self.activeCanvasView?.undoAnnotation()
+                return nil
+            }
+            if mods == [.command] && event.keyCode == 8, self.activeSelectionGlobalRect.width >= 6 { // ⌘C -> copy selection
+                self.dispatchFinalCapture(sessionID: sessionID, kind: .copy(self.activeSelectionGlobalRect.size))
+                return nil
+            }
+            if (event.keyCode == 36 || event.keyCode == 76), self.activeSelectionGlobalRect.width >= 6 { // Return -> primary action
+                if self.enableOCRButton {
+                    self.dispatchFinalCapture(sessionID: sessionID, kind: .ocr(self.activeSelectionGlobalRect))
+                } else if self.enableTranslateButton {
+                    self.dispatchFinalCapture(sessionID: sessionID, kind: .translate(self.activeSelectionGlobalRect))
+                } else {
+                    self.dispatchFinalCapture(sessionID: sessionID, kind: .copy(self.activeSelectionGlobalRect.size))
+                }
+                return nil
+            }
+            if event.keyCode == 49 { // Space -> select entire active screen (ignored if annotations exist to prevent accidental wipe)
+                guard self.annotations.isEmpty && self.toolbarState.activeTool == .none else { return nil }
                 if let activeScreen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main,
                    let panel = self.panels.first(where: { $0.frame == activeScreen.frame }),
                    let canvas = panel.contentView as? CaptureSelectionCanvasView {
@@ -209,7 +285,8 @@ public final class CaptureOverlayController {
         activeSelectionScreen = nil
         activeSelectionGlobalRect = .zero
         activeCanvasView = exceptCanvas
-        activeTool = .none
+        toolbarState.activeTool = .none
+        toolbarState.canUndo = false
         annotations = []
         for panel in panels {
             if let c = panel.contentView as? CaptureSelectionCanvasView {
@@ -279,10 +356,18 @@ public final class CaptureOverlayController {
                 case .copy(let logicalSize): self.finish(with: .copyImage(img, logicalSize), expectedSessionID: sessionID)
                 case .save: self.finish(with: .saveImage(img), expectedSessionID: sessionID)
                 }
-            } catch {
+            } catch is CancellationError {
+                return
+            } catch is AnnotationRenderError {
                 guard !Task.isCancelled, self.activeSessionID == sessionID else { return }
                 self.finish(
                     with: .failed(L10n.tr("capture.redaction_failed", language: self.currentLanguage)),
+                    expectedSessionID: sessionID
+                )
+            } catch {
+                guard !Task.isCancelled, self.activeSessionID == sessionID else { return }
+                self.finish(
+                    with: .failed(error.localizedDescription),
                     expectedSessionID: sessionID
                 )
             }
@@ -292,59 +377,18 @@ public final class CaptureOverlayController {
     private func presentToolbar(near globalRect: CGRect, on screen: NSScreen, sessionID: UUID) {
         toolbarPanel?.orderOut(nil)
 
-        let toolbarWidth: CGFloat = (enableOCRButton && enableTranslateButton) ? 468 : 390
-        let toolbarHeight: CGFloat = 46
-        let desiredOrigin = ScreenCoordinateMapper.clampToolbarOrigin(
-            selectionInAppKit: Rect2D(
-                x: globalRect.origin.x,
-                y: globalRect.origin.y,
-                width: globalRect.width,
-                height: globalRect.height
-            ),
-            toolbarSize: (width: Double(toolbarWidth), height: Double(toolbarHeight)),
-            visibleFrame: Rect2D(
-                x: screen.visibleFrame.origin.x,
-                y: screen.visibleFrame.origin.y,
-                width: screen.visibleFrame.width,
-                height: screen.visibleFrame.height
-            ),
-            margin: 10
-        )
-
-        let panel = NSPanel(
-            contentRect: NSRect(x: desiredOrigin.x, y: desiredOrigin.y, width: toolbarWidth, height: toolbarHeight),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.level = .screenSaver + 1
-        panel.backgroundColor = .clear
-        panel.isOpaque = false
-        panel.hasShadow = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-        toolbarPanel = panel
-        refreshToolbar(sessionID: sessionID)
-        panel.orderFrontRegardless()
-    }
-
-    private func refreshToolbar(sessionID: UUID) {
-        guard let toolbarPanel, activeSessionID == sessionID else { return }
-        let binding = Binding<AnnotationTool>(
-            get: { [weak self] in self?.activeTool ?? .none },
-            set: { [weak self] newTool in
-                guard let self, self.activeSessionID == sessionID else { return }
-                self.activeTool = newTool
-                self.activeCanvasView?.activeAnnotationTool = newTool
-                self.refreshToolbar(sessionID: sessionID)
-            }
-        )
+        toolbarState.activeTool = .none
+        toolbarState.canUndo = !annotations.isEmpty
 
         let view = CaptureToolbarView(
             language: currentLanguage,
             enableOCR: enableOCRButton,
             enableTranslate: enableTranslateButton,
-            activeTool: binding,
-            canUndo: !annotations.isEmpty,
+            state: toolbarState,
+            onToolSelected: { [weak self] newTool in
+                guard let self, self.activeSessionID == sessionID else { return }
+                self.activeCanvasView?.activeAnnotationTool = newTool
+            },
             onOCR: { [weak self] in
                 guard let self else { return }
                 self.dispatchFinalCapture(sessionID: sessionID, kind: .ocr(self.activeSelectionGlobalRect))
@@ -373,10 +417,48 @@ public final class CaptureOverlayController {
             }
         )
 
-        toolbarPanel.contentView = NSHostingView(rootView: view)
+        // Measure true localized content + shadow padding via fittingSize so labels NEVER truncate in ZH or EN!
+        let hosting = NSHostingView(rootView: view)
+        hosting.layoutSubtreeIfNeeded()
+        let fitted = hosting.fittingSize
+        let toolbarWidth = max(360, ceil(fitted.width))
+        let toolbarHeight = max(60, ceil(fitted.height))
+
+        let desiredOrigin = ScreenCoordinateMapper.clampToolbarOrigin(
+            selectionInAppKit: Rect2D(
+                x: globalRect.origin.x,
+                y: globalRect.origin.y,
+                width: globalRect.width,
+                height: globalRect.height
+            ),
+            toolbarSize: (width: Double(toolbarWidth), height: Double(toolbarHeight)),
+            visibleFrame: Rect2D(
+                x: screen.visibleFrame.origin.x,
+                y: screen.visibleFrame.origin.y,
+                width: screen.visibleFrame.width,
+                height: screen.visibleFrame.height
+            ),
+            margin: 4
+        )
+
+        let panel = NSPanel(
+            contentRect: NSRect(x: desiredOrigin.x, y: desiredOrigin.y, width: toolbarWidth, height: toolbarHeight),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.level = .screenSaver + 1
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = false
+        panel.allowsToolTipsWhenApplicationIsInactive = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        panel.contentView = hosting
+        toolbarPanel = panel
+        panel.orderFrontRegardless()
     }
 
-    private enum ImageRenderMode {
+    private enum ImageRenderMode: Sendable {
         case privacyRedactionsOnly
         case fullAnnotations
     }
@@ -396,30 +478,43 @@ public final class CaptureOverlayController {
         } else {
             toolbarPanel?.orderOut(nil)
             for p in panels { p.orderOut(nil) }
-            try? await Task.sleep(for: .milliseconds(50))
+            try? await Task.sleep(for: .milliseconds(45))
             guard activeSessionID == sessionID else { return nil }
-            if let liveFrames = try? await ScreenCaptureEngine.shared.captureAllDisplays(),
-               let frame = liveFrames[displayID] {
-                base = ScreenCaptureEngine.shared.crop(frame: frame, selectionInAppKit: activeSelectionGlobalRect)
-            } else {
-                base = nil
-            }
+            // Fast single-display region capture (never re-captures all displays when Freeze Screen is off!)
+            base = try await ScreenCaptureEngine.shared.captureSelection(
+                on: screen,
+                selectionInAppKit: activeSelectionGlobalRect
+            )
         }
 
         guard let cropped = base else { return nil }
-        switch renderMode {
-        case .privacyRedactionsOnly:
-            return try AnnotationRenderer.renderPrivacyRedactedOnly(baseImage: cropped, annotations: annotations)
-        case .fullAnnotations:
-            return try AnnotationRenderer.renderComposite(baseImage: cropped, annotations: annotations)
+        let currentAnnotations = self.annotations
+        if currentAnnotations.isEmpty {
+            return cropped
         }
+        // Composite annotations off the main thread for snappy responsiveness on large HiDPI crops
+        return try await Task.detached(priority: .userInitiated) {
+            switch renderMode {
+            case .privacyRedactionsOnly:
+                return try AnnotationRenderer.renderPrivacyRedactedOnly(baseImage: cropped, annotations: currentAnnotations)
+            case .fullAnnotations:
+                return try AnnotationRenderer.renderComposite(baseImage: cropped, annotations: currentAnnotations)
+            }
+        }.value
     }
 
     private func finish(with action: CaptureFinalAction, expectedSessionID: UUID) {
         guard activeSessionID == expectedSessionID else { return }
         let cb = onComplete
         onComplete = nil
-        dismiss()
+        let shouldRestoreApp: Bool
+        switch action {
+        case .cancelled, .copyImage, .ocr, .pin:
+            shouldRestoreApp = true
+        case .translate, .saveImage, .failed:
+            shouldRestoreApp = false
+        }
+        dismiss(restorePreviousApp: shouldRestoreApp)
         cb?(action)
     }
 }
@@ -429,17 +524,35 @@ private final class OverlayPanel: NSPanel {
     override var canBecomeMain: Bool { true }
 }
 
+/// GPU-layered capture canvas:
+/// - Static frozen display bitmap lives in a dedicated GPU `CALayer` (zero 5K CPU redraws on mouse movement!).
+/// - Dim cutout mask lives in a `CAShapeLayer` updated only when the selection rect changes.
+/// - Magnifier loupe lives in a tiny 96x96 subview that moves without dirtying the screen canvas.
 private final class CaptureSelectionCanvasView: NSView {
     private let screen: NSScreen
     private let frozenImage: CGImage?
     private let hintText: String
 
+    private let frozenLayer = CALayer()
+    private let dimLayer = CAShapeLayer()
+    private let overlayDrawingView: SelectionAndAnnotationLayerView
+    private let loupeView: CaptureLoupeView?
+
     private var dragStart: CGPoint?
-    private var selectionRect: CGRect?
-    private var currentMousePoint: CGPoint?
+    private var selectionRect: CGRect? {
+        didSet {
+            updateDimMask()
+            overlayDrawingView.selectionRect = selectionRect
+            overlayDrawingView.needsDisplay = true
+        }
+    }
     private var trackingAreaRef: NSTrackingArea?
 
-    var activeAnnotationTool: AnnotationTool = .none
+    var activeAnnotationTool: AnnotationTool = .none {
+        didSet {
+            loupeView?.isHidden = (activeAnnotationTool != .none)
+        }
+    }
     private var annotations: [AnnotationElement] = []
     private var inProgressAnnotation: AnnotationElement?
 
@@ -452,12 +565,50 @@ private final class CaptureSelectionCanvasView: NSView {
         self.screen = screen
         self.frozenImage = frozenImage
         self.hintText = hintText
+        self.overlayDrawingView = SelectionAndAnnotationLayerView(frame: NSRect(origin: .zero, size: frame.size), hintText: hintText)
+        self.loupeView = frozenImage.map { CaptureLoupeView(frozenImage: $0, canvasSize: frame.size) }
         super.init(frame: frame)
+
         wantsLayer = true
+        let rootLayer = CALayer()
+        rootLayer.frame = bounds
+        self.layer = rootLayer
+
+        if let frozenImage {
+            frozenLayer.frame = bounds
+            frozenLayer.contents = frozenImage
+            frozenLayer.contentsGravity = .resize
+            frozenLayer.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull()]
+            rootLayer.addSublayer(frozenLayer)
+        }
+
+        dimLayer.frame = bounds
+        dimLayer.fillColor = NSColor.black.withAlphaComponent(0.34).cgColor
+        dimLayer.fillRule = .evenOdd
+        dimLayer.actions = ["path": NSNull()]
+        rootLayer.addSublayer(dimLayer)
+        updateDimMask()
+
+        overlayDrawingView.autoresizingMask = [.width, .height]
+        addSubview(overlayDrawingView)
+
+        if let loupe = loupeView {
+            loupe.isHidden = true
+            addSubview(loupe)
+        }
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
+
+    private func updateDimMask() {
+        let path = CGMutablePath()
+        path.addRect(bounds)
+        if let sel = selectionRect, sel.width > 1, sel.height > 1 {
+            path.addRect(sel)
+        }
+        dimLayer.path = path
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -466,7 +617,7 @@ private final class CaptureSelectionCanvasView: NSView {
         }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseMoved, .activeAlways, .inVisibleRect],
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
             owner: self,
             userInfo: nil
         )
@@ -476,32 +627,39 @@ private final class CaptureSelectionCanvasView: NSView {
 
     func clearSelectionAndAnnotations() {
         dragStart = nil
-        selectionRect = nil
         inProgressAnnotation = nil
         annotations.removeAll()
         activeAnnotationTool = .none
-        needsDisplay = true
+        overlayDrawingView.annotations = []
+        overlayDrawingView.inProgressAnnotation = nil
+        selectionRect = nil
     }
 
     func setProgrammaticSelection(_ rect: CGRect) {
         annotations.removeAll()
         inProgressAnnotation = nil
         activeAnnotationTool = .none
+        overlayDrawingView.annotations = []
+        overlayDrawingView.inProgressAnnotation = nil
         selectionRect = rect
-        needsDisplay = true
     }
 
     func undoAnnotation() {
         guard !annotations.isEmpty else { return }
         annotations.removeLast()
+        overlayDrawingView.annotations = annotations
+        overlayDrawingView.needsDisplay = true
         onAnnotationsChanged?(annotations)
-        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        loupeView?.isHidden = true
     }
 
     override func mouseMoved(with event: NSEvent) {
-        currentMousePoint = convert(event.locationInWindow, from: nil)
+        let pt = clampedToBounds(convert(event.locationInWindow, from: nil))
         NSCursor.crosshair.set()
-        needsDisplay = true
+        updateLoupe(at: pt)
     }
 
     override func rightMouseDown(with event: NSEvent) {
@@ -510,33 +668,43 @@ private final class CaptureSelectionCanvasView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         let pt = clampedToBounds(convert(event.locationInWindow, from: nil))
-        currentMousePoint = pt
 
-        if activeAnnotationTool != .none, let sel = selectionRect, sel.contains(pt) {
-            let norm = normalizedPoint(pt, inside: sel)
-            inProgressAnnotation = AnnotationElement(tool: activeAnnotationTool, startNormalized: norm, endNormalized: norm)
-            needsDisplay = true
+        if activeAnnotationTool != .none {
+            if let sel = selectionRect, sel.contains(pt) {
+                let norm = normalizedPoint(pt, inside: sel)
+                inProgressAnnotation = AnnotationElement(tool: activeAnnotationTool, startNormalized: norm, endNormalized: norm)
+                overlayDrawingView.inProgressAnnotation = inProgressAnnotation
+                overlayDrawingView.needsDisplay = true
+            }
+            // Clicking outside selection while an annotation tool is active NEVER wipes existing work!
             return
         }
 
-        // Start a brand-new selection: notify controller first so toolbar & old state clear atomically
+        // If user already drew annotations and accidentally clicks outside without dragging, keep annotations safe;
+        // only start a brand-new selection if no annotations exist yet (user can press Undo or ESC to restart).
+        if !annotations.isEmpty {
+            return
+        }
+
         activeAnnotationTool = .none
         annotations.removeAll()
         inProgressAnnotation = nil
+        overlayDrawingView.annotations = []
+        overlayDrawingView.inProgressAnnotation = nil
         onNewSelectionStarted?()
         dragStart = pt
         selectionRect = CGRect(origin: pt, size: .zero)
-        needsDisplay = true
+        updateLoupe(at: pt)
     }
 
     override func mouseDragged(with event: NSEvent) {
         let pt = clampedToBounds(convert(event.locationInWindow, from: nil))
-        currentMousePoint = pt
 
         if var draft = inProgressAnnotation, let sel = selectionRect {
             draft.endNormalized = normalizedPoint(pt, inside: sel)
             inProgressAnnotation = draft
-            needsDisplay = true
+            overlayDrawingView.inProgressAnnotation = draft
+            overlayDrawingView.needsDisplay = true
             return
         }
 
@@ -547,36 +715,42 @@ private final class CaptureSelectionCanvasView: NSView {
                 width: abs(pt.x - start.x),
                 height: abs(pt.y - start.y)
             )
-            needsDisplay = true
+            updateLoupe(at: pt)
         }
     }
 
     override func mouseUp(with event: NSEvent) {
         let pt = clampedToBounds(convert(event.locationInWindow, from: nil))
-        currentMousePoint = pt
 
         if var draft = inProgressAnnotation, let sel = selectionRect {
             draft.endNormalized = normalizedPoint(pt, inside: sel)
             let wPts = abs(draft.endNormalized.x - draft.startNormalized.x) * sel.width
             let hPts = abs(draft.endNormalized.y - draft.startNormalized.y) * sel.height
             inProgressAnnotation = nil
-            // Discard accidental micro-clicks (< 3pt) for rectangle/redaction so degenerate boxes aren't committed
+            overlayDrawingView.inProgressAnnotation = nil
             let isValidDrag = (draft.tool == .arrow) ? hypot(wPts, hPts) >= 4 : (wPts >= 3 && hPts >= 3)
             if isValidDrag {
                 annotations.append(draft)
+                overlayDrawingView.annotations = annotations
                 onAnnotationsChanged?(annotations)
             }
-            needsDisplay = true
+            overlayDrawingView.needsDisplay = true
             return
         }
 
         dragStart = nil
         if let rect = selectionRect, rect.width >= 6, rect.height >= 6 {
+            loupeView?.isHidden = true
             onSelectionFinished?(rect)
         } else {
             selectionRect = nil
-            needsDisplay = true
         }
+    }
+
+    private func updateLoupe(at point: CGPoint) {
+        guard activeAnnotationTool == .none, let loupe = loupeView else { return }
+        loupe.isHidden = false
+        loupe.update(forMousePoint: point, insideBounds: bounds)
     }
 
     private func clampedToBounds(_ pt: CGPoint) -> CGPoint {
@@ -592,26 +766,29 @@ private final class CaptureSelectionCanvasView: NSView {
             y: min(1, max(0, (pt.y - rect.minY) / max(1, rect.height)))
         )
     }
+}
+
+/// Lightweight transparent overlay that ONLY redraws selection border, dimension badge, hint banner, and annotations
+/// (never touches the 5K frozen display bitmap!).
+private final class SelectionAndAnnotationLayerView: NSView {
+    let hintText: String
+    var selectionRect: CGRect?
+    var annotations: [AnnotationElement] = []
+    var inProgressAnnotation: AnnotationElement?
+
+    init(frame: NSRect, hintText: String) {
+        self.hintText = hintText
+        super.init(frame: frame)
+        wantsLayer = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-
-        if let frozen = frozenImage {
-            ctx.draw(frozen, in: bounds)
-        }
-
-        ctx.saveGState()
-        ctx.setFillColor(NSColor.black.withAlphaComponent(0.34).cgColor)
-        if let sel = selectionRect, sel.width > 1, sel.height > 1 {
-            let path = CGMutablePath()
-            path.addRect(bounds)
-            path.addRect(sel)
-            ctx.addPath(path)
-            ctx.fillPath(using: .evenOdd)
-        } else {
-            ctx.fill(bounds)
-        }
-        ctx.restoreGState()
 
         if let sel = selectionRect, sel.width > 1, sel.height > 1 {
             drawAnnotationsPreview(in: ctx, selection: sel)
@@ -626,10 +803,6 @@ private final class CaptureSelectionCanvasView: NSView {
             drawBadge(dimLabel, at: CGPoint(x: sel.minX, y: min(bounds.maxY - 26, sel.maxY + 6)))
         } else {
             drawHintBanner()
-        }
-
-        if activeAnnotationTool == .none, let mouse = currentMousePoint, let frozen = frozenImage {
-            drawMagnifier(at: mouse, frozenImage: frozen, in: ctx)
         }
     }
 
@@ -705,50 +878,65 @@ private final class CaptureSelectionCanvasView: NSView {
         path.fill()
         (text as NSString).draw(at: CGPoint(x: rect.minX + 6, y: rect.minY + 3), withAttributes: attrs)
     }
+}
 
-    private func drawMagnifier(at point: CGPoint, frozenImage: CGImage, in ctx: CGContext) {
-        let loupeSize: CGFloat = 96
-        let samplePts: CGFloat = 20
-        // Use true frozenImage-to-bounds pixel ratios for exact scaled/fractional HiDPI alignment
-        let scaleX = CGFloat(frozenImage.width) / max(1.0, bounds.width)
-        let scaleY = CGFloat(frozenImage.height) / max(1.0, bounds.height)
+/// Independent 96x96pt magnifier subview that tracks the cursor at 120 FPS without dirtying the full-screen canvas.
+private final class CaptureLoupeView: NSView {
+    private let frozenImage: CGImage
+    private let scaleX: CGFloat
+    private let scaleY: CGFloat
+    private let canvasHeight: CGFloat
+    private let loupeSize: CGFloat = 96
+    private let samplePts: CGFloat = 20
+    private var sampledImage: CGImage?
 
+    init(frozenImage: CGImage, canvasSize: CGSize) {
+        self.frozenImage = frozenImage
+        self.scaleX = CGFloat(frozenImage.width) / max(1.0, canvasSize.width)
+        self.scaleY = CGFloat(frozenImage.height) / max(1.0, canvasSize.height)
+        self.canvasHeight = canvasSize.height
+        super.init(frame: NSRect(x: 0, y: 0, width: 96, height: 96))
+        wantsLayer = true
+        layer?.cornerRadius = 12
+        layer?.masksToBounds = true
+        layer?.borderWidth = 1.5
+        layer?.borderColor = NSColor.white.withAlphaComponent(0.85).cgColor
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func update(forMousePoint point: CGPoint, insideBounds bounds: CGRect) {
         let cropX = (point.x - samplePts / 2) * scaleX
-        let cropY = (bounds.height - point.y - samplePts / 2) * scaleY
+        let cropY = (canvasHeight - point.y - samplePts / 2) * scaleY
         let cropRect = CGRect(x: cropX, y: cropY, width: samplePts * scaleX, height: samplePts * scaleY)
             .intersection(CGRect(x: 0, y: 0, width: frozenImage.width, height: frozenImage.height))
-        guard let sample = frozenImage.cropping(to: cropRect) else { return }
+        sampledImage = frozenImage.cropping(to: cropRect)
 
-        var loupeOrigin = CGPoint(x: point.x + 22, y: point.y - loupeSize - 22)
-        if loupeOrigin.x + loupeSize > bounds.maxX - 10 {
-            loupeOrigin.x = point.x - loupeSize - 22
+        var origin = CGPoint(x: point.x + 22, y: point.y - loupeSize - 22)
+        if origin.x + loupeSize > bounds.maxX - 10 {
+            origin.x = point.x - loupeSize - 22
         }
-        if loupeOrigin.y < 10 {
-            loupeOrigin.y = point.y + 22
+        if origin.y < 10 {
+            origin.y = point.y + 22
         }
-        let loupeRect = CGRect(origin: loupeOrigin, size: CGSize(width: loupeSize, height: loupeSize))
+        frame = CGRect(origin: origin, size: CGSize(width: loupeSize, height: loupeSize))
+        needsDisplay = true
+    }
 
-        ctx.saveGState()
-        let clipPath = CGPath(roundedRect: loupeRect, cornerWidth: 12, cornerHeight: 12, transform: nil)
-        ctx.addPath(clipPath)
-        ctx.clip()
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext, let sample = sampledImage else { return }
         ctx.interpolationQuality = .none
-        ctx.draw(sample, in: loupeRect)
+        ctx.draw(sample, in: bounds)
 
         ctx.setStrokeColor(NSColor.controlAccentColor.withAlphaComponent(0.85).cgColor)
         ctx.setLineWidth(1)
-        ctx.move(to: CGPoint(x: loupeRect.midX, y: loupeRect.minY))
-        ctx.addLine(to: CGPoint(x: loupeRect.midX, y: loupeRect.maxY))
-        ctx.move(to: CGPoint(x: loupeRect.minX, y: loupeRect.midY))
-        ctx.addLine(to: CGPoint(x: loupeRect.maxX, y: loupeRect.midY))
+        ctx.move(to: CGPoint(x: bounds.midX, y: bounds.minY))
+        ctx.addLine(to: CGPoint(x: bounds.midX, y: bounds.maxY))
+        ctx.move(to: CGPoint(x: bounds.minX, y: bounds.midY))
+        ctx.addLine(to: CGPoint(x: bounds.maxX, y: bounds.midY))
         ctx.strokePath()
-        ctx.restoreGState()
-
-        ctx.saveGState()
-        ctx.addPath(clipPath)
-        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.85).cgColor)
-        ctx.setLineWidth(1.5)
-        ctx.strokePath()
-        ctx.restoreGState()
     }
 }

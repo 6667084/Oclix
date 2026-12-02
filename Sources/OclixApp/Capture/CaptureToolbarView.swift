@@ -1,12 +1,23 @@
 import OclixCore
 import SwiftUI
 
+@MainActor
+public final class CaptureToolbarState: ObservableObject {
+    @Published public var activeTool: AnnotationTool = .none
+    @Published public var canUndo: Bool = false
+
+    public init(activeTool: AnnotationTool = .none, canUndo: Bool = false) {
+        self.activeTool = activeTool
+        self.canUndo = canUndo
+    }
+}
+
 public struct CaptureToolbarView: View {
     public let language: AppLanguage
     public let enableOCR: Bool
     public let enableTranslate: Bool
-    @Binding public var activeTool: AnnotationTool
-    public let canUndo: Bool
+    @ObservedObject public var state: CaptureToolbarState
+    public let onToolSelected: (AnnotationTool) -> Void
     public let onOCR: () -> Void
     public let onTranslate: () -> Void
     public let onUndo: () -> Void
@@ -19,8 +30,8 @@ public struct CaptureToolbarView: View {
         language: AppLanguage,
         enableOCR: Bool = true,
         enableTranslate: Bool = true,
-        activeTool: Binding<AnnotationTool>,
-        canUndo: Bool,
+        state: CaptureToolbarState,
+        onToolSelected: @escaping (AnnotationTool) -> Void,
         onOCR: @escaping () -> Void,
         onTranslate: @escaping () -> Void,
         onUndo: @escaping () -> Void,
@@ -32,8 +43,8 @@ public struct CaptureToolbarView: View {
         self.language = language
         self.enableOCR = enableOCR
         self.enableTranslate = enableTranslate
-        self._activeTool = activeTool
-        self.canUndo = canUndo
+        self.state = state
+        self.onToolSelected = onToolSelected
         self.onOCR = onOCR
         self.onTranslate = onTranslate
         self.onUndo = onUndo
@@ -49,7 +60,7 @@ public struct CaptureToolbarView: View {
                 primaryActionButton(
                     title: L10n.tr("capture.ocr", language: language),
                     symbol: "text.viewfinder",
-                    tint: .blue,
+                    tint: Color(nsColor: .systemBlue),
                     action: onOCR
                 )
             }
@@ -57,7 +68,7 @@ public struct CaptureToolbarView: View {
                 primaryActionButton(
                     title: L10n.tr("capture.translate", language: language),
                     symbol: "translate",
-                    tint: .green,
+                    tint: Color(red: 0.13, green: 0.56, blue: 0.28), // WCAG-compliant high contrast green with white label
                     action: onTranslate
                 )
             }
@@ -85,7 +96,7 @@ public struct CaptureToolbarView: View {
             iconButton(
                 symbol: "arrow.uturn.backward",
                 help: L10n.tr("capture.undo", language: language),
-                disabled: !canUndo,
+                disabled: !state.canUndo,
                 action: onUndo
             )
 
@@ -115,12 +126,15 @@ public struct CaptureToolbarView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
+        .fixedSize(horizontal: true, vertical: true)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
         )
-        .shadow(color: .black.opacity(0.28), radius: 14, y: 6)
+        .shadow(color: .black.opacity(0.24), radius: 10, y: 4)
+        // Outer padding gives drop shadow clean breathing room inside borderless NSPanel (no hard clipping!)
+        .padding(14)
     }
 
     private func primaryActionButton(title: String, symbol: String, tint: Color, action: @escaping () -> Void) -> some View {
@@ -130,19 +144,24 @@ public struct CaptureToolbarView: View {
                     .font(.system(size: 12, weight: .semibold))
                 Text(title)
                     .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: true)
             }
             .foregroundStyle(.white)
-            .padding(.horizontal, 9)
+            .padding(.horizontal, 10)
             .padding(.vertical, 5)
             .background(tint, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(title)
     }
 
     private func toolButton(tool: AnnotationTool, symbol: String, help: String) -> some View {
-        let isSelected = activeTool == tool
+        let isSelected = state.activeTool == tool
         return Button {
-            activeTool = isSelected ? .none : tool
+            let next: AnnotationTool = isSelected ? .none : tool
+            state.activeTool = next
+            onToolSelected(next)
         } label: {
             Image(systemName: symbol)
                 .font(.system(size: 13, weight: .medium))
@@ -155,6 +174,7 @@ public struct CaptureToolbarView: View {
         }
         .buttonStyle(.plain)
         .help(help)
+        .accessibilityLabel(help)
     }
 
     private func iconButton(
@@ -173,5 +193,6 @@ public struct CaptureToolbarView: View {
         .buttonStyle(.plain)
         .disabled(disabled)
         .help(help)
+        .accessibilityLabel(help)
     }
 }

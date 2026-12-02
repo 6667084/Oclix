@@ -70,9 +70,12 @@ public struct KeyCombo: Codable, Equatable, Hashable, Sendable {
     }
 
     /// Global shortcuts must include at least one non-Shift modifier (⌘ / ⌥ / ⌃),
-    /// unless the key is a dedicated Function key (F1–F12). Blocks bare typing keys.
+    /// unless the key is a dedicated Function key (F1–F20). Blocks bare typing keys.
     public var isValidGlobalShortcut: Bool {
-        let functionKeys: Set<UInt32> = [96, 97, 98, 99, 100, 101, 103, 109, 111, 118, 120, 122]
+        let functionKeys: Set<UInt32> = [
+            64, 79, 80, 90, 96, 97, 98, 99, 100, 101,
+            103, 105, 106, 107, 109, 111, 113, 118, 120, 122
+        ]
         if functionKeys.contains(keyCode) {
             return true
         }
@@ -219,18 +222,36 @@ public enum KeyCodeMap {
         case 50: return "`"
         case 51: return "⌫"
         case 53: return "⎋"
+        case 64: return "F17"
+        case 76: return "⌤"
+        case 79: return "F18"
+        case 80: return "F19"
+        case 90: return "F20"
         case 96: return "F5"
         case 97: return "F6"
         case 98: return "F7"
         case 99: return "F3"
         case 100: return "F8"
         case 101: return "F9"
-        case 109: return "F10"
         case 103: return "F11"
+        case 105: return "F13"
+        case 106: return "F16"
+        case 107: return "F14"
+        case 109: return "F10"
         case 111: return "F12"
+        case 113: return "F15"
+        case 115: return "↖"
+        case 116: return "⇞"
+        case 117: return "⌦"
         case 118: return "F4"
+        case 119: return "↘"
         case 120: return "F2"
+        case 121: return "⇟"
         case 122: return "F1"
+        case 123: return "←"
+        case 124: return "→"
+        case 125: return "↓"
+        case 126: return "↑"
         default: return "#\(keyCode)"
         }
     }

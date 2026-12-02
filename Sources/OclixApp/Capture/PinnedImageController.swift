@@ -15,7 +15,7 @@ public final class PinnedImageController {
         language: AppLanguage,
         onOCR: @escaping (CGImage) -> Void,
         onTranslate: @escaping (CGImage, CGRect) -> Void,
-        onStatusMessage: ((String) -> Void)? = nil
+        onStatusMessage: ((String, Bool) -> Void)? = nil
     ) {
         let id = UUID()
 
@@ -100,7 +100,7 @@ private final class PinnedImageView: NSView {
     private let language: AppLanguage
     private let onOCR: () -> Void
     private let onTranslate: () -> Void
-    private let onStatusMessage: ((String) -> Void)?
+    private let onStatusMessage: ((String, Bool) -> Void)?
     private let onClose: () -> Void
 
     private var currentScale: CGFloat = 1.0
@@ -112,7 +112,7 @@ private final class PinnedImageView: NSView {
         language: AppLanguage,
         onOCR: @escaping () -> Void,
         onTranslate: @escaping () -> Void,
-        onStatusMessage: ((String) -> Void)?,
+        onStatusMessage: ((String, Bool) -> Void)?,
         onClose: @escaping () -> Void
     ) {
         self.nsImage = image
@@ -129,6 +129,9 @@ private final class PinnedImageView: NSView {
         layer?.masksToBounds = true
         layer?.borderWidth = 1.5
         layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.75).cgColor
+        setAccessibilityElement(true)
+        setAccessibilityRole(.image)
+        setAccessibilityLabel(L10n.tr("capture.pin", language: language))
     }
 
     @available(*, unavailable)
@@ -157,7 +160,6 @@ private final class PinnedImageView: NSView {
         let delta = event.scrollingDeltaY * 0.012
         let minAllowedScale = max(0.25, max(48.0 / max(1, baseSize.width), 36.0 / max(1, baseSize.height)))
         currentScale = min(4.0, max(minAllowedScale, currentScale + delta))
-        // Maintain exact original aspect ratio even at minimum/maximum zoom bounds
         let newSize = CGSize(
             width: (baseSize.width * currentScale).rounded(),
             height: (baseSize.height * currentScale).rounded()
@@ -183,6 +185,24 @@ private final class PinnedImageView: NSView {
 
         menu.addItem(.separator())
 
+        // Explicit Opacity submenu so users don't have to guess Option+Scroll
+        let opacityParent = NSMenuItem(title: L10n.tr("pin.opacity", language: language), action: nil, keyEquivalent: "")
+        let opacityMenu = NSMenu()
+        let currentAlpha = window?.alphaValue ?? 1.0
+        for pct in [100, 85, 70, 50, 30] {
+            let opt = NSMenuItem(title: "\(pct)%", action: #selector(handleSetOpacity(_:)), keyEquivalent: "")
+            opt.target = self
+            opt.tag = pct
+            if abs(currentAlpha - CGFloat(pct) / 100.0) < 0.06 {
+                opt.state = .on
+            }
+            opacityMenu.addItem(opt)
+        }
+        opacityParent.submenu = opacityMenu
+        menu.addItem(opacityParent)
+
+        menu.addItem(.separator())
+
         let copyItem = NSMenuItem(title: L10n.tr("pin.copy", language: language), action: #selector(handleCopy), keyEquivalent: "")
         copyItem.target = self
         menu.addItem(copyItem)
@@ -204,11 +224,15 @@ private final class PinnedImageView: NSView {
     @objc private func handleTranslate() { onTranslate() }
     @objc private func handleClose() { onClose() }
 
+    @objc private func handleSetOpacity(_ sender: NSMenuItem) {
+        window?.alphaValue = max(0.25, min(1.0, CGFloat(sender.tag) / 100.0))
+    }
+
     @objc private func handleCopy() {
         let pb = NSPasteboard.general
         pb.clearContents()
         let ok = pb.writeObjects([nsImage])
-        onStatusMessage?(L10n.tr(ok ? "capture.copied" : "capture.copy_failed", language: language))
+        onStatusMessage?(L10n.tr(ok ? "capture.copied" : "capture.copy_failed", language: language), !ok)
     }
 
     @objc private func handleSave() {
@@ -217,16 +241,26 @@ private final class PinnedImageView: NSView {
         panel.allowedContentTypes = [.png]
         panel.nameFieldStringValue = "Oclix-Pin-\(Int(Date().timeIntervalSince1970)).png"
         if panel.runModal() == .OK, let url = panel.url {
-            let rep = NSBitmapImageRep(cgImage: cgImage)
-            guard let data = rep.representation(using: .png, properties: [:]) else {
-                onStatusMessage?(L10n.tr("capture.save_failed", language: language, "PNG encode failed"))
-                return
-            }
-            do {
-                try data.write(to: url, options: .atomic)
-                onStatusMessage?(L10n.tr("capture.saved", language: language))
-            } catch {
-                onStatusMessage?(L10n.tr("capture.save_failed", language: language, error.localizedDescription))
+            let imgToEncode = cgImage
+            let lang = language
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let rep = NSBitmapImageRep(cgImage: imgToEncode)
+                guard let data = rep.representation(using: .png, properties: [:]) else {
+                    await MainActor.run { [weak self] in
+                        self?.onStatusMessage?(L10n.tr("capture.save_failed", language: lang, "PNG encode failed"), true)
+                    }
+                    return
+                }
+                do {
+                    try data.write(to: url, options: .atomic)
+                    await MainActor.run { [weak self] in
+                        self?.onStatusMessage?(L10n.tr("capture.saved", language: lang), false)
+                    }
+                } catch {
+                    await MainActor.run { [weak self] in
+                        self?.onStatusMessage?(L10n.tr("capture.save_failed", language: lang, error.localizedDescription), true)
+                    }
+                }
             }
         }
     }

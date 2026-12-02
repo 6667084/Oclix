@@ -9,7 +9,10 @@ public final class FinderActionExecutor {
     public var onOCRFileURLs: (([URL]) -> Void)?
     public var onTranslateFileURLs: (([URL]) -> Void)?
     public var onOpenSettings: (() -> Void)?
-    public var onToastMessage: ((String) -> Void)?
+    /// Parameters: `(message, isError)` so errors always display warning styling rather than green checkmarks.
+    public var onToastMessage: ((String, Bool) -> Void)?
+
+    private var isDeleteDialogActive = false
 
     public init() {}
 
@@ -30,7 +33,7 @@ public final class FinderActionExecutor {
                   let app = settings.rightClick.externalApps.first(where: { $0.id == appID && $0.isEnabled }) else {
                 return (false, "App action disabled or not found")
             }
-            open(targets: urls, directory: directoryURL, with: app)
+            open(targets: urls, directory: directoryURL, with: app, language: settings.language)
             return (true, nil)
 
         case .createNewFile:
@@ -59,7 +62,7 @@ public final class FinderActionExecutor {
                 return (false, "Delete action disabled or missing explicit item selection")
             }
             if let blocked = urls.first(where: { Self.isProtectedSystemPath($0) }) {
-                onToastMessage?(L10n.tr("rc.delete_protected", language: settings.language, blocked.path))
+                onToastMessage?(L10n.tr("rc.delete_protected", language: settings.language, blocked.path), true)
                 return (false, "Protected system or volume root path blocked")
             }
             // Dispatch modal confirmation on next main runloop turn so synchronous IPC ACK never blocks waiting for user click
@@ -83,7 +86,7 @@ public final class FinderActionExecutor {
             }
             let targetURL = URL(fileURLWithPath: folder.path)
             guard FileManager.default.fileExists(atPath: targetURL.path), isDirectory(targetURL) else {
-                onToastMessage?(L10n.tr("rc.folder_not_directory", language: settings.language, folder.path))
+                onToastMessage?(L10n.tr("rc.folder_not_directory", language: settings.language, folder.path), true)
                 return (false, "Quick folder target does not exist or is not a directory")
             }
             NSWorkspace.shared.open(targetURL)
@@ -95,8 +98,11 @@ public final class FinderActionExecutor {
             }
             if let service = NSSharingService(named: .sendViaAirDrop), service.canPerform(withItems: urls) {
                 service.perform(withItems: urls)
+                return (true, nil)
+            } else {
+                onToastMessage?(L10n.tr("rc.airdrop_unavailable", language: settings.language), true)
+                return (false, "AirDrop service unavailable for selected items")
             }
-            return (true, nil)
 
         case .runCustomShell:
             guard let shellID = request.itemId,
@@ -132,17 +138,17 @@ public final class FinderActionExecutor {
 
     // MARK: - Open With External App
 
-    private func open(targets: [URL], directory: URL?, with app: ExternalAppItem) {
+    private func open(targets: [URL], directory: URL?, with app: ExternalAppItem, language: AppLanguage) {
         let appURL = URL(fileURLWithPath: app.appPath)
         guard FileManager.default.fileExists(atPath: appURL.path) else {
-            onToastMessage?("App not found: \(app.name)")
+            onToastMessage?(L10n.tr("rc.app_not_found", language: language, app.name), true)
             return
         }
         // Verify target application bundle identity when bundleIdentifier is known
         if !app.bundleIdentifier.isEmpty,
            let actualBundleID = Bundle(url: appURL)?.bundleIdentifier,
            actualBundleID != app.bundleIdentifier {
-            onToastMessage?("App identity mismatch for \(app.name) (expected \(app.bundleIdentifier), got \(actualBundleID))")
+            onToastMessage?(L10n.tr("rc.app_identity_mismatch", language: language, app.name), true)
             return
         }
 
@@ -174,7 +180,7 @@ public final class FinderActionExecutor {
                 config.arguments = parsedArgs
             }
         } catch {
-            onToastMessage?(error.localizedDescription)
+            onToastMessage?(error.localizedDescription, true)
             return
         }
         if !app.environmentVariables.isEmpty {
@@ -182,7 +188,13 @@ public final class FinderActionExecutor {
         }
         config.activates = true
 
-        NSWorkspace.shared.open(resolvedTargets, withApplicationAt: appURL, configuration: config)
+        NSWorkspace.shared.open(resolvedTargets, withApplicationAt: appURL, configuration: config) { [weak self] _, error in
+            if let error {
+                Task { @MainActor [weak self] in
+                    self?.onToastMessage?(L10n.tr("rc.app_open_failed", language: language, app.name, error.localizedDescription), true)
+                }
+            }
+        }
     }
 
     // MARK: - Exclusive New File Creation (No Overwrite Race)
@@ -201,13 +213,13 @@ public final class FinderActionExecutor {
         let sourceMode: SourceMode
         if let custom = template.customTemplatePath, !custom.isEmpty {
             guard fm.fileExists(atPath: custom) else {
-                onToastMessage?(L10n.tr("rc.template_missing", language: language, custom))
+                onToastMessage?(L10n.tr("rc.template_missing", language: language, custom), true)
                 return
             }
             sourceMode = .copyFile(URL(fileURLWithPath: custom))
         } else if let resourceName = template.builtInResourceName, !resourceName.isEmpty {
             guard let bundled = Bundle.main.url(forResource: resourceName, withExtension: nil, subdirectory: "Templates") else {
-                onToastMessage?(L10n.tr("rc.template_missing", language: language, resourceName))
+                onToastMessage?(L10n.tr("rc.template_missing", language: language, resourceName), true)
                 return
             }
             sourceMode = .copyFile(bundled)
@@ -241,13 +253,13 @@ public final class FinderActionExecutor {
                         break
                     } else {
                         try? fm.removeItem(at: candidate)
-                        onToastMessage?(L10n.tr("common.save_failed", language: language, String(cString: strerror(errno))))
+                        onToastMessage?(L10n.tr("common.save_failed", language: language, String(cString: strerror(errno))), true)
                         return
                     }
                 } else if errno == EEXIST {
                     continue
                 } else {
-                    onToastMessage?(L10n.tr("common.save_failed", language: language, String(cString: strerror(errno))))
+                    onToastMessage?(L10n.tr("common.save_failed", language: language, String(cString: strerror(errno))), true)
                     return
                 }
 
@@ -259,14 +271,17 @@ public final class FinderActionExecutor {
                 } catch let nsErr as NSError where nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSFileWriteFileExistsError {
                     continue
                 } catch {
-                    onToastMessage?(L10n.tr("common.save_failed", language: language, error.localizedDescription))
+                    onToastMessage?(L10n.tr("common.save_failed", language: language, error.localizedDescription), true)
                     return
                 }
             }
             if createdURL != nil { break }
         }
 
-        guard let finalURL = createdURL else { return }
+        guard let finalURL = createdURL else {
+            onToastMessage?(L10n.tr("common.save_failed", language: language, "Too many identically named files (>500)"), true)
+            return
+        }
         NSWorkspace.shared.activateFileViewerSelecting([finalURL])
         if template.autoRename && AXIsProcessTrusted() {
             Task { @MainActor in
@@ -296,13 +311,17 @@ public final class FinderActionExecutor {
         let text = urls.map { fileNameOnly ? $0.lastPathComponent : $0.path }.joined(separator: "\n")
         let pb = NSPasteboard.general
         pb.clearContents()
-        pb.setString(text, forType: .string)
-        onToastMessage?(L10n.tr("ocr.copied_badge", language: language, text.count))
+        let ok = pb.setString(text, forType: .string)
+        if ok {
+            onToastMessage?(L10n.tr("rc.paths_copied", language: language, urls.count), false)
+        } else {
+            onToastMessage?(L10n.tr("ocr.copy_failed", language: language), true)
+        }
     }
 
     // MARK: - Protected Permanent Delete (Always Confirmed on Host)
 
-    public static func isProtectedSystemPath(_ url: URL) -> Bool {
+    public nonisolated static func isProtectedSystemPath(_ url: URL) -> Bool {
         let standardized = url.standardizedFileURL.path
         let resolved = url.resolvingSymlinksInPath().standardizedFileURL.path
         let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
@@ -328,7 +347,7 @@ public final class FinderActionExecutor {
         return false
     }
 
-    private struct FileIdentitySnapshot {
+    private struct FileIdentitySnapshot: Sendable {
         let url: URL
         let dev: dev_t
         let ino: ino_t
@@ -337,7 +356,7 @@ public final class FinderActionExecutor {
         let parentIno: ino_t
     }
 
-    private static func captureFileIdentity(for url: URL) -> FileIdentitySnapshot? {
+    private nonisolated static func captureFileIdentity(for url: URL) -> FileIdentitySnapshot? {
         var st = stat()
         guard lstat(url.path, &st) == 0 else { return nil }
         var parentSt = stat()
@@ -356,10 +375,13 @@ public final class FinderActionExecutor {
 
     private func directDelete(_ urls: [URL], language: AppLanguage) {
         guard !urls.isEmpty else { return }
+        guard !isDeleteDialogActive else { return }
+        isDeleteDialogActive = true
+        defer { isDeleteDialogActive = false }
 
         // Block any protected system/home/volume-root path before showing dialog
         if let blocked = urls.first(where: { Self.isProtectedSystemPath($0) }) {
-            onToastMessage?(L10n.tr("rc.delete_protected", language: language, blocked.path))
+            onToastMessage?(L10n.tr("rc.delete_protected", language: language, blocked.path), true)
             return
         }
 
@@ -367,7 +389,7 @@ public final class FinderActionExecutor {
         var snapshots: [FileIdentitySnapshot] = []
         for url in urls {
             guard let snap = Self.captureFileIdentity(for: url) else {
-                onToastMessage?(L10n.tr("rc.delete_partial_failed", language: language, 1, url.lastPathComponent))
+                onToastMessage?(L10n.tr("rc.delete_partial_failed", language: language, 1, url.lastPathComponent), true)
                 return
             }
             snapshots.append(snap)
@@ -402,28 +424,36 @@ public final class FinderActionExecutor {
 
         guard alert.runModal() == .alertSecondButtonReturn else { return }
 
-        var failedItems: [String] = []
-        var changedItems: [String] = []
+        // Execute recursive descriptor-pinned deletion OFF the main thread so large directories (e.g. node_modules)
+        // never freeze UI rendering or starve IPC!
+        let confirmedSnapshots = snapshots
+        Task.detached(priority: .userInitiated) { [weak self] in
+            var failedItems: [String] = []
+            var changedItems: [String] = []
 
-        for snap in snapshots {
-            switch Self.quarantineAndRemoveVerified(snapshot: snap) {
-            case .deleted:
-                break
-            case .identityChanged:
-                changedItems.append(snap.url.lastPathComponent)
-            case .failed(let errMsg):
-                failedItems.append("\(snap.url.lastPathComponent) (\(errMsg))")
+            for snap in confirmedSnapshots {
+                switch Self.quarantineAndRemoveVerified(snapshot: snap) {
+                case .deleted:
+                    break
+                case .identityChanged:
+                    changedItems.append(snap.url.lastPathComponent)
+                case .failed(let errMsg):
+                    failedItems.append("\(snap.url.lastPathComponent) (\(errMsg))")
+                }
             }
-        }
 
-        if !changedItems.isEmpty {
-            onToastMessage?(L10n.tr("rc.delete_target_changed", language: language, changedItems.prefix(3).joined(separator: ", ")))
-        } else if !failedItems.isEmpty {
-            onToastMessage?(L10n.tr("rc.delete_partial_failed", language: language, failedItems.count, failedItems.prefix(3).joined(separator: "; ")))
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if !changedItems.isEmpty {
+                    self.onToastMessage?(L10n.tr("rc.delete_target_changed", language: language, changedItems.prefix(3).joined(separator: ", ")), true)
+                } else if !failedItems.isEmpty {
+                    self.onToastMessage?(L10n.tr("rc.delete_partial_failed", language: language, failedItems.count, failedItems.prefix(3).joined(separator: "; ")), true)
+                }
+            }
         }
     }
 
-    private enum VerifiedDeleteOutcome {
+    private enum VerifiedDeleteOutcome: Sendable {
         case deleted
         case identityChanged
         case failed(String)
@@ -433,7 +463,7 @@ public final class FinderActionExecutor {
     /// atomically `renameat`-ing the target into a private `0700` same-volume quarantine directory, re-verifying
     /// `(st_dev, st_ino, isSymlink)` on the isolated object via `fstatat`, restoring untouched if replaced, and
     /// unlinking only the verified object inside quarantine.
-    private static func quarantineAndRemoveVerified(snapshot snap: FileIdentitySnapshot) -> VerifiedDeleteOutcome {
+    private nonisolated static func quarantineAndRemoveVerified(snapshot snap: FileIdentitySnapshot) -> VerifiedDeleteOutcome {
         guard !isProtectedSystemPath(snap.url) else {
             return .identityChanged
         }
@@ -528,7 +558,7 @@ public final class FinderActionExecutor {
     }
 
     /// Descriptor-pinned recursive directory remover using `openat(O_NOFOLLOW)` + `fdopendir` + `unlinkat`.
-    private static func removeDirectoryRecursively(parentFD: Int32, name: String) -> String? {
+    private nonisolated static func removeDirectoryRecursively(parentFD: Int32, name: String) -> String? {
         let dirFD = openat(parentFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         guard dirFD >= 0 else {
             return String(cString: strerror(errno))
@@ -587,7 +617,7 @@ public final class FinderActionExecutor {
             }
         }
         if !failures.isEmpty {
-            onToastMessage?(L10n.tr("common.save_failed", language: language, failures.joined(separator: ", ")))
+            onToastMessage?(L10n.tr("common.save_failed", language: language, failures.joined(separator: ", ")), true)
         }
     }
 
@@ -631,13 +661,13 @@ public final class FinderActionExecutor {
                     if res.terminationStatus != 0 {
                         let msg = res.stderrString.isEmpty ? "Terminal launch failed" : res.stderrString
                         await MainActor.run { [weak self] in
-                            self?.onToastMessage?(msg)
+                            self?.onToastMessage?(msg, true)
                         }
                     }
                 } catch {
                     let msg = error.localizedDescription
                     await MainActor.run { [weak self] in
-                        self?.onToastMessage?(msg)
+                        self?.onToastMessage?(msg, true)
                     }
                 }
             }
@@ -657,13 +687,13 @@ public final class FinderActionExecutor {
                     if res.terminationStatus != 0 {
                         let msg = res.stderrString.isEmpty ? "Shell exit code \(res.terminationStatus)" : res.stderrString
                         await MainActor.run { [weak self] in
-                            self?.onToastMessage?(msg)
+                            self?.onToastMessage?(msg, true)
                         }
                     }
                 } catch {
                     let msg = error.localizedDescription
                     await MainActor.run { [weak self] in
-                        self?.onToastMessage?(msg)
+                        self?.onToastMessage?(msg, true)
                     }
                 }
             }

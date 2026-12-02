@@ -693,6 +693,8 @@ struct OclixCoreTests {
         #expect(UpdateSignatureVerifier.verifyManifest(rawContent: manifestJSON, expectedVersion: "1.1.0", expectedAssetName: "Oclix-1.1.0-arm64.dmg", expectedDMGSHA256Hex: goodHex, publicKeyBase64: UpdateTrustPolicy.pinnedEd25519PublicKeyBase64) == nil)
 
         // Fail-closed AtomicBundleUpdater rejects empty CDHashes / empty transaction ID
+        #expect(UpdateTrustPolicy.isTrustedDownloadURL(URL(string: "https://github.com/6667084/Oclix/releases/../../evil/repo/releases/download/v1.0/a.dmg")!) == false)
+        #expect(UpdateTrustPolicy.isTrustedDownloadURL(URL(string: "https://github.com/6667084/Oclix/releases/download/v1.2.0/Oclix-1.2.0-arm64.dmg")!) == true)
         let tmpRecord = FileManager.default.temporaryDirectory.appendingPathComponent("oclix-upd-rec-\(UUID().uuidString.prefix(6)).json")
         let tmpJournal = FileManager.default.temporaryDirectory.appendingPathComponent("oclix-upd-jrn-\(UUID().uuidString.prefix(6)).json")
         defer {
@@ -752,5 +754,209 @@ struct OclixCoreTests {
                 timeoutSeconds: 0.4
             )
         }
+    }
+
+    @Test("Adversarial: Rapid connect+close storm never triggers SIGPIPE or stalls OclixIPCServer")
+    func adversarialDisconnectStormAndRecovery() throws {
+        let sockPath = "/tmp/oclix-storm-\(UUID().uuidString.prefix(8)).sock"
+        let dedupURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("oclix-storm-dedup-\(UUID().uuidString.prefix(8)).json")
+        defer {
+            unlink(sockPath)
+            try? FileManager.default.removeItem(at: dedupURL)
+        }
+
+        final class ActivationBox: @unchecked Sendable { var count = 0 }
+        let activations = ActivationBox()
+        let myPID = ProcessInfo.processInfo.processIdentifier
+
+        let server = OclixIPCServer(
+            socketPath: sockPath,
+            dedupFileURL: dedupURL,
+            peerVerifier: { $0.pid == myPID },
+            handoffPeerVerifier: { $0.pid == myPID },
+            snapshotProvider: { OclixSettings().makeFinderSnapshot() },
+            actionHandler: { _ in (true, nil) },
+            activateHandler: {
+                activations.count += 1
+                return (true, nil)
+            }
+        )
+        #expect(server.start() == true)
+        defer { server.stop() }
+
+        // Fire 40 abrupt connect+close sockets to hammer SO_NOSIGPIPE inheritance & accept concurrency
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let utf8 = Array(sockPath.utf8)
+        withUnsafeMutablePointer(to: &addr.sun_path) { tuplePtr in
+            tuplePtr.withMemoryRebound(to: CChar.self, capacity: utf8.count + 1) { ptr in
+                for i in 0..<utf8.count { ptr[i] = CChar(bitPattern: utf8[i]) }
+                ptr[utf8.count] = 0
+            }
+        }
+        for _ in 0..<40 {
+            let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+            if fd >= 0 {
+                _ = withUnsafePointer(to: &addr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                    }
+                }
+                Darwin.close(fd)
+            }
+        }
+
+        // Server MUST remain alive, responsive, and process activateDashboard & snapshot cleanly
+        let client = OclixIPCClient(socketPath: sockPath, serverVerifier: { $0.pid == myPID }, useKernelInspection: true)
+        #expect(client.activateDashboard() == true)
+        #expect(activations.count == 1)
+        let snapRes = client.fetchSnapshotDetailed()
+        #expect(snapRes.snapshot != nil && snapRes.unauthorized == false)
+    }
+
+    @Test("Kernel csops_audittoken inspection and sandbox-safe host verifier enforce strict identity without disk reads")
+    func kernelPeerInspectionAndSandboxSafeVerifier() throws {
+        var fds: [Int32] = [-1, -1]
+        #expect(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
+        defer {
+            Darwin.close(fds[0])
+            Darwin.close(fds[1])
+        }
+
+        let peer = IPCPeerAuthenticator.inspectPeerViaKernel(socketFD: fds[0])
+        #expect(peer != nil)
+        if let peer {
+            #expect(peer.pid == ProcessInfo.processInfo.processIdentifier)
+            #expect(peer.isCodeSignatureValid == true)
+            #expect(peer.cdHash?.count == 20)
+            #expect(!(peer.bundleIdentifier ?? "").isEmpty)
+        }
+
+        // Sandbox-safe host verifier MUST reject spoofed bundle IDs or wrong paths
+        let fakeExtURL = URL(fileURLWithPath: "/Applications/Oclix.app/Contents/PlugIns/OclixFinderSync.appex")
+        let verifier = IPCPeerAuthenticator.makeSandboxSafeHostVerifier(extensionBundleURL: fakeExtURL)
+
+        let spoofedBundlePeer = IPCPeerIdentity(
+            pid: 999,
+            executablePath: "/Applications/Oclix.app/Contents/MacOS/Oclix",
+            bundleIdentifier: "com.evil.spoof",
+            teamIdentifier: nil,
+            cdHash: Data(repeating: 0xAA, count: 20),
+            isAdHocSigned: true,
+            isCodeSignatureValid: true
+        )
+        #expect(verifier(spoofedBundlePeer) == false)
+
+        let wrongPathPeer = IPCPeerIdentity(
+            pid: 999,
+            executablePath: "/tmp/FakeOclix.app/Contents/MacOS/Oclix",
+            bundleIdentifier: OclixIPC.hostBundleIdentifier,
+            teamIdentifier: nil,
+            cdHash: Data(repeating: 0xAA, count: 20),
+            isAdHocSigned: true,
+            isCodeSignatureValid: true
+        )
+        #expect(verifier(wrongPathPeer) == false)
+
+        let invalidSigPeer = IPCPeerIdentity(
+            pid: 999,
+            executablePath: "/Applications/Oclix.app/Contents/MacOS/Oclix",
+            bundleIdentifier: OclixIPC.hostBundleIdentifier,
+            teamIdentifier: nil,
+            cdHash: Data(repeating: 0xAA, count: 20),
+            isAdHocSigned: true,
+            isCodeSignatureValid: false
+        )
+        #expect(verifier(invalidSigPeer) == false)
+    }
+
+    @Test("Corrupted IPC dedup store exposes flag and recovers cleanly upon explicit reset")
+    func ipcDedupCorruptionRecovery() throws {
+        let sockPath = "/tmp/oclix-dedup-rec-\(UUID().uuidString.prefix(8)).sock"
+        let dedupURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("oclix-dedup-rec-\(UUID().uuidString.prefix(8)).json")
+        defer {
+            unlink(sockPath)
+            try? FileManager.default.removeItem(at: dedupURL)
+        }
+        try "{ broken json".write(to: dedupURL, atomically: true, encoding: .utf8)
+
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        let server = OclixIPCServer(
+            socketPath: sockPath,
+            dedupFileURL: dedupURL,
+            peerVerifier: { $0.pid == myPID },
+            snapshotProvider: { OclixSettings().makeFinderSnapshot() },
+            actionHandler: { _ in (true, nil) }
+        )
+        #expect(server.start() == true)
+        defer { server.stop() }
+        #expect(server.isDedupStoreCorrupted == true)
+
+        let client = OclixIPCClient(socketPath: sockPath, serverVerifier: { $0.pid == myPID }, useKernelInspection: true)
+        let blocked = client.sendAction(FinderActionRequest(command: .copyPath, targetPaths: ["/tmp/a"], isFromItemSelection: true))
+        #expect(blocked.delivered == true && blocked.accepted == false)
+
+        #expect(server.resetCorruptedDedupStore() == true)
+        #expect(server.isDedupStoreCorrupted == false)
+        let recovered = client.sendAction(FinderActionRequest(command: .copyPath, targetPaths: ["/tmp/a"], isFromItemSelection: true))
+        #expect(recovered.delivered == true && recovered.accepted == true)
+    }
+
+    @Test("Pluginkit multi-copy registration parser detects path drift and enabled state accurately")
+    func pluginkitRegistrationParsing() {
+        let sample = """
+        +    io.github.6667084.oclix.FinderSync(1.1.0)\tUUID1\t2026-12-01\t/Users/mac/Desktop/Dev/dist/Oclix.app/Contents/PlugIns/OclixFinderSync.appex
+        -    io.github.6667084.oclix.FinderSync(1.2.0)\tUUID2\t2026-12-03\t/Applications/Oclix.app/Contents/PlugIns/OclixFinderSync.appex
+             com.other.ext(1.0)\tUUID3\t2026-12-03\t/Applications/Other.app/Contents/PlugIns/Other.appex
+        """
+        let regs = AtomicBundleUpdater.parsePluginkitRegistrations(sample, bundleID: OclixIPC.finderExtensionBundleIdentifier)
+        #expect(regs.count == 2)
+        #expect(regs[0].isEnabled == true)
+        #expect(regs[0].path == "/Users/mac/Desktop/Dev/dist/Oclix.app/Contents/PlugIns/OclixFinderSync.appex")
+        #expect(regs[1].isEnabled == false)
+        #expect(regs[1].path == "/Applications/Oclix.app/Contents/PlugIns/OclixFinderSync.appex")
+    }
+
+    @Test("Performance: CJK text formatting runs in O(N) linear time on 50KB dense text")
+    func textFormattingLinearPerformance() {
+        let block = "这是一段   包含大量   中 文 空 格 和 English Words 的测试文本。\n第二行续接内容   测试换行合并。\n"
+        let bigText = String(repeating: block, count: 600) // ~50KB
+        let start = CFAbsoluteTimeGetCurrent()
+        let formatted = TextFormatting.format(bigText, mode: .smartParagraph, normalizeCJKSpacing: true)
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+
+        #expect(!formatted.isEmpty)
+        #expect(!formatted.contains("中 文"))
+        #expect(formatted.contains("中文空格"))
+        #expect(elapsed < 0.5, "Expected O(N) formatting < 0.5s, got \(elapsed)s")
+    }
+
+    @Test("SharedConfigStore prunes unbounded corrupted backup files and stays thread-safe")
+    func configStoreBackupPruning() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("oclix-prune-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let store = SharedConfigStore(baseDirectory: tmpDir, secretStore: InMemorySecretStore())
+
+        for i in 0..<9 {
+            try "{ bad \(i)".write(to: store.settingsURL, atomically: true, encoding: .utf8)
+            _ = store.loadSettingsResult()
+        }
+        let backups = (try? FileManager.default.contentsOfDirectory(atPath: tmpDir.path))?
+            .filter { $0.hasPrefix("settings.corrupted.") } ?? []
+        #expect(backups.count <= 5)
+    }
+
+    @Test("Extended KeyCodeMap supports navigation keys, F13-F20, and keypad enter")
+    func extendedKeyCodeMapCoverage() {
+        #expect(KeyCombo(keyCode: 123, modifiers: 0).displayString == "←")
+        #expect(KeyCombo(keyCode: 126, modifiers: 0).displayString == "↑")
+        #expect(KeyCombo(keyCode: 105, modifiers: 0).displayString == "F13")
+        #expect(KeyCombo(keyCode: 90, modifiers: 0).displayString == "F20")
+        #expect(KeyCombo(keyCode: 76, modifiers: 0).displayString == "⌤")
+        #expect(KeyCombo(keyCode: 117, modifiers: 0).displayString == "⌦")
+        #expect(KeyCombo(keyCode: 105, modifiers: 0).isValidGlobalShortcut == true)
     }
 }

@@ -1,15 +1,23 @@
 import AppKit
 import ApplicationServices
+import Carbon
 import Foundation
 import OclixCore
 
 /// Monitors standalone modifier key gestures for SnapTraTranslator-style cursor hover OCR translation
 /// and authoritatively extracts focused Accessibility text selections (never mutating or guessing clipboard ownership).
+/// Performance & resilience hardened:
+/// - `.mouseMoved` monitors are attached STRICTLY on demand (0 idle wakeups on 120Hz displays!).
+/// - Resets gesture state on sleep/wake/screen-lock/app-switch and guards against macOS Secure Event Input stuck keys.
+/// - Runs AX selection extraction off the main thread with a 250ms messaging timeout.
 @MainActor
 public final class HoverLookupMonitor {
     private var globalMonitors: [Any] = []
     private var localMonitors: [Any] = []
-    private var resignObserver: NSObjectProtocol?
+    private var globalMoveMonitor: Any?
+    private var localMoveMonitor: Any?
+    private var lifecycleObservers: [NSObjectProtocol] = []
+    private var workspaceObservers: [NSObjectProtocol] = []
 
     private var isTriggerDown = false
     private var gestureDirty = false
@@ -19,9 +27,12 @@ public final class HoverLookupMonitor {
     private var activeModifierKeyCodes: Set<UInt16> = []
     private var triggerPhysicalKeyCode: UInt16?
     private var activeOrdinaryKeyCodes: Set<UInt16> = []
+    private var lastOrdinaryKeyEventAt: Date = .distantPast
     private var lastTriggerPressTime: Date = .distantPast
     private var lastLookupPoint: CGPoint = .zero
     private var lastLookedUpText: String = ""
+    private var lastConsumedAXSelection: String = ""
+    private var lastPermissionNoticeAt: Date = .distantPast
     private var activeHoverSessionID: UUID?
     private var hoverDebounceTask: Task<Void, Never>?
 
@@ -41,11 +52,12 @@ public final class HoverLookupMonitor {
     public var onHoverLookupText: ((String, CGPoint, UUID) -> Void)?
     public var onHoverDismissRequested: ((UUID) -> Void)?
     public var isPointInsideActivePopup: ((CGPoint) -> Bool)?
+    public var onPermissionRequired: ((String) -> Void)?
 
     public init() {}
 
     deinit {
-        // Explicit cleanup is driven by stopMonitoring() on MainActor
+        // Explicit teardown is driven by stopMonitoring() on MainActor
     }
 
     public func update(from settings: OclixSettings) {
@@ -55,6 +67,29 @@ public final class HoverLookupMonitor {
         preferSelectedText = settings.translation.selectionTranslateEnabled
         isOnlineEngine = settings.translation.engine != .appleOffline
         isEnabled = settings.enableTranslationModule && settings.translation.hoverEnabled
+        syncMouseMoveMonitors()
+    }
+
+    /// Rebuilds event monitors if previously incomplete (e.g. after user grants Accessibility permission).
+    public func rebuildMonitorsIfIncomplete() {
+        guard isEnabled, !monitorsComplete else { return }
+        startMonitoring()
+    }
+
+    /// Called when the translation popup is dismissed externally (ESC / click outside) so sticky mouse monitors
+    /// detach immediately and the user can immediately re-lookup the same word.
+    public func notifyPopupDismissedExternally() {
+        activeHoverSessionID = nil
+        lastLookedUpText = ""
+        syncMouseMoveMonitors()
+    }
+
+    private func handleMouseClickInterruption() {
+        // Only treat a click as interrupting a modifier chord when the trigger/modifier is actually held down!
+        // Ordinary clicks or text drag-selections must NEVER set `chordBlockedUntilAllReleased` and eat the next hover trigger.
+        if isTriggerDown || !previousRelevantModifiers.isEmpty {
+            markGestureDirty()
+        }
     }
 
     public func startMonitoring() {
@@ -68,8 +103,6 @@ public final class HoverLookupMonitor {
             return event
         }
 
-        // Track full press + release lifecycle of ordinary keys so slow chords (e.g. hold Option 1s, then press C)
-        // or keys held before modifier press NEVER trigger hover lookups or online requests!
         let gKeyDown = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
             let code = event.keyCode
             Task { @MainActor [weak self] in self?.handleOrdinaryKeyDown(code) }
@@ -89,32 +122,42 @@ public final class HoverLookupMonitor {
         }
 
         let gClick = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.markGestureDirty() }
+            Task { @MainActor [weak self] in self?.handleMouseClickInterruption() }
         }
         let lClick = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-            self?.markGestureDirty()
+            self?.handleMouseClickInterruption()
             return event
         }
 
-        let gMove = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.handleMouseMoved() }
-        }
-        let lMove = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
-            self?.handleMouseMoved()
-            return event
-        }
+        globalMonitors = [gFlags, gKeyDown, gKeyUp, gClick].compactMap { $0 }
+        localMonitors = [lFlags, lKeyDown, lKeyUp, lClick].compactMap { $0 }
+        monitorsComplete = (globalMonitors.count == 4 && localMonitors.count == 4)
 
-        globalMonitors = [gFlags, gKeyDown, gKeyUp, gClick, gMove].compactMap { $0 }
-        localMonitors = [lFlags, lKeyDown, lKeyUp, lClick, lMove].compactMap { $0 }
-        monitorsComplete = (globalMonitors.count == 5 && localMonitors.count == 5)
-
-        resignObserver = NotificationCenter.default.addObserver(
+        let nc = NotificationCenter.default
+        let resignObs = nc.addObserver(
             forName: NSApplication.didResignActiveNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.resetActiveGestureState()
+            Task { @MainActor [weak self] in self?.resetActiveGestureState() }
+        }
+        lifecycleObservers = [resignObs]
+
+        // Observe system sleep/wake, screen lock, and active-app changes so LSUIElement background
+        // gesture tracking can never stay permanently wedged after Secure Input or screen sleep!
+        let wsNC = NSWorkspace.shared.notificationCenter
+        let wsEvents: [NSNotification.Name] = [
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidSleepNotification,
+            NSWorkspace.sessionDidResignActiveNotification,
+            NSWorkspace.didActivateApplicationNotification
+        ]
+        workspaceObservers = wsEvents.map { name in
+            wsNC.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.resetActiveGestureState()
+                }
             }
         }
     }
@@ -122,20 +165,60 @@ public final class HoverLookupMonitor {
     public func stopMonitoring() {
         hoverDebounceTask?.cancel()
         hoverDebounceTask = nil
-        if let sid = activeHoverSessionID {
-            activeHoverSessionID = nil
-            onHoverDismissRequested?(sid)
-        }
+        let sidToDismiss = activeHoverSessionID
+        activeHoverSessionID = nil
+        detachMouseMoveMonitors()
+
         for m in globalMonitors { NSEvent.removeMonitor(m) }
         for m in localMonitors { NSEvent.removeMonitor(m) }
         globalMonitors.removeAll()
         localMonitors.removeAll()
         monitorsComplete = false
-        if let obs = resignObserver {
-            NotificationCenter.default.removeObserver(obs)
-            resignObserver = nil
-        }
+
+        let nc = NotificationCenter.default
+        for obs in lifecycleObservers { nc.removeObserver(obs) }
+        lifecycleObservers.removeAll()
+
+        let wsNC = NSWorkspace.shared.notificationCenter
+        for obs in workspaceObservers { wsNC.removeObserver(obs) }
+        workspaceObservers.removeAll()
+
         resetActiveGestureState()
+
+        if let sid = sidToDismiss {
+            DispatchQueue.main.async { [weak self] in
+                self?.onHoverDismissRequested?(sid)
+            }
+        }
+    }
+
+    /// Dynamically attaches `.mouseMoved` monitors ONLY while actively hovering (`holdContinuous` key held
+    /// or `shortPressSticky` card visible). Eliminates 100% of idle 120Hz mouse wakeups!
+    private func syncMouseMoveMonitors() {
+        let needsMove = isEnabled && (
+            (!isOnlineEngine && isTriggerDown && triggerMode == .holdContinuous)
+            || (!isTriggerDown && triggerMode == .shortPressSticky && activeHoverSessionID != nil)
+        )
+        if needsMove {
+            if globalMoveMonitor == nil {
+                globalMoveMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
+                    Task { @MainActor [weak self] in self?.handleMouseMoved() }
+                }
+            }
+            if localMoveMonitor == nil {
+                localMoveMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
+                    self?.handleMouseMoved()
+                    return event
+                }
+            }
+        } else {
+            detachMouseMoveMonitors()
+        }
+    }
+
+    private func detachMouseMoveMonitors() {
+        if let gm = globalMoveMonitor { NSEvent.removeMonitor(gm); globalMoveMonitor = nil }
+        if let lm = localMoveMonitor { NSEvent.removeMonitor(lm); localMoveMonitor = nil }
     }
 
     private func resetActiveGestureState() {
@@ -143,7 +226,6 @@ public final class HoverLookupMonitor {
         gestureDirty = false
         let liveMods = NSEvent.modifierFlags.intersection([.option, .control, .shift, .command, .function])
         previousRelevantModifiers = liveMods
-        // If any modifier is still physically held across focus loss/reset, block until ALL modifiers are released
         chordBlockedUntilAllReleased = !liveMods.isEmpty
         activeModifierKeyCodes.removeAll()
         triggerPhysicalKeyCode = nil
@@ -151,15 +233,18 @@ public final class HoverLookupMonitor {
         lastLookedUpText = ""
         hoverDebounceTask?.cancel()
         hoverDebounceTask = nil
+        syncMouseMoveMonitors()
     }
 
     private func handleOrdinaryKeyDown(_ keyCode: UInt16) {
         activeOrdinaryKeyCodes.insert(keyCode)
+        lastOrdinaryKeyEventAt = Date()
         markGestureDirty()
     }
 
     private func handleOrdinaryKeyUp(_ keyCode: UInt16) {
         activeOrdinaryKeyCodes.remove(keyCode)
+        lastOrdinaryKeyEventAt = Date()
         if activeOrdinaryKeyCodes.isEmpty && previousRelevantModifiers.isEmpty {
             chordBlockedUntilAllReleased = false
         }
@@ -180,8 +265,17 @@ public final class HoverLookupMonitor {
         let prev = previousRelevantModifiers
         previousRelevantModifiers = relevant
 
-        // Track physical left/right modifier keyCodes so pressing Left+Right Option or switching sides
-        // is reliably detected as a multi-key chord rather than a single standalone key tap!
+        // Recover gracefully if macOS Secure Event Input (password field) swallowed an earlier `.keyUp`
+        if !activeOrdinaryKeyCodes.isEmpty {
+            let staleTimeout = Date().timeIntervalSince(lastOrdinaryKeyEventAt) > 3.5
+            let stillPhysicallyHeld = activeOrdinaryKeyCodes.contains { code in
+                CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(code))
+            }
+            if staleTimeout || !stillPhysicallyHeld || IsSecureEventInputEnabled() {
+                activeOrdinaryKeyCodes.removeAll()
+            }
+        }
+
         let kc = event.keyCode
         if relevant.isEmpty {
             activeModifierKeyCodes.removeAll()
@@ -189,7 +283,6 @@ public final class HoverLookupMonitor {
             if !relevant.contains(keyFlag) {
                 activeModifierKeyCodes.remove(kc)
             } else if activeModifierKeyCodes.contains(kc) {
-                // Releasing one side while the opposite side of the same modifier remains held
                 activeModifierKeyCodes.remove(kc)
                 chordBlockedUntilAllReleased = true
                 if isTriggerDown { markGestureDirty() }
@@ -214,6 +307,7 @@ public final class HoverLookupMonitor {
                 if activeOrdinaryKeyCodes.isEmpty {
                     chordBlockedUntilAllReleased = false
                 }
+                syncMouseMoveMonitors()
             }
             if isTriggerDown {
                 handleTriggerRelease()
@@ -221,36 +315,38 @@ public final class HoverLookupMonitor {
             return
         }
 
-        // Start a fresh standalone gesture ONLY from clean idle state (no prior modifiers, single physical key, no ordinary keys held)
+        // Start a fresh standalone gesture ONLY from clean idle state
         if prev.isEmpty
             && activeOrdinaryKeyCodes.isEmpty
             && onlyTargetPressed
             && activeModifierKeyCodes.count == 1
             && !isTriggerDown
             && !chordBlockedUntilAllReleased {
-            // For online engines, refuse to start a gesture unless ALL global + local event monitors are active
-            if isOnlineEngine && !monitorsComplete { return }
+            if isOnlineEngine && !monitorsComplete {
+                notifyPermissionHintThrottled("accessibility")
+                return
+            }
 
             isTriggerDown = true
             triggerPhysicalKeyCode = activeModifierKeyCodes.first
             gestureDirty = false
             lastTriggerPressTime = Date()
             lastLookedUpText = ""
+            syncMouseMoveMonitors()
 
-            // For online engines, NEVER transmit text while key is still held down (even slowly):
-            // wait strictly for clean standalone key-up so slow chords can NEVER trigger unintended uploads!
             guard !isOnlineEngine else { return }
 
             switch triggerMode {
             case .holdContinuous:
-                scheduleHoverLookup(at: NSEvent.mouseLocation, delayMs: 200)
+                scheduleHoverLookup(at: NSEvent.mouseLocation, delayMs: 180)
             case .tapSingle:
                 break
             case .shortPressSticky:
-                scheduleHoverLookup(at: NSEvent.mouseLocation, delayMs: 220)
+                scheduleHoverLookup(at: NSEvent.mouseLocation, delayMs: 200)
             }
         } else if (!targetStillPressed || switchedPhysicalTrigger) && isTriggerDown {
             handleTriggerRelease()
+            syncMouseMoveMonitors()
         }
     }
 
@@ -261,7 +357,6 @@ public final class HoverLookupMonitor {
         triggerPhysicalKeyCode = nil
         gestureDirty = false
 
-        // When using an online engine, EVERY hover mode waits for clean standalone release AND complete monitors
         if isOnlineEngine {
             if monitorsComplete && !wasDirty && heldDuration <= 0.85 {
                 lastLookedUpText = ""
@@ -310,7 +405,7 @@ public final class HoverLookupMonitor {
         if !isOnlineEngine && isTriggerDown && !gestureDirty && !chordBlockedUntilAllReleased && triggerMode == .holdContinuous {
             let moved = hypot(current.x - lastLookupPoint.x, current.y - lastLookupPoint.y)
             if moved > 18 {
-                scheduleHoverLookup(at: current, delayMs: 180)
+                scheduleHoverLookup(at: current, delayMs: 160)
             }
         } else if !isTriggerDown && triggerMode == .shortPressSticky, let sid = activeHoverSessionID {
             if isPointInsideActivePopup?(current) == true {
@@ -320,6 +415,7 @@ public final class HoverLookupMonitor {
             if moved > 72 {
                 activeHoverSessionID = nil
                 lastLookedUpText = ""
+                syncMouseMoveMonitors()
                 onHoverDismissRequested?(sid)
             }
         }
@@ -347,14 +443,18 @@ public final class HoverLookupMonitor {
         if startedOnline && !monitorsComplete { return }
         if !startedOnline && triggerMode == .holdContinuous && !isTriggerDown { return }
 
-        if preferSelectedText, let selected = Self.extractAXSelectedText(), !selected.isEmpty {
+        // Only prefer AX selection when it is newly selected (never let a stale selection hijack hover OCR elsewhere!)
+        if preferSelectedText,
+           let selected = await Self.extractAXSelectedTextAsync(),
+           !selected.isEmpty,
+           selected != lastConsumedAXSelection {
             guard !Task.isCancelled, !gestureDirty, !chordBlockedUntilAllReleased, isOnlineEngine == startedOnline else { return }
             if !startedOnline && triggerMode == .holdContinuous && !isTriggerDown { return }
-            if selected != lastLookedUpText {
-                lastLookedUpText = selected
-                activeHoverSessionID = sessionID
-                onHoverLookupText?(selected, point, sessionID)
-            }
+            lastConsumedAXSelection = selected
+            lastLookedUpText = selected
+            activeHoverSessionID = sessionID
+            syncMouseMoveMonitors()
+            onHoverLookupText?(selected, point, sessionID)
             return
         }
 
@@ -379,12 +479,22 @@ public final class HoverLookupMonitor {
                 if candidate != lastLookedUpText {
                     lastLookedUpText = candidate
                     activeHoverSessionID = sessionID
+                    syncMouseMoveMonitors()
                     onHoverLookupText?(candidate, point, sessionID)
                 }
             }
+        } catch ScreenCaptureError.permissionDenied {
+            notifyPermissionHintThrottled("screen_recording")
         } catch {
-            // Silently ignore if screen recording permission hasn't been granted yet or cancelled
+            // Silently ignore transient cancellation or empty region
         }
+    }
+
+    private func notifyPermissionHintThrottled(_ kind: String) {
+        let now = Date()
+        guard now.timeIntervalSince(lastPermissionNoticeAt) > 10.0 else { return }
+        lastPermissionNoticeAt = now
+        onPermissionRequired?(kind)
     }
 
     private func targetModifierFlag() -> NSEvent.ModifierFlags {
@@ -397,40 +507,50 @@ public final class HoverLookupMonitor {
         }
     }
 
-    /// Maps physical macOS modifier keyCodes (left & right sides distinctly) to their logical ModifierFlags.
     private static func modifierFlag(forKeyCode keyCode: UInt16) -> NSEvent.ModifierFlags? {
         switch keyCode {
-        case 58, 61: return .option   // Left / Right Option
-        case 59, 62: return .control  // Left / Right Control
-        case 56, 60: return .shift    // Left / Right Shift
-        case 55, 54: return .command  // Left / Right Command
-        case 63: return .function     // Fn / Globe
+        case 58, 61: return .option
+        case 59, 62: return .control
+        case 56, 60: return .shift
+        case 55, 54: return .command
+        case 63: return .function
         default: return nil
         }
     }
 
-    // MARK: - Authoritative Accessibility Selection Extraction (Zero Clipboard Mutation)
+    // MARK: - Authoritative Off-Main Accessibility Selection Extraction (Zero Clipboard Mutation, 250ms Timeout)
 
-    /// Reads currently highlighted text directly from the focused UI element via macOS Accessibility API.
-    /// Deliberately NEVER synthesizes `⌘C` or mutates/guesses pasteboard ownership so concurrent clipboard
-    /// contents from other processes can never be leaked or overwritten.
-    public static func extractAXSelectedText() -> String? {
+    private nonisolated static let axQueue = DispatchQueue(label: "io.github.6667084.oclix.ax", qos: .userInitiated)
+
+    public nonisolated static func extractAXSelectedText() -> String? {
         guard AXIsProcessTrusted() else { return nil }
         let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, 0.25)
+
         var focusedObj: CFTypeRef?
         guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focusedObj) == .success,
               let focusedElement = focusedObj else {
             return nil
         }
 
-        var selectedObj: CFTypeRef?
         guard CFGetTypeID(focusedElement) == AXUIElementGetTypeID() else { return nil }
         let axElement = unsafeDowncast(focusedElement as AnyObject, to: AXUIElement.self)
+        AXUIElementSetMessagingTimeout(axElement, 0.25)
+
+        var selectedObj: CFTypeRef?
         guard AXUIElementCopyAttributeValue(axElement, kAXSelectedTextAttribute as CFString, &selectedObj) == .success,
               let text = selectedObj as? String else {
             return nil
         }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
+    }
+
+    public static func extractAXSelectedTextAsync() async -> String? {
+        await withCheckedContinuation { cont in
+            axQueue.async {
+                cont.resume(returning: Self.extractAXSelectedText())
+            }
+        }
     }
 }

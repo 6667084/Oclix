@@ -1,10 +1,11 @@
+import Darwin
 import Foundation
 
 /// Single source of truth for Oclix versioning across the GUI app, CLI, backups, and auto-updater.
 public enum OclixVersion {
     /// Fallback semantic version updated cleanly with each release.
-    public static let fallbackVersion = "1.1.0"
-    public static let fallbackBuildNumber = "2"
+    public static let fallbackVersion = "1.2.0"
+    public static let fallbackBuildNumber = "10200"
 
     /// Resolves the live bundle's CFBundleShortVersionString when running inside an `.app` or `.appex`,
     /// falling back to `fallbackVersion` when running via SwiftPM / CLI directly.
@@ -24,11 +25,20 @@ public enum OclixVersion {
         return fallbackBuildNumber
     }
 
+    /// True when an x86_64 slice is running under Rosetta 2 on Apple Silicon hardware.
+    public static var isRunningUnderRosetta: Bool {
+        var translated: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        let rc = sysctlbyname("sysctl.proc_translated", &translated, &size, nil, 0)
+        return rc == 0 && translated == 1
+    }
+
+    /// True host CPU architecture (accurately returns `"arm64"` even when running under Rosetta 2).
     public static var currentArchitectureIdentifier: String {
         #if arch(arm64)
         return "arm64"
         #elseif arch(x86_64)
-        return "x86_64"
+        return isRunningUnderRosetta ? "arm64" : "x86_64"
         #else
         return "universal"
         #endif
@@ -38,7 +48,7 @@ public enum OclixVersion {
         #if arch(arm64)
         return "Apple Silicon (arm64 Native)"
         #elseif arch(x86_64)
-        return "Intel (x86_64)"
+        return isRunningUnderRosetta ? "Apple Silicon (via Rosetta x86_64)" : "Intel (x86_64)"
         #else
         return "Universal"
         #endif

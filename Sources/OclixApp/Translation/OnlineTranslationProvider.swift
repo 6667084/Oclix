@@ -38,9 +38,25 @@ public enum OnlineTranslationProvider {
         case .appleOffline:
             return text
         case .openAICompatible:
+            let trimmedEndpoint = config.openAIEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard KeychainSecretStore.validatedOrigin(forEndpoint: trimmedEndpoint) != nil,
+                  let url = URL(string: trimmedEndpoint),
+                  let host = url.host else {
+                throw OnlineTranslationError.invalidEndpoint(
+                    "Invalid endpoint URL. Remote endpoints must use HTTPS; HTTP is only allowed on localhost/127.0.0.1."
+                )
+            }
+            let isLocalhost = KeychainSecretStore.isLoopbackHost(host)
+            // Read Keychain once up front for all chunks (eliminating per-chunk securityd IPC)
+            let key = config.currentOpenAIKey().trimmingCharacters(in: .whitespacesAndNewlines)
+            if key.isEmpty && !isLocalhost {
+                throw OnlineTranslationError.missingAPIKey("OpenAI-Compatible API (\(host))")
+            }
             return try await translateChunked(text: text, maxUTF8Bytes: 6000) { chunk in
                 try await translateOpenAI(
                     text: chunk,
+                    url: url,
+                    apiKey: key,
                     sourceCode: sourceCode,
                     targetCode: targetCode,
                     explicitSource: explicitSourceLanguage,
@@ -48,9 +64,14 @@ public enum OnlineTranslationProvider {
                 )
             }
         case .deepL:
+            let key = config.currentDeepLKey().trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else {
+                throw OnlineTranslationError.missingAPIKey("DeepL")
+            }
             return try await translateChunked(text: text, maxUTF8Bytes: 24_000) { chunk in
                 try await translateDeepL(
                     text: chunk,
+                    apiKey: key,
                     sourceCode: sourceCode,
                     targetCode: targetCode,
                     explicitSource: explicitSourceLanguage,
@@ -106,15 +127,18 @@ public enum OnlineTranslationProvider {
                 continue
             }
 
-            // Oversized single paragraph: split without introducing synthetic `\n\n` breaks
+            // Oversized single paragraph: split in O(N) tracking UTF-8 byte length incrementally
             var piece = ""
+            var pieceBytes = 0
             for ch in para {
-                let next = piece + String(ch)
-                if next.utf8.count > maxUTF8Bytes && !piece.isEmpty {
+                let chBytes = ch.utf8.count
+                if pieceBytes + chBytes > maxUTF8Bytes && !piece.isEmpty {
                     chunks.append(TextChunk(text: piece, trailingSeparator: ""))
                     piece = String(ch)
+                    pieceBytes = chBytes
                 } else {
-                    piece = next
+                    piece.append(ch)
+                    pieceBytes += chBytes
                 }
             }
             if !piece.isEmpty {
@@ -132,16 +156,42 @@ public enum OnlineTranslationProvider {
     private static func translateChunked(
         text: String,
         maxUTF8Bytes: Int,
-        worker: (String) async throws -> String
+        worker: @escaping @Sendable (String) async throws -> String
     ) async throws -> String {
         let chunks = chunkTextWithBoundaries(text, maxUTF8Bytes: maxUTF8Bytes)
-        var combined = ""
-        for (idx, chunk) in chunks.enumerated() {
+        if chunks.count == 1 {
             try Task.checkCancellation()
-            let translated = try await worker(chunk.text)
-            combined += translated
+            return try await worker(chunks[0].text)
+        }
+
+        // Bounded concurrency (up to 3 in-flight chunks) preserving exact paragraph order
+        let maxConcurrency = 3
+        var results = Array<String?>(repeating: nil, count: chunks.count)
+        try await withThrowingTaskGroup(of: (Int, String).self) { group in
+            var nextIdx = 0
+            func enqueue() {
+                guard nextIdx < chunks.count else { return }
+                let idx = nextIdx
+                let chunkText = chunks[idx].text
+                nextIdx += 1
+                group.addTask {
+                    try Task.checkCancellation()
+                    let out = try await worker(chunkText)
+                    return (idx, out)
+                }
+            }
+            for _ in 0..<min(maxConcurrency, chunks.count) { enqueue() }
+            while let (idx, translated) = try await group.next() {
+                results[idx] = translated
+                enqueue()
+            }
+        }
+
+        var combined = ""
+        for idx in 0..<chunks.count {
+            combined += results[idx] ?? ""
             if idx < chunks.count - 1 {
-                combined += chunk.trailingSeparator
+                combined += chunks[idx].trailingSeparator
             }
         }
         return combined
@@ -149,27 +199,13 @@ public enum OnlineTranslationProvider {
 
     private static func translateOpenAI(
         text: String,
+        url: URL,
+        apiKey: String,
         sourceCode: String,
         targetCode: String,
         explicitSource: Bool,
         config: OnlineTranslationConfig
     ) async throws -> String {
-        let trimmedEndpoint = config.openAIEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard KeychainSecretStore.validatedOrigin(forEndpoint: trimmedEndpoint) != nil,
-              let url = URL(string: trimmedEndpoint),
-              let host = url.host else {
-            throw OnlineTranslationError.invalidEndpoint(
-                "Invalid endpoint URL. Remote endpoints must use HTTPS; HTTP is only allowed on localhost/127.0.0.1."
-            )
-        }
-
-        let isLocalhost = KeychainSecretStore.isLoopbackHost(host)
-        // Always fetch credential strictly bound to this exact origin from macOS Keychain
-        let key = config.currentOpenAIKey().trimmingCharacters(in: .whitespacesAndNewlines)
-        if key.isEmpty && !isLocalhost {
-            throw OnlineTranslationError.missingAPIKey("OpenAI-Compatible API (\(host))")
-        }
-
         let targetName = SupportedLanguageOption.all.first(where: { $0.code == targetCode })?.nameEn ?? targetCode
         let sourceName = SupportedLanguageOption.all.first(where: { $0.code == sourceCode })?.nameEn ?? sourceCode
         let sourceClause = explicitSource ? "Source language: \(sourceName). " : ""
@@ -190,8 +226,8 @@ public enum OnlineTranslationProvider {
         request.httpMethod = "POST"
         request.timeoutInterval = 25
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if !key.isEmpty {
-            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        if !apiKey.isEmpty {
+            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
@@ -213,16 +249,12 @@ public enum OnlineTranslationProvider {
 
     private static func translateDeepL(
         text: String,
+        apiKey: String,
         sourceCode: String,
         targetCode: String,
         explicitSource: Bool,
         config: OnlineTranslationConfig
     ) async throws -> String {
-        let key = config.currentDeepLKey().trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else {
-            throw OnlineTranslationError.missingAPIKey("DeepL")
-        }
-
         let host = config.deepLUseFreeAPI ? "https://api-free.deepl.com/v2/translate" : "https://api.deepl.com/v2/translate"
         guard let url = URL(string: host) else {
             throw OnlineTranslationError.invalidEndpoint("Invalid DeepL endpoint URL.")
@@ -246,7 +278,7 @@ public enum OnlineTranslationProvider {
         request.httpMethod = "POST"
         request.timeoutInterval = 20
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("DeepL-Auth-Key \(key)", forHTTPHeaderField: "Authorization")
+        request.setValue("DeepL-Auth-Key \(apiKey)", forHTTPHeaderField: "Authorization")
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
         let (data, response) = try await SameOriginSession.data(for: request)
@@ -351,9 +383,13 @@ public enum OnlineTranslationProvider {
     }
 }
 
-/// Blocks cross-origin HTTP redirects (e.g. 307/302) so Authorization headers and user text
-/// are NEVER forwarded to a different host than the user's configured origin.
+/// Blocks cross-origin HTTP redirects (e.g. 307/302) while reusing per-origin URLSessions
+/// for TCP Keep-Alive, TLS 1.3 resumption, and HTTP/2 multiplexing.
 private final class SameOriginSession: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private static let poolLock = NSLock()
+    private nonisolated(unsafe) static var pooledSessions: [String: (session: URLSession, delegate: SameOriginSession)] = [:]
+    private static let maxPoolSize = 12
+
     private let allowedOrigin: String
 
     private init(allowedOrigin: String) {
@@ -365,12 +401,28 @@ private final class SameOriginSession: NSObject, URLSessionTaskDelegate, @unchec
               let origin = normalizedOriginAllowingQuery(url) else {
             throw OnlineTranslationError.invalidEndpoint("Invalid translation request URL.")
         }
+        let session = sharedSession(forOrigin: origin)
+        return try await session.data(for: request)
+    }
+
+    private static func sharedSession(forOrigin origin: String) -> URLSession {
+        poolLock.lock()
+        defer { poolLock.unlock() }
+        if let existing = pooledSessions[origin] {
+            return existing.session
+        }
+        if pooledSessions.count >= maxPoolSize, let oldestKey = pooledSessions.keys.first {
+            pooledSessions[oldestKey]?.session.finishTasksAndInvalidate()
+            pooledSessions.removeValue(forKey: oldestKey)
+        }
         let delegate = SameOriginSession(allowedOrigin: origin)
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = request.timeoutInterval
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 60
+        cfg.httpMaximumConnectionsPerHost = 4
         let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
-        return try await session.data(for: request)
+        pooledSessions[origin] = (session, delegate)
+        return session
     }
 
     private static func normalizedOriginAllowingQuery(_ url: URL) -> String? {

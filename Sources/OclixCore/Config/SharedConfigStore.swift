@@ -98,6 +98,7 @@ public final class SharedConfigStore: @unchecked Sendable {
     public let baseDirectory: URL
     private let fileManager: FileManager
     private let secretStore: any SecretStoring
+    private let ioLock = NSLock()
 
     public init(
         baseDirectory: URL? = nil,
@@ -147,9 +148,16 @@ public final class SharedConfigStore: @unchecked Sendable {
     }
 
     public func consumeLastUpdateResult() -> UpdateInstallRecord? {
-        guard fileManager.fileExists(atPath: lastUpdateResultURL.path),
-              let data = try? Data(contentsOf: lastUpdateResultURL),
+        ioLock.lock()
+        defer { ioLock.unlock() }
+        guard fileManager.fileExists(atPath: lastUpdateResultURL.path) else {
+            return nil
+        }
+        guard let data = try? Data(contentsOf: lastUpdateResultURL),
               let record = try? makeDecoder().decode(UpdateInstallRecord.self, from: data) else {
+            // Quarantine corrupted result record so it does not persist indefinitely
+            _ = preserveFileCopy(at: lastUpdateResultURL, prefix: "last-update-result.corrupted")
+            try? fileManager.removeItem(at: lastUpdateResultURL)
             return nil
         }
         try? fileManager.removeItem(at: lastUpdateResultURL)
@@ -273,6 +281,8 @@ public final class SharedConfigStore: @unchecked Sendable {
     }
 
     public func saveSettings(_ settings: OclixSettings) throws {
+        ioLock.lock()
+        defer { ioLock.unlock() }
         try ensureDirectory()
         var toWrite = sanitizeForPersistence(settings)
         toWrite.version = OclixSettings.schemaVersion
@@ -314,9 +324,30 @@ public final class SharedConfigStore: @unchecked Sendable {
         let backupURL = baseDirectory.appendingPathComponent("\(prefix).\(stamp)-\(tag).json")
         do {
             try fileManager.copyItem(at: sourceURL, to: backupURL)
+            pruneOldBackups(withPrefix: "\(prefix).", keepLatest: 5)
             return backupURL
         } catch {
             return nil
+        }
+    }
+
+    private func pruneOldBackups(withPrefix prefix: String, keepLatest: Int) {
+        guard let entries = try? fileManager.contentsOfDirectory(
+            at: baseDirectory,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        let matching = entries
+            .filter { $0.lastPathComponent.hasPrefix(prefix) }
+            .sorted { lhs, rhs in
+                let d1 = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let d2 = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                return d1 > d2
+            }
+        if matching.count > keepLatest {
+            for obsolete in matching.dropFirst(keepLatest) {
+                try? fileManager.removeItem(at: obsolete)
+            }
         }
     }
 
@@ -413,6 +444,8 @@ public final class SharedConfigStore: @unchecked Sendable {
     }
 
     public func saveHistory(_ records: [HistoryRecord]) throws {
+        ioLock.lock()
+        defer { ioLock.unlock() }
         try ensureDirectory()
         let trimmed = Array(records.prefix(500))
         let data = try makeEncoder().encode(trimmed)
@@ -430,6 +463,8 @@ public final class SharedConfigStore: @unchecked Sendable {
     }
 
     public func saveVocabulary(_ items: [VocabularyEntry]) throws {
+        ioLock.lock()
+        defer { ioLock.unlock() }
         try ensureDirectory()
         let data = try makeEncoder().encode(items)
         try data.write(to: vocabularyURL, options: .atomic)

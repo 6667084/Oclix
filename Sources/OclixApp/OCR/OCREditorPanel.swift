@@ -20,8 +20,8 @@ public final class OCREditorPanelController {
     ) {
         panel?.orderOut(nil)
 
-        let width: CGFloat = 540
-        let height: CGFloat = 360
+        let width: CGFloat = 560
+        let height: CGFloat = 390
         let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let origin = CGPoint(x: visible.midX - width / 2, y: visible.midY - height / 2)
@@ -35,6 +35,8 @@ public final class OCREditorPanelController {
         p.title = "Oclix OCR"
         p.level = .floating
         p.isFloatingPanel = true
+        p.minSize = NSSize(width: 480, height: 320)
+        p.setFrameAutosaveName("OclixOCREditorPanel")
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
         let detectedURLs: [URL] = promptOpenQRLinks ? output.allURLs : []
@@ -58,6 +60,11 @@ public final class OCREditorPanelController {
         NSApp.activate(ignoringOtherApps: true)
         self.panel = p
     }
+
+    public func close() {
+        panel?.orderOut(nil)
+        panel = nil
+    }
 }
 
 private struct OCREditorView: View {
@@ -73,6 +80,7 @@ private struct OCREditorView: View {
     @State private var formattingMode: TextFormattingMode
     @State private var lastAutoFormattedText: String
     @State private var copiedFlag = false
+    @State private var copyGeneration: Int = 0
 
     init(
         rawText: String,
@@ -99,16 +107,21 @@ private struct OCREditorView: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            HStack {
-                Picker("", selection: $formattingMode) {
+            HStack(spacing: 10) {
+                Text(L10n.tr("ocr.formatting_mode", language: language))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                // Use menu picker so long Chinese/English formatting mode titles are never truncated!
+                Picker(L10n.tr("ocr.formatting_mode", language: language), selection: $formattingMode) {
                     Text(L10n.tr("ocr.formatting.smart", language: language)).tag(TextFormattingMode.smartParagraph)
                     Text(L10n.tr("ocr.formatting.preserve", language: language)).tag(TextFormattingMode.preserveLines)
                     Text(L10n.tr("ocr.formatting.compact", language: language)).tag(TextFormattingMode.singleLine)
                 }
                 .labelsHidden()
-                .pickerStyle(.segmented)
+                .pickerStyle(.menu)
+                .accessibilityLabel(L10n.tr("ocr.formatting_mode", language: language))
                 .onChange(of: formattingMode) { _, newValue in
-                    // Preserve user manual edits: if edited, reformat the edited text rather than overwriting with rawText
                     let source = (text == lastAutoFormattedText) ? rawText : text
                     let reformatted = TextFormatting.format(source, mode: newValue, normalizeCJKSpacing: normalizeCJKSpacing)
                     text = reformatted
@@ -124,31 +137,37 @@ private struct OCREditorView: View {
                 .padding(6)
                 .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.12)))
+                .onChange(of: text) { _, _ in
+                    if copiedFlag { copiedFlag = false }
+                }
 
             if !detectedURLs.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(detectedURLs, id: \.absoluteString) { url in
-                        HStack(spacing: 8) {
-                            Image(systemName: "qrcode")
-                                .foregroundStyle(.blue)
-                            Text(url.absoluteString)
-                                .font(.system(size: 11.5, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
-                                .lineLimit(2)
-                                .help(url.absoluteString)
-                            Spacer()
-                            Button {
-                                NSWorkspace.shared.open(url)
-                            } label: {
-                                Label(L10n.tr("ocr.open_url", language: language), systemImage: "safari")
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(detectedURLs, id: \.absoluteString) { url in
+                            HStack(spacing: 8) {
+                                Image(systemName: "qrcode")
+                                    .foregroundStyle(Color.accentColor)
+                                Text(url.absoluteString)
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                                    .lineLimit(2)
+                                    .help(url.absoluteString)
+                                Spacer()
+                                Button {
+                                    NSWorkspace.shared.open(url)
+                                } label: {
+                                    Label(L10n.tr("ocr.open_url", language: language), systemImage: "safari")
+                                }
+                                .controlSize(.small)
                             }
-                            .controlSize(.small)
                         }
                     }
                 }
+                .frame(maxHeight: 84)
                 .padding(.horizontal, 8)
-                .padding(.vertical, 5)
+                .padding(.vertical, 6)
                 .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7))
             }
 
@@ -159,18 +178,31 @@ private struct OCREditorView: View {
 
                 Spacer()
 
+                Button(L10n.tr("ocr.close", language: language), action: onClose)
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut(.escape, modifiers: [])
+
                 Button {
                     let pb = NSPasteboard.general
                     pb.clearContents()
                     pb.setString(text, forType: .string)
                     copiedFlag = true
+                    copyGeneration &+= 1
+                    let gen = copyGeneration
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(1.5))
+                        if copyGeneration == gen {
+                            copiedFlag = false
+                        }
+                    }
                 } label: {
                     Label(
-                        copiedFlag ? "✓" : L10n.tr("ocr.copy_all", language: language),
-                        systemImage: "doc.on.doc"
+                        L10n.tr(copiedFlag ? "common.copied" : "ocr.copy_all", language: language),
+                        systemImage: copiedFlag ? "checkmark" : "doc.on.doc"
                     )
                 }
                 .buttonStyle(.bordered)
+                .accessibilityLabel(L10n.tr(copiedFlag ? "common.copied" : "ocr.copy_all", language: language))
 
                 if enableTranslate {
                     Button {
@@ -183,6 +215,6 @@ private struct OCREditorView: View {
             }
         }
         .padding(14)
-        .frame(minWidth: 480, minHeight: 300)
+        .frame(minWidth: 480, minHeight: 320)
     }
 }

@@ -13,7 +13,7 @@ public enum UpdateState: Equatable, Sendable {
     case downloading(info: ReleaseUpdateInfo, progress: Double, receivedBytes: Int64, totalBytes: Int64)
     case verifying(ReleaseUpdateInfo)
     case installingAndRestarting(ReleaseUpdateInfo)
-    case failed(String)
+    case failed(String, retryInfo: ReleaseUpdateInfo? = nil)
 
     public var availableUpdate: ReleaseUpdateInfo? {
         switch self {
@@ -22,6 +22,8 @@ public enum UpdateState: Equatable, Sendable {
              .verifying(let info),
              .installingAndRestarting(let info):
             return info
+        case .failed(_, let retryInfo):
+            return retryInfo
         default:
             return nil
         }
@@ -37,12 +39,10 @@ public enum UpdateState: Equatable, Sendable {
     }
 
     public var isCancellable: Bool {
-        switch self {
-        case .downloading, .verifying:
+        if case .downloading = self {
             return true
-        default:
-            return false
         }
+        return false
     }
 }
 
@@ -123,13 +123,20 @@ public enum UpdateError: LocalizedError, Sendable {
 public final class UpdateManager: ObservableObject {
     public static let shared = UpdateManager()
 
-    @Published public private(set) var state: UpdateState = .idle
+    @Published public private(set) var state: UpdateState = .idle {
+        didSet {
+            if oldValue.availableUpdate?.version != state.availableUpdate?.version {
+                onUpdateAvailabilityChanged?()
+            }
+        }
+    }
     @Published public private(set) var lastCheckedAt: Date?
 
     public var onUpdateAvailabilityChanged: (() -> Void)?
 
     private var activeOperationID = UUID()
     private var activeTask: Task<Void, Never>?
+    private var activeCheckIsUserInitiated = false
     private var activeDownloader: TrustedFileDownloader?
     private let autoCheckThrottleInterval: TimeInterval = 6 * 3600
 
@@ -142,15 +149,32 @@ public final class UpdateManager: ObservableObject {
         }
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(5))
-            await self?.checkForUpdates(userInitiated: false)
+            guard let self else { return }
+            // Re-check throttle & busy state after delay in case user checked manually in the meantime
+            if let last = self.lastCheckedAt, Date().timeIntervalSince(last) < self.autoCheckThrottleInterval {
+                return
+            }
+            guard !self.state.isBusy, self.activeTask == nil else { return }
+            await self.checkForUpdates(userInitiated: false)
         }
     }
 
-    public func checkForUpdates(userInitiated: Bool) async {
-        guard !state.isBusy, activeTask == nil else { return }
+    public func checkForUpdates(userInitiated: Bool, language: AppLanguage = .system) async {
+        if let running = activeTask {
+            // If a silent background check is already running and user clicks Check Now,
+            // elevate it to visible `.checking` and await its completion instead of silently ignoring the click!
+            if userInitiated && !state.isBusy {
+                activeCheckIsUserInitiated = true
+                state = .checking
+            }
+            await running.value
+            return
+        }
+        guard !state.isBusy else { return }
 
         let opID = UUID()
         activeOperationID = opID
+        activeCheckIsUserInitiated = userInitiated
         if userInitiated {
             state = .checking
         }
@@ -160,6 +184,7 @@ public final class UpdateManager: ObservableObject {
             defer {
                 if self.activeOperationID == opID {
                     self.activeTask = nil
+                    self.activeCheckIsUserInitiated = false
                 }
             }
             do {
@@ -186,8 +211,8 @@ public final class UpdateManager: ObservableObject {
                 case .manualDownloadOnly(let version, let pageURL, let reason):
                     self.state = .manualUpdateAvailable(version: version, releasePageURL: pageURL, reason: reason)
                 case .invalidRemoteVersion(let badTag, _):
-                    if userInitiated {
-                        self.state = .failed("Unable to parse release tag '\(badTag)' from GitHub.")
+                    if self.activeCheckIsUserInitiated {
+                        self.state = .failed(L10n.tr("update.invalid_remote_version", language: language, badTag))
                     }
                 }
                 self.onUpdateAvailabilityChanged?()
@@ -195,7 +220,7 @@ public final class UpdateManager: ObservableObject {
                 return
             } catch {
                 guard self.activeOperationID == opID else { return }
-                if userInitiated {
+                if self.activeCheckIsUserInitiated {
                     self.state = .failed(error.localizedDescription)
                 }
             }
@@ -388,27 +413,31 @@ public final class UpdateManager: ObservableObject {
             // Remove DMG once staged bundle is verified
             try? fm.removeItem(at: dmgLocalURL)
 
-            // 5. Copy the CURRENTLY INSTALLED TRUSTED CLI binary (verifying its static CDHash matches
-            //    our running bundle's sealed CLI binary so untrusted code is NEVER executed!).
-            guard let expectedCLIInfo = IPCPeerAuthenticator.readSigningInfo(at: trustedCurrentCLI),
-                  let expectedCLIHex = expectedCLIInfo.cdHash?.map({ String(format: "%02x", $0) }).joined() else {
-                throw UpdateError.updaterHelperMissing
-            }
+            // 5. Copy and verify CURRENTLY INSTALLED TRUSTED CLI binary off the main thread
             let standaloneUpdater = stagingRoot.appendingPathComponent("oclix-updater")
-            try fm.copyItem(at: trustedCurrentCLI, to: standaloneUpdater)
-            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: standaloneUpdater.path)
-            guard let copiedCLIInfo = IPCPeerAuthenticator.readSigningInfo(at: standaloneUpdater),
-                  copiedCLIInfo.cdHash?.map({ String(format: "%02x", $0) }).joined() == expectedCLIHex else {
-                throw UpdateError.codeSignatureInvalid("Copied updater helper CDHash changed before handoff.")
-            }
+            try await Task.detached(priority: .userInitiated) {
+                let fm = FileManager.default
+                guard let expectedCLIInfo = IPCPeerAuthenticator.readSigningInfo(at: trustedCurrentCLI),
+                      let expectedCLIHex = expectedCLIInfo.cdHash?.map({ String(format: "%02x", $0) }).joined() else {
+                    throw UpdateError.updaterHelperMissing
+                }
+                try fm.copyItem(at: trustedCurrentCLI, to: standaloneUpdater)
+                try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: standaloneUpdater.path)
+                guard let copiedCLIInfo = IPCPeerAuthenticator.readSigningInfo(at: standaloneUpdater),
+                      copiedCLIInfo.cdHash?.map({ String(format: "%02x", $0) }).joined() == expectedCLIHex else {
+                    throw UpdateError.codeSignatureInvalid("Copied updater helper CDHash changed before handoff.")
+                }
+            }.value
+            guard activeOperationID == opID else { return }
 
             // 6. Commit point (non-cancellable): launch detached native atomic swapper as normal user
             state = .installingAndRestarting(info)
-            let wasFinderEnabled = await PermissionManager.shared.checkFinderExtensionEnabled()
+            // Use fast cached Finder extension state to avoid a 10s pluginkit stall at the commit point
+            let wasFinderEnabled = PermissionManager.shared.snapshot.finderExtensionEnabled
             guard activeOperationID == opID else { return }
 
             let txID = UUID().uuidString
-            try launchDetachedNativeUpdater(
+            let helperPID = try launchDetachedNativeUpdater(
                 updaterExecutable: standaloneUpdater,
                 transactionID: txID,
                 oldPID: ProcessInfo.processInfo.processIdentifier,
@@ -420,10 +449,21 @@ public final class UpdateManager: ObservableObject {
                 expectedSignedCDHashes: expectedSignedCDHashes,
                 expectedTeamID: selfTeamID ?? ""
             )
+            // Persist initial `.prepared` journal BEFORE terminating so crashes leave zero orphan staging dirs
+            _ = AtomicBundleUpdater.writePreLaunchPreparedJournal(
+                transactionID: txID,
+                helperPID: helperPID,
+                targetAppPath: targetAppURL.path,
+                stagedAppPath: stagedAppURL.path,
+                stagingRootPath: stagingRoot.path,
+                expectedVersion: info.version.description,
+                expectedCDHashes: expectedSignedCDHashes,
+                reEnableFinderExtension: wasFinderEnabled
+            )
             handoffSucceeded = true
 
             // 7. Terminate current app cleanly so trusted helper performs journaled atomic swap, health ACK & relaunch
-            try? await Task.sleep(for: .milliseconds(120))
+            try? await Task.sleep(for: .milliseconds(150))
             NSApp.terminate(nil)
         } catch is CancellationError {
             if activeOperationID == opID {
@@ -435,11 +475,11 @@ public final class UpdateManager: ObservableObject {
             }
         } catch UpdateError.signatureMissingOrInvalid {
             if activeOperationID == opID {
-                state = .failed(L10n.tr("update.signature_invalid", language: language))
+                state = .failed(L10n.tr("update.signature_invalid", language: language), retryInfo: info)
             }
         } catch {
             if activeOperationID == opID {
-                state = .failed(error.localizedDescription)
+                state = .failed(error.localizedDescription, retryInfo: info)
             }
         }
     }
@@ -596,7 +636,7 @@ public final class UpdateManager: ObservableObject {
         reEnableFinderExtension: Bool,
         expectedSignedCDHashes: [String],
         expectedTeamID: String
-    ) throws {
+    ) throws -> Int32 {
         let proc = Process()
         proc.executableURL = updaterExecutable
         proc.arguments = [
@@ -616,19 +656,28 @@ public final class UpdateManager: ObservableObject {
         proc.standardError = FileHandle.nullDevice
         do {
             try proc.run()
+            return proc.processIdentifier
         } catch {
             throw UpdateError.launchHelperFailed(error.localizedDescription)
         }
     }
 }
 
-// MARK: - Per-Hop Redirect-Validating & Size-Capped Data Fetcher
+// MARK: - Per-Hop Redirect-Validating & Size-Capped Chunked Data Fetcher (Zero Byte-by-Byte Overhead)
 
-private final class TrustedDataFetcher: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+private final class TrustedDataFetcher: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let urlValidator: @Sendable (URL) -> Bool
+    private let maxBytes: Int
+    private let lock = NSLock()
+    private var buffer = Data()
+    private var continuation: CheckedContinuation<Data, Error>?
+    private var settled = false
+    private var session: URLSession?
+    private var dataTask: URLSessionDataTask?
 
-    private init(urlValidator: @escaping @Sendable (URL) -> Bool) {
+    private init(urlValidator: @escaping @Sendable (URL) -> Bool, maxBytes: Int) {
         self.urlValidator = urlValidator
+        self.maxBytes = maxBytes
     }
 
     static func fetch(
@@ -639,34 +688,62 @@ private final class TrustedDataFetcher: NSObject, URLSessionTaskDelegate, @unche
         guard let initialURL = request.url, urlValidator(initialURL) else {
             throw UpdateError.invalidResponse
         }
-        let delegate = TrustedDataFetcher(urlValidator: urlValidator)
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 15
-        cfg.timeoutIntervalForResource = 30
-        let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
+        let fetcher = TrustedDataFetcher(urlValidator: urlValidator, maxBytes: maxBytes)
+        return try await withTaskCancellationHandler {
+            try await fetcher.execute(request: request)
+        } onCancel: {
+            fetcher.cancel()
+        }
+    }
 
-        let (bytes, response) = try await session.bytes(for: request)
-        guard let http = response as? HTTPURLResponse,
-              let finalURL = http.url,
-              urlValidator(finalURL) else {
-            throw UpdateError.invalidResponse
-        }
-        guard (200...299).contains(http.statusCode) else {
-            throw UpdateError.httpStatus(http.statusCode)
-        }
-        if http.expectedContentLength > 0 && http.expectedContentLength > Int64(maxBytes) {
-            throw UpdateError.responseTooLarge
-        }
-
-        var collected = Data()
-        for try await byte in bytes {
-            if collected.count >= maxBytes {
-                throw UpdateError.responseTooLarge
+    private func execute(request: URLRequest) async throws -> Data {
+        try await withCheckedThrowingContinuation { cont in
+            lock.lock()
+            if settled {
+                lock.unlock()
+                cont.resume(throwing: CancellationError())
+                return
             }
-            collected.append(byte)
+            self.continuation = cont
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 15
+            cfg.timeoutIntervalForResource = 30
+            let sess = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+            self.session = sess
+            let task = sess.dataTask(with: request)
+            self.dataTask = task
+            lock.unlock()
+            task.resume()
         }
-        return collected
+    }
+
+    private func cancel() {
+        lock.lock()
+        let t = dataTask
+        lock.unlock()
+        t?.cancel()
+        finish(with: .failure(CancellationError()))
+    }
+
+    private func finish(with result: Result<Data, Error>) {
+        lock.lock()
+        if settled {
+            lock.unlock()
+            return
+        }
+        settled = true
+        let cont = continuation
+        let sess = session
+        continuation = nil
+        session = nil
+        dataTask = nil
+        lock.unlock()
+
+        sess?.invalidateAndCancel()
+        switch result {
+        case .success(let data): cont?.resume(returning: data)
+        case .failure(let err): cont?.resume(throwing: err)
+        }
     }
 
     func urlSession(
@@ -681,11 +758,70 @@ private final class TrustedDataFetcher: NSObject, URLSessionTaskDelegate, @unche
         } else {
             completionHandler(nil)
             task.cancel()
+            finish(with: .failure(UpdateError.invalidResponse))
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let http = response as? HTTPURLResponse,
+              let finalURL = http.url,
+              urlValidator(finalURL) else {
+            completionHandler(.cancel)
+            finish(with: .failure(UpdateError.invalidResponse))
+            return
+        }
+        guard (200...299).contains(http.statusCode) else {
+            completionHandler(.cancel)
+            finish(with: .failure(UpdateError.httpStatus(http.statusCode)))
+            return
+        }
+        if http.expectedContentLength > 0 && http.expectedContentLength > Int64(maxBytes) {
+            completionHandler(.cancel)
+            finish(with: .failure(UpdateError.responseTooLarge))
+            return
+        }
+        if http.expectedContentLength > 0 {
+            lock.lock()
+            buffer.reserveCapacity(min(maxBytes, Int(http.expectedContentLength)))
+            lock.unlock()
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        if buffer.count + data.count > maxBytes {
+            lock.unlock()
+            dataTask.cancel()
+            finish(with: .failure(UpdateError.responseTooLarge))
+            return
+        }
+        buffer.append(data)
+        lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error {
+            if (error as NSError).code == NSURLErrorCancelled {
+                finish(with: .failure(CancellationError()))
+            } else {
+                finish(with: .failure(error))
+            }
+        } else {
+            lock.lock()
+            let data = buffer
+            lock.unlock()
+            finish(with: .success(data))
         }
     }
 }
 
-// MARK: - Streaming Trusted File Downloader (Strict Per-Hop Redirect Policy + Cancellation)
+// MARK: - Streaming Trusted File Downloader (Strict Per-Hop Redirect Policy + Throttled Progress + Cancellation)
 
 private final class TrustedFileDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     private let lock = NSLock()
@@ -695,6 +831,9 @@ private final class TrustedFileDownloader: NSObject, URLSessionDownloadDelegate,
     private var onProgress: (@Sendable (Int64, Int64) -> Void)?
     private var continuation: CheckedContinuation<Void, Error>?
     private var settled = false
+    private var cancelledBeforeStart = false
+    private var lastProgressEmitTime: TimeInterval = 0
+    private var lastProgressFraction: Double = -1.0
 
     func download(
         from url: URL,
@@ -705,28 +844,40 @@ private final class TrustedFileDownloader: NSObject, URLSessionDownloadDelegate,
             throw UpdateError.invalidResponse
         }
 
-        try await withCheckedThrowingContinuation { cont in
-            lock.lock()
-            self.destinationURL = destination
-            self.onProgress = onProgress
-            self.continuation = cont
-            self.settled = false
-            let cfg = URLSessionConfiguration.ephemeral
-            cfg.timeoutIntervalForRequest = 30
-            cfg.timeoutIntervalForResource = 600
-            let sess = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
-            self.session = sess
-            var req = URLRequest(url: url)
-            req.setValue("Oclix/\(OclixVersion.current)", forHTTPHeaderField: "User-Agent")
-            let dlTask = sess.downloadTask(with: req)
-            self.task = dlTask
-            lock.unlock()
-            dlTask.resume()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                lock.lock()
+                if cancelledBeforeStart || settled {
+                    settled = true
+                    lock.unlock()
+                    cont.resume(throwing: UpdateError.cancelled)
+                    return
+                }
+                self.destinationURL = destination
+                self.onProgress = onProgress
+                self.continuation = cont
+                self.lastProgressEmitTime = 0
+                self.lastProgressFraction = -1.0
+                let cfg = URLSessionConfiguration.ephemeral
+                cfg.timeoutIntervalForRequest = 30
+                cfg.timeoutIntervalForResource = 600
+                let sess = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+                self.session = sess
+                var req = URLRequest(url: url)
+                req.setValue("Oclix/\(OclixVersion.current)", forHTTPHeaderField: "User-Agent")
+                let dlTask = sess.downloadTask(with: req)
+                self.task = dlTask
+                lock.unlock()
+                dlTask.resume()
+            }
+        } onCancel: {
+            self.cancel()
         }
     }
 
     func cancel() {
         lock.lock()
+        cancelledBeforeStart = true
         let t = task
         lock.unlock()
         t?.cancel()
@@ -785,8 +936,23 @@ private final class TrustedFileDownloader: NSObject, URLSessionDownloadDelegate,
             finish(with: .failure(UpdateError.responseTooLarge))
             return
         }
+        // Throttle UI progress notifications to <= 10 Hz or >= 1% delta so SwiftUI stays buttery smooth
+        let now = ProcessInfo.processInfo.systemUptime
+        let frac = totalBytesExpectedToWrite > 0
+            ? Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
+            : 0.0
         lock.lock()
-        let cb = onProgress
+        let shouldEmit = (now - lastProgressEmitTime >= 0.1)
+            || (abs(frac - lastProgressFraction) >= 0.01)
+            || (totalBytesExpectedToWrite > 0 && totalBytesWritten >= totalBytesExpectedToWrite)
+        let cb: (@Sendable (Int64, Int64) -> Void)?
+        if shouldEmit {
+            lastProgressEmitTime = now
+            lastProgressFraction = frac
+            cb = onProgress
+        } else {
+            cb = nil
+        }
         lock.unlock()
         cb?(totalBytesWritten, totalBytesExpectedToWrite)
     }

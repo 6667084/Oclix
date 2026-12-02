@@ -3,13 +3,39 @@ import Foundation
 import OclixCore
 
 public enum AppScanner {
-    /// Scans macOS for installed apps from PresetCatalog (terminals, IDEs, editors, notes, design tools).
-    @MainActor
+    /// Scans macOS off the main thread for installed apps from PresetCatalog (including `~/Applications`
+    /// and JetBrains Toolbox directories), and refreshes stale paths for existing entries when moved.
+    public static func scanInstalledPresetsAsync(
+        existing: [ExternalAppItem] = []
+    ) async -> (apps: [ExternalAppItem], addedCount: Int) {
+        await Task.detached(priority: .userInitiated) {
+            scanInstalledPresetsSync(existing: existing)
+        }.value
+    }
+
     public static func scanInstalledPresets(existing: [ExternalAppItem] = []) -> [ExternalAppItem] {
-        var result = existing
-        var existingBundleIDs = Set(existing.map(\.bundleIdentifier))
-        var existingPaths = Set(existing.map(\.appPath))
+        scanInstalledPresetsSync(existing: existing).apps
+    }
+
+    private static func scanInstalledPresetsSync(
+        existing: [ExternalAppItem]
+    ) -> (apps: [ExternalAppItem], addedCount: Int) {
         let fm = FileManager.default
+        let userAppsDir = fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path
+        var result = existing
+
+        // Refresh broken paths on existing entries when LaunchServices knows the new location
+        for idx in result.indices {
+            if !fm.fileExists(atPath: result[idx].appPath),
+               !result[idx].bundleIdentifier.isEmpty,
+               let relocated = NSWorkspace.shared.urlForApplication(withBundleIdentifier: result[idx].bundleIdentifier) {
+                result[idx].appPath = relocated.path
+            }
+        }
+
+        var existingBundleIDs = Set(result.map(\.bundleIdentifier))
+        var existingPaths = Set(result.map(\.appPath))
+        var addedCount = 0
 
         for preset in PresetCatalog.knownApps {
             var resolvedURL: URL?
@@ -24,7 +50,13 @@ public enum AppScanner {
             }
 
             if resolvedURL == nil {
-                for path in preset.candidatePaths where fm.fileExists(atPath: path) {
+                var expandedCandidates = preset.candidatePaths
+                for path in preset.candidatePaths where path.hasPrefix("/Applications/") {
+                    let appName = String(path.dropFirst("/Applications/".count))
+                    expandedCandidates.append("\(userAppsDir)/\(appName)")
+                    expandedCandidates.append("\(userAppsDir)/JetBrains Toolbox/\(appName)")
+                }
+                for path in expandedCandidates where fm.fileExists(atPath: path) {
                     resolvedURL = URL(fileURLWithPath: path)
                     if let bundle = Bundle(url: URL(fileURLWithPath: path)), let bid = bundle.bundleIdentifier {
                         resolvedBundleID = bid
@@ -40,6 +72,7 @@ public enum AppScanner {
 
             existingBundleIDs.insert(resolvedBundleID)
             existingPaths.insert(appURL.path)
+            addedCount += 1
 
             result.append(ExternalAppItem(
                 name: preset.name,
@@ -54,6 +87,42 @@ public enum AppScanner {
             ))
         }
 
-        return result
+        return (result, addedCount)
+    }
+}
+
+/// Thread-safe in-memory icon cache so SwiftUI views never hit LaunchServices/disk synchronously inside `body`.
+@MainActor
+public final class AppIconCache: ObservableObject {
+    public static let shared = AppIconCache()
+
+    private let cache = NSCache<NSString, NSImage>()
+    private var inFlight = Set<String>()
+    @Published public private(set) var revision: UInt = 0
+
+    private init() {
+        cache.countLimit = 128
+    }
+
+    public func icon(forPath path: String) -> NSImage {
+        let key = path as NSString
+        if let hit = cache.object(forKey: key) {
+            return hit
+        }
+        if !inFlight.contains(path) {
+            inFlight.insert(path)
+            Task.detached(priority: .utility) { [weak self] in
+                let img = NSWorkspace.shared.icon(forFile: path)
+                img.size = NSSize(width: 20, height: 20)
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.cache.setObject(img, forKey: path as NSString)
+                    self.inFlight.remove(path)
+                    self.revision &+= 1
+                }
+            }
+        }
+        return NSImage(systemSymbolName: "app.dashed", accessibilityDescription: nil)
+            ?? NSImage(size: NSSize(width: 20, height: 20))
     }
 }

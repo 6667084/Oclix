@@ -19,22 +19,24 @@ public enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
     case ocr
     case translation
     case shortcuts
-    case permissions
     case backup
 
     public var id: String { rawValue }
 }
 
 @MainActor
-public final class WindowRouter: ObservableObject {
+public final class WindowRouter: NSObject, ObservableObject, NSWindowDelegate {
     @Published public var selectedDashboardTab: DashboardTab = .overview
     @Published public var selectedSettingsTab: SettingsTab = .general
+
+    public var onWindowWillClose: (() -> Void)?
 
     private var dashboardWindow: NSWindow?
     private let coordinator: AppCoordinator
 
     public init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
+        super.init()
 
         coordinator.onOpenDashboardTab = { [weak self] tab in
             self?.openDashboard(tab: tab)
@@ -45,8 +47,10 @@ public final class WindowRouter: ObservableObject {
         }
     }
 
-    public func openDashboard(tab: DashboardTab = .overview) {
-        selectedDashboardTab = tab
+    public func openDashboard(tab: DashboardTab? = nil) {
+        if let tab {
+            selectedDashboardTab = tab
+        }
 
         if let existing = dashboardWindow {
             existing.makeKeyAndOrderFront(nil)
@@ -65,6 +69,7 @@ public final class WindowRouter: ObservableObject {
         window.minSize = NSSize(width: 820, height: 540)
         window.center()
         window.isReleasedWhenClosed = false
+        window.delegate = self
         window.contentView = NSHostingView(
             rootView: DashboardView(coordinator: coordinator, router: self)
         )
@@ -72,5 +77,13 @@ public final class WindowRouter: ObservableObject {
         self.dashboardWindow = window
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    public func notifyWindowClosing() {
+        onWindowWillClose?()
+    }
+
+    public func windowWillClose(_ notification: Notification) {
+        notifyWindowClosing()
     }
 }

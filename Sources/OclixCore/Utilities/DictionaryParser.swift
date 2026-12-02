@@ -29,6 +29,17 @@ public enum DictionaryParser {
         ("连词", "conj.")
     ]
 
+    private static let whitespaceCollapseRegex = try! NSRegularExpression(pattern: #"\s+"#)
+    private static let phoneticRegexes: [NSRegularExpression] = [
+        try! NSRegularExpression(pattern: #"(?:^|[\s,(])(/[^\s/\n][^/\n]{0,40}/)"#),
+        try! NSRegularExpression(pattern: #"(?:^|[\s,(])(\|[^\|\n]{1,42}\|)"#),
+        try! NSRegularExpression(pattern: #"(?:^|[\s,(])(\[[^\]\n]{1,42}\])"#)
+    ]
+    private static let posSplitRegex = try! NSRegularExpression(
+        pattern: #"(?=(?:\b(?:noun|verb|adjective|adverb|preposition|conjunction|pronoun|exclamation|interjection|determiner)\b|\b(?:vt|vi|n|v|adj|adv|prep|conj|pron)\.(?=\s|$)))"#,
+        options: [.caseInsensitive]
+    )
+
     /// Parses raw text from macOS Dictionary Services (`DCSCopyTextDefinition`) into structured phonetics and POS-grouped senses.
     public static func parse(word: String, rawDefinition: String) -> DictionaryEntry {
         let cleaned = rawDefinition
@@ -38,9 +49,12 @@ public enum DictionaryParser {
         let phonetic = extractPhonetic(from: cleaned)
         let senses = extractSenses(from: cleaned, word: word)
 
-        let summary = cleaned
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .prefix(240)
+        let collapsed = whitespaceCollapseRegex.stringByReplacingMatches(
+            in: cleaned,
+            range: NSRange(location: 0, length: (cleaned as NSString).length),
+            withTemplate: " "
+        )
+        let summary = collapsed.prefix(240)
 
         return DictionaryEntry(
             word: word,
@@ -55,16 +69,11 @@ public enum DictionaryParser {
     public static func extractPhonetic(from text: String) -> String? {
         let firstLine = text.components(separatedBy: CharacterSet.newlines).first ?? text
         let headerRegion = String(firstLine.prefix(120))
+        let ns = headerRegion as NSString
+        let fullRange = NSRange(location: 0, length: ns.length)
 
-        let patterns = [
-            #"(?:^|[\s,(])(/[^\s/\n][^/\n]{0,40}/)"#,
-            #"(?:^|[\s,(])(\|[^\|\n]{1,42}\|)"#,
-            #"(?:^|[\s,(])(\[[^\]\n]{1,42}\])"#
-        ]
-        for pattern in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
-            let ns = headerRegion as NSString
-            let matches = regex.matches(in: headerRegion, range: NSRange(location: 0, length: ns.length))
+        for regex in phoneticRegexes {
+            let matches = regex.matches(in: headerRegion, range: fullRange)
             for match in matches where match.numberOfRanges > 1 {
                 let candidate = ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespaces)
                 if isPlausiblePhonetic(candidate) {
@@ -157,12 +166,8 @@ public enum DictionaryParser {
     }
 
     private static func splitByPOSMarkers(_ text: String) -> [String] {
-        let pattern = #"(?=(?:\b(?:noun|verb|adjective|adverb|preposition|conjunction|pronoun|exclamation|interjection|determiner)\b|\b(?:vt|vi|n|v|adj|adv|prep|conj|pron)\.(?=\s|$)))"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
-            return [text]
-        }
         let ns = text as NSString
-        let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        let matches = posSplitRegex.matches(in: text, range: NSRange(location: 0, length: ns.length))
         guard !matches.isEmpty else { return [text] }
 
         var parts: [String] = []

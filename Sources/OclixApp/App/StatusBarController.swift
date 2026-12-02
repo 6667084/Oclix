@@ -34,8 +34,6 @@ public final class StatusBarController: NSObject {
         }
         button.toolTip = "Oclix"
 
-        // Receive real drag-and-drop hit testing directly (never return nil from hitTest)
-        // and forward left/right clicks cleanly to the status bar button so menu clicks still work identically.
         let dropView = StatusBarDropView(frame: button.bounds)
         dropView.autoresizingMask = [.width, .height]
         dropView.onFilesDropped = { [weak self] urls in
@@ -113,11 +111,21 @@ public final class StatusBarController: NSObject {
             menu.addItem(hoverItem)
         }
 
+        if !coordinator.settings.enableOCRModule || !coordinator.settings.enableTranslationModule {
+            let disabledHint = makeItem(
+                title: L10n.tr("menu.manage_modules", language: lang),
+                symbol: "switch.2",
+                shortcutHint: nil,
+                action: #selector(handleOpenModules)
+            )
+            menu.addItem(disabledHint)
+        }
+
         menu.addItem(.separator())
 
         // Recent history submenu
         let recentParent = NSMenuItem(title: L10n.tr("menu.recent_history", language: lang), action: nil, keyEquivalent: "")
-        recentParent.image = NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: nil)
+        recentParent.image = configuredMenuSymbol("clock.arrow.circlepath")
         let recentMenu = NSMenu()
         if coordinator.history.isEmpty {
             let empty = NSMenuItem(title: L10n.tr("menu.no_history", language: lang), action: nil, keyEquivalent: "")
@@ -184,6 +192,12 @@ public final class StatusBarController: NSObject {
         statusItem.menu = menu
     }
 
+    private func configuredMenuSymbol(_ symbol: String) -> NSImage? {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .regular)
+        return NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+            .withSymbolConfiguration(cfg)
+    }
+
     private func makeItem(
         title: String,
         symbol: String,
@@ -194,10 +208,7 @@ public final class StatusBarController: NSObject {
         let displayTitle = shortcutHint.map { "\(title)  [\($0)]" } ?? title
         let item = NSMenuItem(title: displayTitle, action: action, keyEquivalent: keyEquivalent)
         item.target = self
-        if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
-            img.size = NSSize(width: 15, height: 15)
-            item.image = img
-        }
+        item.image = configuredMenuSymbol(symbol)
         return item
     }
 
@@ -207,26 +218,39 @@ public final class StatusBarController: NSObject {
     @objc private func handleClipboardOCR() { coordinator.triggerClipboardOCR() }
     @objc private func handleSelectionTranslate() { coordinator.triggerSelectionTranslate() }
     @objc private func handleToggleHover() {
-        coordinator.updateSettings { $0.translation.hoverEnabled.toggle() }
+        coordinator.toggleHoverWithFeedback()
     }
-    @objc private func handleOpenDashboard() { router.openDashboard(tab: .overview) }
+    @objc private func handleOpenDashboard() { router.openDashboard(tab: nil) }
     @objc private func handleOpenPermissions() { router.openDashboard(tab: .permissions) }
+    @objc private func handleOpenModules() {
+        router.selectedSettingsTab = .modules
+        router.openDashboard(tab: .settings)
+    }
     @objc private func handleOpenSettings() {
-        router.selectedSettingsTab = .general
         router.openDashboard(tab: .settings)
     }
     @objc private func handleCheckUpdates() {
         router.selectedSettingsTab = .backup
         router.openDashboard(tab: .settings)
         Task { @MainActor in
-            await UpdateManager.shared.checkForUpdates(userInitiated: true)
+            await UpdateManager.shared.checkForUpdates(userInitiated: true, language: coordinator.settings.language)
         }
     }
     @objc private func handleInstallAvailableUpdate() {
         router.selectedSettingsTab = .backup
         router.openDashboard(tab: .settings)
         if let info = UpdateManager.shared.state.availableUpdate {
-            UpdateManager.shared.installUpdateAndRestart(info, language: coordinator.settings.language)
+            let lang = coordinator.settings.language
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText = L10n.tr("update.available_title", language: lang, info.version.description)
+            alert.informativeText = L10n.tr("update.available_desc", language: lang)
+            alert.addButton(withTitle: L10n.tr("update.install_restart", language: lang, info.version.description))
+            alert.addButton(withTitle: L10n.tr("common.cancel", language: lang))
+            if alert.runModal() == .alertFirstButtonReturn {
+                UpdateManager.shared.installUpdateAndRestart(info, language: lang)
+            }
         }
     }
     @objc private func handleQuit() { NSApp.terminate(nil) }
@@ -235,12 +259,14 @@ public final class StatusBarController: NSObject {
         guard let text = sender.representedObject as? String else { return }
         let pb = NSPasteboard.general
         pb.clearContents()
-        pb.setString(text, forType: .string)
+        let ok = pb.setString(text, forType: .string)
+        coordinator.toastController.showMessage(
+            L10n.tr(ok ? "common.copied" : "ocr.copy_failed", language: coordinator.settings.language),
+            style: ok ? .success : .error
+        )
     }
 }
 
-/// Interactive drag-and-drop overlay attached to NSStatusBarButton.
-/// Keeps default hitTest so macOS delivers file drags reliably, while forwarding clicks to open the menu.
 private final class StatusBarDropView: NSView {
     var onFilesDropped: (([URL]) -> Void)?
     var onButtonClicked: (() -> Void)?

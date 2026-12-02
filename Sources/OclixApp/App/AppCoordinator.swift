@@ -1,4 +1,5 @@
 import AppKit
+import CoreFoundation
 import Foundation
 import OclixCore
 import SwiftUI
@@ -26,25 +27,47 @@ public final class AppCoordinator: ObservableObject {
     @Published public private(set) var hasUnrecoveredCorruptedSettings = false
     @Published public private(set) var hasUnrecoveredCorruptedHistory = false
     @Published public private(set) var ipcStartupStatus: IPCServerStartResult = .bindFailed("Not started")
+    @Published public private(set) var isIPCDedupCorrupted = false
+    @Published public private(set) var isScanningApps = false
 
     public var isEssentialServicesHealthy: Bool {
         if ipcStartupStatus.isStarted { return true }
-        // Only healthy without IPC when the Finder right-click module is disabled;
-        // if enabled and socket failed or path exceeded OS sun_path limit, report unhealthy!
+        // Do NOT treat OS sun_path length overflow as an update failure (avoids false rollback loops
+        // on machines with long home directories); UI still surfaces explicit diagnostics.
+        if case .socketPathTooLong = ipcStartupStatus { return true }
         return !settings.enableRightClickModule
+    }
+
+    public var preferredTranslationCheckPair: (source: String, target: String) {
+        if settings.translation.directionMode == .fixedPair {
+            return (settings.translation.fixedSourceLanguage, settings.translation.fixedTargetLanguage)
+        }
+        return ("en", "zh-Hans")
     }
 
     public var onMenuRefreshNeeded: (() -> Void)?
     public var onOpenDashboardTab: ((DashboardTab) -> Void)?
     public var onOpenSettingsTab: ((SettingsTab) -> Void)?
     public var onHandoffURLsReceived: (([URL]) -> Void)?
+    public var onActivateDashboardRequested: (() -> Void)?
 
     private var ipcServer: OclixIPCServer?
+    private var ipcRestartAttempts = 0
+    private var ipcRestartTask: Task<Void, Never>?
+    private var ipcStableResetTask: Task<Void, Never>?
     private var didMigrateLegacyCredentials = false
-    private var pendingHistoryPruneError: String?
     private var historyPruneTimer: Timer?
     private var wakeObserver: NSObjectProtocol?
+    private var becomeActiveObserver: NSObjectProtocol?
     private let snapshotBox: LockedFinderSnapshotBox
+    private var isShuttingDown = false
+    private var hasLoadedInitialData = false
+    private var pendingEarlyHistory: [HistoryRecord] = []
+    private var pendingHistoryRemovedIDs: Set<UUID> = []
+    private var pendingHistoryClearedBeforeLoad = false
+    private var pendingEarlyVocabAdds: [VocabularyEntry] = []
+    private var pendingEarlyVocabRemovedKeys: Set<String> = []
+    private var pendingEarlyVocabRemovedIDs: Set<UUID> = []
 
     // Unified request lifecycle & cancellation tokens for OCR & Translation
     private var activeOCRRequestID = UUID()
@@ -70,7 +93,6 @@ public final class AppCoordinator: ObservableObject {
         var loaded: OclixSettings
         switch loadResult {
         case .loaded(var s):
-            // Explicit one-time legacy credential migration (never runs inside generic read-only loads)
             let migration = configStore.migrateLegacyCredentialsIfNeeded(&s)
             loaded = s
             self.didMigrateLegacyCredentials = migration.migratedAny
@@ -83,43 +105,18 @@ public final class AppCoordinator: ObservableObject {
             self.hasUnrecoveredCorruptedSettings = true
         }
 
-        if !loaded.rightClick.hasScannedInitialApps {
-            loaded.rightClick.externalApps = AppScanner.scanInstalledPresets()
-            loaded.rightClick.hasScannedInitialApps = true
-        }
-
         loaded.launchAtLogin = LaunchAtLoginManager.isEnabled
 
         self.settings = loaded
         self.snapshotBox = LockedFinderSnapshotBox(initial: loaded.makeFinderSnapshot())
-
-        // CRITICAL (P1-4): When settings.json is corrupted, retention policy is UNKNOWN -> load history READ-ONLY
-        // without pruning so healthy history older than default 30 days is NEVER deleted!
-        let histResult: HistoryLoadResult = hasUnrecoveredCorruptedSettings
-            ? configStore.loadHistoryReadOnly()
-            : configStore.loadAndPruneHistoryResult(retentionDays: loaded.historyRetentionDays)
-
-        switch histResult {
-        case .loaded(let records, _, let persistError):
-            self.history = records
-            self.pendingHistoryPruneError = persistError
-        case .notFound:
-            self.history = []
-        case .corrupted(let backupURL, _):
-            self.history = []
-            self.corruptedHistoryBackupURL = backupURL
-            self.hasUnrecoveredCorruptedHistory = true
-        }
-
-        self.vocabulary = configStore.loadVocabulary()
 
         wireCallbacks()
         startAuthenticatedIPCServer()
     }
 
     public func bootstrap(launchedPostUpdate: Bool = false) {
-        // Recover any genuinely interrupted update transaction ONLY when not inside a live `--post-update` launch
-        // (prevents deleting staging/backup/ACK dir before OclixMain writes the startup ACK!).
+        isShuttingDown = false
+
         AtomicBundleUpdater.recoverInterruptedTransactionIfNeeded(
             launchedPostUpdate: launchedPostUpdate,
             isHealthy: isEssentialServicesHealthy,
@@ -128,20 +125,20 @@ public final class AppCoordinator: ObservableObject {
         )
 
         applyDockAndAppearance()
-        AppleTranslationBridge.shared.ensureStarted()
         registerShortcuts()
         hoverMonitor.update(from: settings)
         schedulePeriodicHistoryPruning()
+        installAppLifecycleObservers()
 
         if hasUnrecoveredCorruptedSettings {
             toastController.showMessage(
                 L10n.tr("backup.config_corrupted", language: settings.language),
-                isError: true
+                style: .error
             )
         } else if let warning = legacyMigrationWarning {
             toastController.showMessage(
                 L10n.tr("backup.legacy_key_warning", language: settings.language, warning),
-                isError: true
+                style: .error
             )
             pingFinderSnapshotChanged()
         } else if didMigrateLegacyCredentials || !FileManager.default.fileExists(atPath: configStore.settingsURL.path) {
@@ -154,20 +151,7 @@ public final class AppCoordinator: ObservableObject {
         if case .socketPathTooLong(_, let bytes, let maxBytes) = ipcStartupStatus {
             toastController.showMessage(
                 L10n.tr("rc.ipc_path_too_long", language: settings.language, bytes, maxBytes),
-                isError: true
-            )
-        }
-
-        if hasUnrecoveredCorruptedHistory {
-            toastController.showMessage(
-                L10n.tr("backup.history_corrupted", language: settings.language),
-                isError: true
-            )
-        } else if let pruneErr = pendingHistoryPruneError {
-            pendingHistoryPruneError = nil
-            toastController.showMessage(
-                L10n.tr("common.save_failed", language: settings.language, pruneErr),
-                isError: true
+                style: .error
             )
         }
 
@@ -180,32 +164,34 @@ public final class AppCoordinator: ObservableObject {
                 if let extWarn = effectiveExtWarn, !extWarn.isEmpty {
                     msg += " (" + L10n.tr("update.extension_warning", language: settings.language, extWarn) + ")"
                 }
-                toastController.showMessage(msg, isError: true)
+                toastController.showMessage(msg, style: .error)
             } else if updateRecord.succeeded {
                 if let extWarn = effectiveExtWarn, !extWarn.isEmpty {
                     toastController.showMessage(
                         L10n.tr("update.extension_warning", language: settings.language, extWarn),
-                        isError: true
+                        style: .error
                     )
                 } else if launchedPostUpdate {
                     toastController.showMessage(
-                        L10n.tr("update.updated_toast", language: settings.language, OclixVersion.current)
+                        L10n.tr("update.updated_toast", language: settings.language, OclixVersion.current),
+                        style: .success
                     )
                 }
             } else if !updateRecord.succeeded {
                 toastController.showMessage(
                     L10n.tr("update.failed", language: settings.language, updateRecord.message),
-                    isError: true
+                    style: .error
                 )
             }
         } else if let extWarn = pendingExtWarning, !extWarn.isEmpty {
             toastController.showMessage(
                 L10n.tr("update.extension_warning", language: settings.language, extWarn),
-                isError: true
+                style: .error
             )
         } else if launchedPostUpdate {
             toastController.showMessage(
-                L10n.tr("update.updated_toast", language: settings.language, OclixVersion.current)
+                L10n.tr("update.updated_toast", language: settings.language, OclixVersion.current),
+                style: .success
             )
         }
 
@@ -214,31 +200,173 @@ public final class AppCoordinator: ObservableObject {
         }
         UpdateManager.shared.scheduleStartupCheckIfEnabled(autoCheckEnabled: settings.autoCheckUpdates)
 
+        // Defer disk-heavy history/vocabulary load, initial app scan, and permission probes off synchronous cold start
+        loadInitialDataAsync()
+
+        if !settings.rightClick.hasScannedInitialApps && !hasUnrecoveredCorruptedSettings {
+            Task { @MainActor [weak self] in
+                await self?.performInitialAppScanAsync()
+            }
+        }
+
+        let pair = preferredTranslationCheckPair
         Task { @MainActor in
-            await PermissionManager.shared.refreshAll()
+            await PermissionManager.shared.refreshAll(
+                force: false,
+                translationSource: pair.source,
+                translationTarget: pair.target
+            )
+        }
+    }
+
+    private func loadInitialDataAsync() {
+        let store = configStore
+        let corruptedSettings = hasUnrecoveredCorruptedSettings
+        let retentionDays = settings.historyRetentionDays
+
+        Task { @MainActor [weak self] in
+            let loaded = await Task.detached(priority: .userInitiated) { () -> (HistoryLoadResult, [VocabularyEntry]) in
+                let histResult: HistoryLoadResult = corruptedSettings
+                    ? store.loadHistoryReadOnly()
+                    : store.loadAndPruneHistoryResult(retentionDays: retentionDays)
+                let vocab = store.loadVocabulary()
+                return (histResult, vocab)
+            }.value
+
+            guard let self, !self.isShuttingDown else { return }
+            self.hasLoadedInitialData = true
+
+            // Merge early pre-load history mutations safely and persist so nothing is ever lost or overwritten
+            let clearedBeforeLoad = self.pendingHistoryClearedBeforeLoad
+            let earlyAdds = self.pendingEarlyHistory
+            let earlyRemovals = self.pendingHistoryRemovedIDs
+            self.pendingHistoryClearedBeforeLoad = false
+            self.pendingEarlyHistory.removeAll()
+            self.pendingHistoryRemovedIDs.removeAll()
+
+            if clearedBeforeLoad {
+                self.history = []
+            } else {
+                switch loaded.0 {
+                case .loaded(let records, _, let persistError):
+                    if earlyAdds.isEmpty && earlyRemovals.isEmpty {
+                        self.history = records
+                    } else {
+                        let earlyIDs = Set(earlyAdds.map(\.id))
+                        var merged = earlyAdds + records.filter { !earlyIDs.contains($0.id) && !earlyRemovals.contains($0.id) }
+                        if !self.hasUnrecoveredCorruptedSettings {
+                            merged = self.configStore.pruneHistory(merged, retentionDays: self.settings.historyRetentionDays).kept
+                            try? self.configStore.saveHistory(merged)
+                        }
+                        self.history = merged
+                    }
+                    if let err = persistError {
+                        self.toastController.showMessage(
+                            L10n.tr("common.save_failed", language: self.settings.language, err),
+                            style: .error
+                        )
+                    }
+                case .notFound:
+                    if !earlyAdds.isEmpty {
+                        let kept = self.hasUnrecoveredCorruptedSettings
+                            ? earlyAdds
+                            : self.configStore.pruneHistory(earlyAdds, retentionDays: self.settings.historyRetentionDays).kept
+                        if !self.hasUnrecoveredCorruptedSettings {
+                            try? self.configStore.saveHistory(kept)
+                        }
+                        self.history = kept
+                    } else {
+                        self.history = []
+                    }
+                case .corrupted(let backupURL, _):
+                    // Preserve read-only protection on corrupted history; drop unpersisted early orphan items
+                    self.history = []
+                    self.corruptedHistoryBackupURL = backupURL
+                    self.hasUnrecoveredCorruptedHistory = true
+                    self.toastController.showMessage(
+                        L10n.tr("backup.history_corrupted", language: self.settings.language),
+                        style: .error
+                    )
+                }
+            }
+
+            // Merge early pre-load vocabulary mutations onto disk vocabulary and persist ONLY when changed
+            let vocabAdds = self.pendingEarlyVocabAdds
+            let vocabRemovedKeys = self.pendingEarlyVocabRemovedKeys
+            let vocabRemovedIDs = self.pendingEarlyVocabRemovedIDs
+            self.pendingEarlyVocabAdds.removeAll()
+            self.pendingEarlyVocabRemovedKeys.removeAll()
+            self.pendingEarlyVocabRemovedIDs.removeAll()
+
+            if vocabAdds.isEmpty && vocabRemovedKeys.isEmpty && vocabRemovedIDs.isEmpty {
+                self.vocabulary = loaded.1
+            } else {
+                let addKeys = Set(vocabAdds.map { $0.word.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+                let filteredDisk = loaded.1.filter { entry in
+                    let k = entry.word.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    return !addKeys.contains(k) && !vocabRemovedKeys.contains(k) && !vocabRemovedIDs.contains(entry.id)
+                }
+                let mergedVocab = vocabAdds + filteredDisk
+                self.vocabulary = mergedVocab
+                try? self.configStore.saveVocabulary(mergedVocab)
+            }
+            self.onMenuRefreshNeeded?()
+        }
+    }
+
+    private func performInitialAppScanAsync() async {
+        guard !isScanningApps else { return }
+        isScanningApps = true
+        defer { isScanningApps = false }
+
+        let currentApps = settings.rightClick.externalApps
+        let scanned = await AppScanner.scanInstalledPresetsAsync(existing: currentApps)
+        guard !isShuttingDown else { return }
+        updateSettings { s in
+            let existingIDs = Set(s.rightClick.externalApps.map(\.bundleIdentifier))
+            let existingPaths = Set(s.rightClick.externalApps.map(\.appPath))
+            let newlyFound = scanned.apps.filter {
+                !existingIDs.contains($0.bundleIdentifier) && !existingPaths.contains($0.appPath)
+            }
+            if !newlyFound.isEmpty {
+                s.rightClick.externalApps.append(contentsOf: newlyFound)
+            }
+            s.rightClick.hasScannedInitialApps = true
         }
     }
 
     public func shutdown() {
+        isShuttingDown = true
+        ipcRestartTask?.cancel()
+        ipcRestartTask = nil
+        ipcStableResetTask?.cancel()
+        ipcStableResetTask = nil
         historyPruneTimer?.invalidate()
         historyPruneTimer = nil
         if let obs = wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
             wakeObserver = nil
         }
+        if let obs = becomeActiveObserver {
+            NotificationCenter.default.removeObserver(obs)
+            becomeActiveObserver = nil
+        }
         activeTranslationTask?.cancel()
         activeOCRTask?.cancel()
         hoverMonitor.stopMonitoring()
-        GlobalShortcutManager.shared.unregisterAll()
+        captureController.dismiss(restorePreviousApp: false)
+        toastController.dismiss()
+        ocrEditorController.close()
+        translationPopup.dismissAll()
+        pinController.closeAll()
+        GlobalShortcutManager.shared.shutdown()
+        AppleTranslationBridge.shared.shutdown()
         ipcServer?.stop()
         ipcServer = nil
     }
 
     // MARK: - Settings Persistence & Diff-Based Subsystem Sync
 
-    /// Updates in-memory settings and syncs subsystems.
-    /// CRITICAL (P1-3): Ordinary edits NEVER implicitly clear `hasUnrecoveredCorruptedSettings` or overwrite a corrupted `settings.json`!
-    /// Only explicit user recovery (`resetFactoryDefaults` or `importSettingsBackup`) resumes disk persistence.
     public func updateSettings(_ mutate: (inout OclixSettings) -> Void) {
         let previous = settings
         mutate(&settings)
@@ -266,10 +394,21 @@ public final class AppCoordinator: ObservableObject {
             hoverMonitor.update(from: current)
         }
 
-        // Cancel in-flight requests if modules or translation destination/hover switched
         if previous.enableOCRModule && !current.enableOCRModule {
             cancelActiveOCR()
         }
+
+        let translationConfigChanged = previous.language != current.language
+            || previous.translation.engine != current.translation.engine
+            || previous.translation.directionMode != current.translation.directionMode
+            || previous.translation.fixedSourceLanguage != current.translation.fixedSourceLanguage
+            || previous.translation.fixedTargetLanguage != current.translation.fixedTargetLanguage
+            || previous.translation.onlineConfig != current.translation.onlineConfig
+            || previous.translation.showDictionaryDefinitions != current.translation.showDictionaryDefinitions
+        if translationConfigChanged {
+            TranslationCoordinator.shared.clearCache()
+        }
+
         let destinationChanged = previous.translation.engine != current.translation.engine
             || previous.translation.onlineConfig.openAIEndpoint != current.translation.onlineConfig.openAIEndpoint
             || previous.translation.onlineConfig.deepLUseFreeAPI != current.translation.onlineConfig.deepLUseFreeAPI
@@ -288,7 +427,6 @@ public final class AppCoordinator: ObservableObject {
             || previous.language != current.language
             || previous.rightClick != current.rightClick
 
-        // Persist settings FIRST; prune history on disk ONLY if settings save succeeded!
         let savedOK = saveAndSyncSettings(pingFinder: finderAffected)
         if savedOK && !hasUnrecoveredCorruptedSettings && previous.historyRetentionDays != current.historyRetentionDays {
             pruneAndPersistHistoryNow()
@@ -308,7 +446,6 @@ public final class AppCoordinator: ObservableObject {
     @discardableResult
     public func saveAndSyncSettings(pingFinder: Bool = true) -> Bool {
         updateLatestFinderSnapshot(settings.makeFinderSnapshot())
-        // Defense in depth: NEVER overwrite an unrecovered corrupted or unconfirmed-legacy settings.json
         if hasUnrecoveredCorruptedSettings || legacyMigrationWarning != nil {
             if pingFinder {
                 pingFinderSnapshotChanged()
@@ -322,7 +459,7 @@ public final class AppCoordinator: ObservableObject {
         } catch {
             toastController.showMessage(
                 L10n.tr("common.save_failed", language: settings.language, error.localizedDescription),
-                isError: true
+                style: .error
             )
         }
         if pingFinder {
@@ -331,8 +468,6 @@ public final class AppCoordinator: ObservableObject {
         return didSave
     }
 
-    /// Explicit user confirmation that they have re-entered/checked their online keys after a legacy migration notice.
-    /// Keeps protection intact unless safety copy + settings persistence BOTH succeed!
     public func acknowledgeLegacyMigrationWarning() {
         guard !hasUnrecoveredCorruptedSettings else { return }
         do {
@@ -343,12 +478,12 @@ public final class AppCoordinator: ObservableObject {
         } catch {
             toastController.showMessage(
                 L10n.tr("common.save_failed", language: settings.language, error.localizedDescription),
-                isError: true
+                style: .error
             )
         }
     }
 
-    public func pingFinderSnapshotChanged() {
+    public func pingFinderSnapshotChanged(showFeedback: Bool = false) {
         updateLatestFinderSnapshot(settings.makeFinderSnapshot())
         DistributedNotificationCenter.default().postNotificationName(
             OclixIPC.snapshotChangedPingNotification,
@@ -356,6 +491,9 @@ public final class AppCoordinator: ObservableObject {
             userInfo: nil,
             deliverImmediately: true
         )
+        if showFeedback {
+            toastController.showMessage(L10n.tr("rc.synced_toast", language: settings.language), style: .success)
+        }
     }
 
     private func updateLatestFinderSnapshot(_ snap: FinderMenuSnapshot) {
@@ -363,9 +501,64 @@ public final class AppCoordinator: ObservableObject {
     }
 
     public func rescanInstalledApps() {
+        Task { @MainActor [weak self] in
+            await self?.rescanInstalledAppsAsync()
+        }
+    }
+
+    public func rescanInstalledAppsAsync() async {
+        guard !isScanningApps else { return }
+        isScanningApps = true
+        defer { isScanningApps = false }
+
+        let existing = settings.rightClick.externalApps
+        let outcome = await AppScanner.scanInstalledPresetsAsync(existing: existing)
+        guard !isShuttingDown else { return }
+
         updateSettings { s in
-            s.rightClick.externalApps = AppScanner.scanInstalledPresets(existing: s.rightClick.externalApps)
+            s.rightClick.externalApps = outcome.apps
             s.rightClick.hasScannedInitialApps = true
+        }
+        toastController.showMessage(
+            L10n.tr("rc.scan_result", language: settings.language, outcome.addedCount),
+            style: .info
+        )
+    }
+
+    public func toggleHoverWithFeedback() {
+        guard settings.enableTranslationModule else {
+            toastController.showMessage(L10n.tr("trans.module_disabled", language: settings.language), style: .error)
+            return
+        }
+        let next = !settings.translation.hoverEnabled
+        updateSettings { $0.translation.hoverEnabled = next }
+        toastController.showMessage(
+            L10n.tr(next ? "hover.toggled_on" : "hover.toggled_off", language: settings.language),
+            style: .info,
+            duration: 2.0
+        )
+    }
+
+    public func retryStartIPCServer() {
+        ipcRestartAttempts = 0
+        ipcRestartTask?.cancel()
+        ipcRestartTask = nil
+        ipcServer?.stop()
+        ipcServer = nil
+        startAuthenticatedIPCServer()
+        if ipcStartupStatus.isStarted {
+            pingFinderSnapshotChanged()
+            toastController.showMessage(L10n.tr("perm.ipc_restarted", language: settings.language), style: .success)
+        }
+    }
+
+    public func resetCorruptedIPCDedupStore() {
+        guard let server = ipcServer else { return }
+        if server.resetCorruptedDedupStore() {
+            isIPCDedupCorrupted = false
+            toastController.showMessage(L10n.tr("perm.ipc_dedup_reset_ok", language: settings.language), style: .success)
+        } else {
+            toastController.showMessage(L10n.tr("common.save_failed", language: settings.language, "ipc-dedup.json"), style: .error)
         }
     }
 
@@ -416,7 +609,7 @@ public final class AppCoordinator: ObservableObject {
 
     public func startFileOCR(fileURLs: [URL]) {
         guard settings.enableOCRModule else {
-            toastController.showMessage(L10n.tr("ocr.module_disabled", language: settings.language), isError: true)
+            toastController.showMessage(L10n.tr("ocr.module_disabled", language: settings.language), style: .error)
             return
         }
         startOCRTask { [weak self] reqID in
@@ -428,17 +621,17 @@ public final class AppCoordinator: ObservableObject {
         switch mode {
         case .directOCR:
             guard settings.enableOCRModule else {
-                toastController.showMessage(L10n.tr("ocr.module_disabled", language: settings.language), isError: true)
+                toastController.showMessage(L10n.tr("ocr.module_disabled", language: settings.language), style: .error)
                 return
             }
         case .directTranslate:
             guard settings.enableTranslationModule else {
-                toastController.showMessage(L10n.tr("trans.module_disabled", language: settings.language), isError: true)
+                toastController.showMessage(L10n.tr("trans.module_disabled", language: settings.language), style: .error)
                 return
             }
         case .unifiedToolbar:
             guard settings.enableOCRModule || settings.enableTranslationModule else {
-                toastController.showMessage(L10n.tr("ocr.module_disabled", language: settings.language), isError: true)
+                toastController.showMessage(L10n.tr("ocr.module_disabled", language: settings.language), style: .error)
                 return
             }
         }
@@ -474,8 +667,8 @@ public final class AppCoordinator: ObservableObject {
                     onTranslate: { [weak self] img, winRect in
                         self?.startVisualTranslation(image: img, anchor: CGPoint(x: winRect.midX, y: winRect.midY))
                     },
-                    onStatusMessage: { [weak self] msg in
-                        self?.toastController.showMessage(msg)
+                    onStatusMessage: { [weak self] msg, isError in
+                        self?.toastController.showMessage(msg, style: isError ? .error : .success)
                     }
                 )
             case .copyImage(let image, let logicalSize):
@@ -483,14 +676,14 @@ public final class AppCoordinator: ObservableObject {
                 let pb = NSPasteboard.general
                 pb.clearContents()
                 if pb.writeObjects([ns]) {
-                    self.toastController.showMessage(L10n.tr("capture.copied", language: self.settings.language))
+                    self.toastController.showMessage(L10n.tr("capture.copied", language: self.settings.language), style: .success)
                 } else {
-                    self.toastController.showMessage(L10n.tr("capture.copy_failed", language: self.settings.language), isError: true)
+                    self.toastController.showMessage(L10n.tr("capture.copy_failed", language: self.settings.language), style: .error)
                 }
             case .saveImage(let image):
                 self.saveImageWithPanel(image)
             case .failed(let message):
-                self.toastController.showMessage(message, isError: true)
+                self.toastController.showMessage(message, style: .error)
             case .cancelled:
                 break
             }
@@ -499,7 +692,7 @@ public final class AppCoordinator: ObservableObject {
 
     public func triggerClipboardOCR() {
         guard settings.enableOCRModule else {
-            toastController.showMessage(L10n.tr("ocr.module_disabled", language: settings.language), isError: true)
+            toastController.showMessage(L10n.tr("ocr.module_disabled", language: settings.language), style: .error)
             return
         }
 
@@ -529,14 +722,14 @@ public final class AppCoordinator: ObservableObject {
             return
         }
 
-        toastController.showMessage(L10n.tr("ocr.no_text", language: settings.language))
+        toastController.showMessage(L10n.tr("ocr.clipboard_no_image", language: settings.language), style: .info)
     }
 
-    /// Authoritative Accessibility selection translation (ZERO synthetic Cmd+C or clipboard guessing).
+    /// Authoritative async Accessibility selection translation (off main thread, zero synthetic Cmd+C).
     /// Falls back cleanly to interactive region translation when the focused app does not expose AX selection.
     public func triggerSelectionTranslate() {
         guard settings.enableTranslationModule else {
-            toastController.showMessage(L10n.tr("trans.module_disabled", language: settings.language), isError: true)
+            toastController.showMessage(L10n.tr("trans.module_disabled", language: settings.language), style: .error)
             return
         }
         guard settings.translation.selectionTranslateEnabled else {
@@ -545,10 +738,20 @@ public final class AppCoordinator: ObservableObject {
         }
 
         let mouse = NSEvent.mouseLocation
-        if let axText = HoverLookupMonitor.extractAXSelectedText(), !axText.isEmpty {
-            startTextTranslation(axText, near: mouse, hoverSessionID: nil)
-        } else {
-            triggerCapture(mode: .directTranslate)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let axText = await HoverLookupMonitor.extractAXSelectedTextAsync(), !axText.isEmpty {
+                self.startTextTranslation(axText, near: mouse, hoverSessionID: nil)
+            } else {
+                if !AXIsProcessTrusted() {
+                    self.toastController.showMessage(
+                        L10n.tr("hover.permission_ax", language: self.settings.language),
+                        style: .info,
+                        duration: 3.0
+                    )
+                }
+                self.triggerCapture(mode: .directTranslate)
+            }
         }
     }
 
@@ -557,12 +760,12 @@ public final class AppCoordinator: ObservableObject {
         do {
             let output = try await VisionOCREngine.shared.recognize(image: image, settings: settings.ocr)
             guard !Task.isCancelled, activeOCRRequestID == requestID, settings.enableOCRModule else { return }
-            handleOCROutput(output, origin: origin)
+            handleOCROutput(output, origin: origin, warningMessage: nil)
         } catch is CancellationError {
             return
         } catch {
             guard !Task.isCancelled, activeOCRRequestID == requestID else { return }
-            toastController.showMessage(error.localizedDescription, isError: true)
+            toastController.showMessage(error.localizedDescription, style: .error)
         }
     }
 
@@ -577,8 +780,30 @@ public final class AppCoordinator: ObservableObject {
 
         for url in fileURLs {
             if Task.isCancelled || activeOCRRequestID != requestID || !settings.enableOCRModule { return }
+            let isPDF = url.pathExtension.lowercased() == "pdf"
+            let fileName = url.lastPathComponent
+            let progressCallback: (@Sendable (Int, Int) -> Void)?
+            if isPDF {
+                progressCallback = { [weak self] (done: Int, total: Int) in
+                    guard total > 1 else { return }
+                    Task { @MainActor [weak self] in
+                        guard let self, self.activeOCRRequestID == requestID else { return }
+                        self.toastController.showMessage(
+                            L10n.tr("ocr.pdf_progress", language: self.settings.language, fileName, done, total),
+                            style: .info,
+                            duration: 3.0
+                        )
+                    }
+                }
+            } else {
+                progressCallback = nil
+            }
             do {
-                let out = try await VisionOCREngine.shared.recognizeFile(at: url, settings: settings.ocr)
+                let out = try await VisionOCREngine.shared.recognizeFile(
+                    at: url,
+                    settings: settings.ocr,
+                    onProgress: progressCallback
+                )
                 if !out.rawText.isEmpty { combinedRaw.append(out.rawText) }
                 allLines.append(contentsOf: out.lines)
                 allBarcodes.append(contentsOf: out.barcodes)
@@ -599,11 +824,20 @@ public final class AppCoordinator: ObservableObject {
             normalizeCJKSpacing: settings.ocr.normalizeCJKSpacing
         )
 
-        if formatted.isEmpty && !failedFiles.isEmpty {
-            toastController.showMessage(
-                L10n.tr("ocr.partial_files_failed", language: settings.language, failedFiles.count, failedFiles.prefix(2).joined(separator: "; ")),
-                isError: true
+        var warningMessage: String? = nil
+        if !failedFiles.isEmpty {
+            warningMessage = L10n.tr(
+                "ocr.partial_files_failed",
+                language: settings.language,
+                failedFiles.count,
+                failedFiles.prefix(2).joined(separator: "; ")
             )
+        } else if totalSkippedPages > 0 {
+            warningMessage = L10n.tr("ocr.pdf_partial_pages", language: settings.language, totalSkippedPages)
+        }
+
+        if formatted.isEmpty && warningMessage != nil {
+            toastController.showMessage(warningMessage!, style: .error)
             return
         }
 
@@ -615,19 +849,7 @@ public final class AppCoordinator: ObservableObject {
             engineName: "Apple Vision",
             skippedPagesCount: totalSkippedPages
         )
-        handleOCROutput(merged, origin: "file")
-
-        if !failedFiles.isEmpty {
-            toastController.showMessage(
-                L10n.tr("ocr.partial_files_failed", language: settings.language, failedFiles.count, failedFiles.prefix(2).joined(separator: "; ")),
-                isError: true
-            )
-        } else if totalSkippedPages > 0 {
-            toastController.showMessage(
-                L10n.tr("ocr.pdf_partial_pages", language: settings.language, totalSkippedPages),
-                isError: true
-            )
-        }
+        handleOCROutput(merged, origin: "file", warningMessage: warningMessage)
     }
 
     // MARK: - Cancellable Translation Pipeline (Unified Request ID & Policy Snapshot)
@@ -644,7 +866,7 @@ public final class AppCoordinator: ObservableObject {
 
     public func startFileTranslation(fileURLs: [URL]) {
         guard settings.enableTranslationModule else {
-            toastController.showMessage(L10n.tr("trans.module_disabled", language: settings.language), isError: true)
+            toastController.showMessage(L10n.tr("trans.module_disabled", language: settings.language), style: .error)
             return
         }
 
@@ -660,7 +882,8 @@ public final class AppCoordinator: ObservableObject {
             sourcePreview: "…",
             language: settings.language,
             requestID: requestID,
-            hoverSessionID: nil
+            hoverSessionID: nil,
+            isSingleWord: false
         )
 
         activeTranslationTask = Task { @MainActor [weak self] in
@@ -700,10 +923,10 @@ public final class AppCoordinator: ObservableObject {
                 if !failedFiles.isEmpty {
                     self.toastController.showMessage(
                         L10n.tr("ocr.partial_files_failed", language: self.settings.language, failedFiles.count, failedFiles.prefix(2).joined(separator: "; ")),
-                        isError: true
+                        style: .error
                     )
                 } else {
-                    self.toastController.showMessage(L10n.tr("ocr.no_text", language: self.settings.language))
+                    self.toastController.showMessage(L10n.tr("ocr.no_text", language: self.settings.language), style: .info)
                 }
                 return
             }
@@ -713,12 +936,12 @@ public final class AppCoordinator: ObservableObject {
             if !failedFiles.isEmpty {
                 self.toastController.showMessage(
                     L10n.tr("ocr.partial_files_failed", language: self.settings.language, failedFiles.count, failedFiles.prefix(2).joined(separator: "; ")),
-                    isError: true
+                    style: .error
                 )
             } else if totalSkippedPages > 0 {
                 self.toastController.showMessage(
                     L10n.tr("ocr.pdf_partial_pages", language: self.settings.language, totalSkippedPages),
-                    isError: true
+                    style: .error
                 )
             }
         }
@@ -726,7 +949,7 @@ public final class AppCoordinator: ObservableObject {
 
     public func startVisualTranslation(image: CGImage, anchor: CGPoint) {
         guard settings.enableTranslationModule else {
-            toastController.showMessage(L10n.tr("trans.module_disabled", language: settings.language), isError: true)
+            toastController.showMessage(L10n.tr("trans.module_disabled", language: settings.language), style: .error)
             return
         }
 
@@ -741,7 +964,8 @@ public final class AppCoordinator: ObservableObject {
             sourcePreview: "…",
             language: settings.language,
             requestID: requestID,
-            hoverSessionID: nil
+            hoverSessionID: nil,
+            isSingleWord: false
         )
 
         activeTranslationTask = Task { @MainActor [weak self] in
@@ -758,7 +982,7 @@ public final class AppCoordinator: ObservableObject {
                 let text = ocr.formattedText.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !text.isEmpty else {
                     self.translationPopup.dismissIfMatchingRequestID(requestID)
-                    self.toastController.showMessage(L10n.tr("ocr.no_text", language: self.settings.language))
+                    self.toastController.showMessage(L10n.tr("ocr.no_text", language: self.settings.language), style: .info)
                     return
                 }
                 await self.executeTranslation(text, near: anchor, requestID: requestID, expectedPolicy: initialPolicy, hoverSessionID: nil)
@@ -767,14 +991,14 @@ public final class AppCoordinator: ObservableObject {
             } catch {
                 guard self.activeTranslationRequestID == requestID else { return }
                 self.translationPopup.dismissIfMatchingRequestID(requestID)
-                self.toastController.showMessage(error.localizedDescription, isError: true)
+                self.toastController.showMessage(error.localizedDescription, style: .error)
             }
         }
     }
 
     public func startTextTranslation(_ text: String, near anchor: CGPoint, hoverSessionID: UUID? = nil) {
         guard settings.enableTranslationModule else {
-            toastController.showMessage(L10n.tr("trans.module_disabled", language: settings.language), isError: true)
+            toastController.showMessage(L10n.tr("trans.module_disabled", language: settings.language), style: .error)
             return
         }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -806,12 +1030,14 @@ public final class AppCoordinator: ObservableObject {
             return
         }
 
+        let singleWord = !trimmed.contains(where: \.isWhitespace) && trimmed.count <= 40
         translationPopup.showLoading(
             near: anchor,
             sourcePreview: trimmed,
             language: settings.language,
             requestID: requestID,
-            hoverSessionID: hoverSessionID
+            hoverSessionID: hoverSessionID,
+            isSingleWord: singleWord
         )
 
         let result = await TranslationCoordinator.shared.translate(
@@ -848,9 +1074,9 @@ public final class AppCoordinator: ObservableObject {
         }
     }
 
-    private func handleOCROutput(_ output: OCROutput, origin: String) {
+    private func handleOCROutput(_ output: OCROutput, origin: String, warningMessage: String?) {
         guard !output.formattedText.isEmpty else {
-            toastController.showMessage(L10n.tr("ocr.no_text", language: settings.language))
+            toastController.showMessage(L10n.tr("ocr.no_text", language: settings.language), style: .info)
             return
         }
 
@@ -868,19 +1094,21 @@ public final class AppCoordinator: ObservableObject {
             origin: origin
         ))
 
-        if !copiedOK {
-            toastController.showMessage(L10n.tr("ocr.copy_failed", language: settings.language), isError: true)
-        }
-
         switch settings.ocr.feedbackMode {
         case .silent:
-            break
+            if !copiedOK {
+                toastController.showMessage(L10n.tr("ocr.copy_failed", language: settings.language), style: .error)
+            } else if let warn = warningMessage, !warn.isEmpty {
+                toastController.showMessage(warn, style: .error)
+            }
         case .toastPreview:
             toastController.show(
                 output: output,
                 language: settings.language,
                 promptOpenQRLinks: settings.ocr.promptOpenQRLinks,
                 enableTranslate: settings.enableTranslationModule,
+                copiedSuccessfully: copiedOK,
+                warningMessage: warningMessage,
                 onEdit: { [weak self] in
                     self?.openOCREditor(for: output)
                 },
@@ -894,6 +1122,11 @@ public final class AppCoordinator: ObservableObject {
             )
         case .editorPopup:
             openOCREditor(for: output)
+            if !copiedOK {
+                toastController.showMessage(L10n.tr("ocr.copy_failed", language: settings.language), style: .error)
+            } else if let warn = warningMessage, !warn.isEmpty {
+                toastController.showMessage(warn, style: .error)
+            }
         }
     }
 
@@ -919,6 +1152,9 @@ public final class AppCoordinator: ObservableObject {
                 self?.pruneAndPersistHistoryNow()
             }
         }
+    }
+
+    private func installAppLifecycleObservers() {
         if wakeObserver == nil {
             wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
                 forName: NSWorkspace.didWakeNotification,
@@ -926,7 +1162,32 @@ public final class AppCoordinator: ObservableObject {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.pruneAndPersistHistoryNow()
+                    guard let self else { return }
+                    self.pruneAndPersistHistoryNow()
+                    let pair = self.preferredTranslationCheckPair
+                    await PermissionManager.shared.refreshAll(
+                        force: false,
+                        translationSource: pair.source,
+                        translationTarget: pair.target
+                    )
+                }
+            }
+        }
+        if becomeActiveObserver == nil {
+            becomeActiveObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let pair = self.preferredTranslationCheckPair
+                    await PermissionManager.shared.refreshAll(
+                        force: false,
+                        translationSource: pair.source,
+                        translationTarget: pair.target
+                    )
+                    self.hoverMonitor.rebuildMonitorsIfIncomplete()
                 }
             }
         }
@@ -934,8 +1195,14 @@ public final class AppCoordinator: ObservableObject {
 
     public func appendHistory(_ record: HistoryRecord) {
         guard settings.saveHistory else { return }
-        // Never overwrite corrupted history OR prune healthy history while settings.json is corrupted!
         guard !hasUnrecoveredCorruptedHistory, !hasUnrecoveredCorruptedSettings else { return }
+
+        if !hasLoadedInitialData {
+            pendingEarlyHistory.insert(record, at: 0)
+            history.insert(record, at: 0)
+            onMenuRefreshNeeded?()
+            return
+        }
 
         var updated = [record] + history
         let pruned = configStore.pruneHistory(updated, retentionDays: settings.historyRetentionDays)
@@ -947,13 +1214,13 @@ public final class AppCoordinator: ObservableObject {
         } catch {
             toastController.showMessage(
                 L10n.tr("common.save_failed", language: settings.language, error.localizedDescription),
-                isError: true
+                style: .error
             )
         }
     }
 
     public func pruneAndPersistHistoryNow() {
-        // CRITICAL (P1-4): Pause automatic pruning while settings retention policy is unknown!
+        guard hasLoadedInitialData else { return }
         guard !hasUnrecoveredCorruptedHistory, !hasUnrecoveredCorruptedSettings else { return }
         switch configStore.loadAndPruneHistoryResult(retentionDays: settings.historyRetentionDays) {
         case .loaded(let records, let removedCount, let persistError):
@@ -964,7 +1231,7 @@ public final class AppCoordinator: ObservableObject {
             if let err = persistError {
                 toastController.showMessage(
                     L10n.tr("common.save_failed", language: settings.language, err),
-                    isError: true
+                    style: .error
                 )
             }
         case .notFound:
@@ -972,13 +1239,18 @@ public final class AppCoordinator: ObservableObject {
         case .corrupted(let backupURL, _):
             hasUnrecoveredCorruptedHistory = true
             corruptedHistoryBackupURL = backupURL
-            toastController.showMessage(L10n.tr("backup.history_corrupted", language: settings.language), isError: true)
+            toastController.showMessage(L10n.tr("backup.history_corrupted", language: settings.language), style: .error)
         }
     }
 
     public func clearHistory() {
         do {
             try configStore.saveHistory([])
+            if !hasLoadedInitialData {
+                pendingHistoryClearedBeforeLoad = true
+            }
+            pendingEarlyHistory.removeAll()
+            pendingHistoryRemovedIDs.removeAll()
             history.removeAll()
             hasUnrecoveredCorruptedHistory = false
             corruptedHistoryBackupURL = nil
@@ -986,7 +1258,7 @@ public final class AppCoordinator: ObservableObject {
         } catch {
             toastController.showMessage(
                 L10n.tr("common.save_failed", language: settings.language, error.localizedDescription),
-                isError: true
+                style: .error
             )
         }
     }
@@ -994,6 +1266,13 @@ public final class AppCoordinator: ObservableObject {
     public func removeHistoryItem(_ id: UUID) {
         guard !hasUnrecoveredCorruptedHistory else { return }
         let next = history.filter { $0.id != id }
+        if !hasLoadedInitialData {
+            pendingEarlyHistory.removeAll { $0.id == id }
+            pendingHistoryRemovedIDs.insert(id)
+            history = next
+            onMenuRefreshNeeded?()
+            return
+        }
         do {
             try configStore.saveHistory(next)
             history = next
@@ -1001,7 +1280,7 @@ public final class AppCoordinator: ObservableObject {
         } catch {
             toastController.showMessage(
                 L10n.tr("common.save_failed", language: settings.language, error.localizedDescription),
-                isError: true
+                style: .error
             )
         }
     }
@@ -1011,9 +1290,15 @@ public final class AppCoordinator: ObservableObject {
         let key = result.sourceText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         var next = vocabulary
         let savedNow: Bool
-        if let idx = next.firstIndex(where: { $0.word.lowercased() == key }) {
+        if let idx = next.firstIndex(where: { $0.word.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == key }) {
             next.remove(at: idx)
             savedNow = false
+            if !hasLoadedInitialData {
+                pendingEarlyVocabAdds.removeAll { $0.word.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == key }
+                pendingEarlyVocabRemovedKeys.insert(key)
+                vocabulary = next
+                return false
+            }
         } else {
             let entry = VocabularyEntry(
                 word: result.sourceText,
@@ -1024,6 +1309,13 @@ public final class AppCoordinator: ObservableObject {
             )
             next.insert(entry, at: 0)
             savedNow = true
+            if !hasLoadedInitialData {
+                pendingEarlyVocabRemovedKeys.remove(key)
+                pendingEarlyVocabAdds.removeAll { $0.word.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == key }
+                pendingEarlyVocabAdds.insert(entry, at: 0)
+                vocabulary = next
+                return true
+            }
         }
         do {
             try configStore.saveVocabulary(next)
@@ -1032,7 +1324,7 @@ public final class AppCoordinator: ObservableObject {
         } catch {
             toastController.showMessage(
                 L10n.tr("common.save_failed", language: settings.language, error.localizedDescription),
-                isError: true
+                style: .error
             )
             return !savedNow
         }
@@ -1040,13 +1332,19 @@ public final class AppCoordinator: ObservableObject {
 
     public func removeVocabulary(_ id: UUID) {
         let next = vocabulary.filter { $0.id != id }
+        if !hasLoadedInitialData {
+            pendingEarlyVocabAdds.removeAll { $0.id == id }
+            pendingEarlyVocabRemovedIDs.insert(id)
+            vocabulary = next
+            return
+        }
         do {
             try configStore.saveVocabulary(next)
             vocabulary = next
         } catch {
             toastController.showMessage(
                 L10n.tr("common.save_failed", language: settings.language, error.localizedDescription),
-                isError: true
+                style: .error
             )
         }
     }
@@ -1059,11 +1357,11 @@ public final class AppCoordinator: ObservableObject {
             let content = VocabularyExporter.export(vocabulary, format: format)
             do {
                 try content.write(to: url, atomically: true, encoding: .utf8)
-                toastController.showMessage(L10n.tr("vocab.exported", language: settings.language))
+                toastController.showMessage(L10n.tr("vocab.exported", language: settings.language), style: .success)
             } catch {
                 toastController.showMessage(
                     L10n.tr("vocab.export_failed", language: settings.language, error.localizedDescription),
-                    isError: true
+                    style: .error
                 )
             }
         }
@@ -1080,23 +1378,24 @@ public final class AppCoordinator: ObservableObject {
             do {
                 let data = try configStore.exportBackupData(settings: settings, vocabulary: vocabulary)
                 try data.write(to: url, options: .atomic)
-                toastController.showMessage(L10n.tr("backup.exported", language: settings.language))
+                toastController.showMessage(L10n.tr("backup.exported", language: settings.language), style: .success)
             } catch {
                 toastController.showMessage(
                     L10n.tr("backup.export_failed", language: settings.language, error.localizedDescription),
-                    isError: true
+                    style: .error
                 )
             }
         }
     }
 
-    public func importSettingsBackup() {
+    @discardableResult
+    public func importSettingsBackup() -> Bool {
         NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.json]
         panel.canChooseFiles = true
         panel.allowsMultipleSelection = false
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard panel.runModal() == .OK, let url = panel.url else { return false }
 
         do {
             let data = try Data(contentsOf: url)
@@ -1106,6 +1405,12 @@ public final class AppCoordinator: ObservableObject {
                 .map { "\($0.name) (\($0.appPath))" }
                 .joined(separator: "\n")
             let appsPreview = allAppsList.isEmpty ? "-" : allAppsList
+            let shortAppsPreview: String = {
+                let names = result.settings.rightClick.externalApps.prefix(4).map(\.name)
+                if names.isEmpty { return "-" }
+                let extra = result.settings.rightClick.externalApps.count - names.count
+                return extra > 0 ? "\(names.joined(separator: ", ")) (+\(extra))" : names.joined(separator: ", ")
+            }()
 
             let willPruneCount = configStore.pruneHistory(history, retentionDays: result.settings.historyRetentionDays).removedCount
             let historyWarningSuffix = willPruneCount > 0
@@ -1123,8 +1428,8 @@ public final class AppCoordinator: ObservableObject {
                 result.settings.rightClick.customShellActions.count,
                 vocabCount,
                 result.settings.translation.onlineConfig.openAIEndpoint,
-                L10n.tr("backup.import_reset_notice", language: settings.language)
-            ) + historyWarningSuffix
+                shortAppsPreview
+            ) + "\n\n" + L10n.tr("backup.import_reset_notice", language: settings.language) + historyWarningSuffix
 
             let builtInsByID = Dictionary(uniqueKeysWithValues: PresetCatalog.defaultFileTemplates.map { ($0.id, $0) })
             let customTemplatesSummary = result.settings.rightClick.fileTemplates
@@ -1137,7 +1442,6 @@ public final class AppCoordinator: ObservableObject {
                 .map { "\($0.nameZh) (.\($0.fileExtension)) -> \($0.customTemplatePath ?? "inline(\($0.defaultContent.count) chars)")" }
                 .joined(separator: "\n")
 
-            // Provide scrollable full inspection of all imported external apps, quick folders & custom templates
             let detailsText = """
             Engine after safe import: \(result.settings.translation.engine.rawValue)
             History retention days: \(result.settings.historyRetentionDays) (will prune \(willPruneCount) existing record(s))
@@ -1162,7 +1466,7 @@ public final class AppCoordinator: ObservableObject {
 
             confirm.addButton(withTitle: L10n.tr("common.ok", language: settings.language))
             confirm.addButton(withTitle: L10n.tr("common.cancel", language: settings.language))
-            guard confirm.runModal() == .alertFirstButtonReturn else { return }
+            guard confirm.runModal() == .alertFirstButtonReturn else { return false }
 
             if willPruneCount > 0 {
                 _ = try configStore.savePrePruneHistoryBackup()
@@ -1176,9 +1480,9 @@ public final class AppCoordinator: ObservableObject {
                 vocabulary: result.vocabulary
             )
 
-            // Cancel any in-flight OCR or online translation tasks before switching policy/settings
             cancelActiveOCR()
             cancelActiveTranslation(dismissCard: true)
+            TranslationCoordinator.shared.clearCache()
 
             settings = importedSettings
             if let newVocab = result.vocabulary {
@@ -1194,12 +1498,14 @@ public final class AppCoordinator: ObservableObject {
             pruneAndPersistHistoryNow()
             pingFinderSnapshotChanged()
             onMenuRefreshNeeded?()
-            toastController.showMessage(L10n.tr("backup.imported", language: settings.language))
+            toastController.showMessage(L10n.tr("backup.imported", language: settings.language), style: .success)
+            return true
         } catch {
             toastController.showMessage(
                 L10n.tr("backup.import_failed", language: settings.language, error.localizedDescription),
-                isError: true
+                style: .error
             )
+            return false
         }
     }
 
@@ -1209,12 +1515,17 @@ public final class AppCoordinator: ObservableObject {
         fresh.rightClick.hasScannedInitialApps = true
         fresh.hasCompletedOnboarding = true
 
-        // Require safety backup (if recovering corrupted config) AND saving fresh settings to BOTH succeed
-        // BEFORE clearing `hasUnrecoveredCorruptedSettings` or pruning history!
+        if case .failure(let err) = LaunchAtLoginManager.setEnabled(false) {
+            toastController.showMessage(
+                L10n.tr("general.launch_at_login.failed", language: settings.language, err.localizedDescription),
+                style: .error
+            )
+        }
+        fresh.launchAtLogin = LaunchAtLoginManager.isEnabled
+
+        // Always save a pre-reset safety backup (even when healthy!) and persist settings ONCE before updating state.
         do {
-            if hasUnrecoveredCorruptedSettings {
-                _ = try configStore.savePreImportSafetyCopy(includeVocabulary: false)
-            }
+            _ = try configStore.savePreImportSafetyCopy(includeVocabulary: false)
             let willPruneCount = configStore.pruneHistory(history, retentionDays: fresh.historyRetentionDays).removedCount
             if willPruneCount > 0 {
                 _ = try configStore.savePrePruneHistoryBackup()
@@ -1223,32 +1534,27 @@ public final class AppCoordinator: ObservableObject {
         } catch {
             toastController.showMessage(
                 L10n.tr("common.save_failed", language: settings.language, error.localizedDescription),
-                isError: true
+                style: .error
             )
             return
         }
 
-        if case .failure(let err) = LaunchAtLoginManager.setEnabled(false) {
-            toastController.showMessage(
-                L10n.tr("general.launch_at_login.failed", language: settings.language, err.localizedDescription),
-                isError: true
-            )
-        }
-        fresh.launchAtLogin = LaunchAtLoginManager.isEnabled
-
         cancelActiveOCR()
         cancelActiveTranslation(dismissCard: true)
+        TranslationCoordinator.shared.clearCache()
 
         settings = fresh
         hasUnrecoveredCorruptedSettings = false
         corruptedConfigBackupURL = nil
         legacyMigrationWarning = nil
+        PermissionManager.shared.launchAtLoginState = LaunchAtLoginManager.status
         applyDockAndAppearance()
         registerShortcuts()
         hoverMonitor.update(from: settings)
-        saveAndSyncSettings(pingFinder: true)
+        pingFinderSnapshotChanged()
         pruneAndPersistHistoryNow()
         onMenuRefreshNeeded?()
+        toastController.showMessage(L10n.tr("backup.reset_done", language: settings.language), style: .success)
     }
 
     // MARK: - URL Scheme Automation (Respects Module Switches & External Sensitivity Policy)
@@ -1258,7 +1564,10 @@ public final class AppCoordinator: ObservableObject {
 
         if cmd.isSensitiveExternalAction && !settings.allowExternalSensitiveURLActions {
             onOpenSettingsTab?(.general)
-            toastController.showMessage(L10n.tr("general.external_automation", language: settings.language), isError: true)
+            toastController.showMessage(
+                L10n.tr("general.external_automation_blocked", language: settings.language),
+                style: .error
+            )
             return
         }
 
@@ -1276,23 +1585,26 @@ public final class AppCoordinator: ObservableObject {
         case .translateText(let text):
             startTextTranslation(text, near: NSEvent.mouseLocation)
         case .toggleHover:
-            guard settings.enableTranslationModule else { return }
-            updateSettings { $0.translation.hoverEnabled.toggle() }
+            toggleHoverWithFeedback()
+        case .openDashboard:
+            onOpenDashboardTab?(.overview)
         case .openSettings:
             onOpenSettingsTab?(.general)
         case .openHistory:
             onOpenDashboardTab?(.history)
+        case .openVocabulary:
+            onOpenDashboardTab?(.vocabulary)
         case .openPermissions:
             onOpenDashboardTab?(.permissions)
         case .checkUpdate:
             onOpenSettingsTab?(.backup)
             Task { @MainActor in
-                await UpdateManager.shared.checkForUpdates(userInitiated: true)
+                await UpdateManager.shared.checkForUpdates(userInitiated: true, language: settings.language)
             }
         }
     }
 
-    // MARK: - Internal Wiring & Mutually Authenticated IPC Server (Atomic Main-Thread Claim)
+    // MARK: - Internal Wiring & Mutually Authenticated IPC Server (CommonModes Main-Thread Claim)
 
     private func wireCallbacks() {
         GlobalShortcutManager.shared.onActionTriggered = { [weak self] action in
@@ -1304,9 +1616,12 @@ public final class AppCoordinator: ObservableObject {
             case .clipboardOCR: self.triggerClipboardOCR()
             case .selectionTranslate: self.triggerSelectionTranslate()
             case .toggleHoverTranslate:
-                guard self.settings.enableTranslationModule else { return }
-                self.updateSettings { $0.translation.hoverEnabled.toggle() }
+                self.toggleHoverWithFeedback()
             }
+        }
+
+        PermissionManager.shared.onAccessibilityBecameGranted = { [weak self] in
+            self?.hoverMonitor.rebuildMonitorsIfIncomplete()
         }
 
         hoverMonitor.onHoverLookupText = { [weak self] text, point, hoverSessionID in
@@ -1321,6 +1636,11 @@ public final class AppCoordinator: ObservableObject {
         }
         hoverMonitor.isPointInsideActivePopup = { [weak self] point in
             self?.translationPopup.containsScreenPoint(point) ?? false
+        }
+        hoverMonitor.onPermissionRequired = { [weak self] kind in
+            guard let self else { return }
+            let key = (kind == "screen_recording") ? "hover.permission_screen" : "hover.permission_ax"
+            self.toastController.showMessage(L10n.tr(key, language: self.settings.language), style: .error)
         }
 
         translationPopup.onDoubleClickWord = { [weak self] word, point in
@@ -1344,6 +1664,7 @@ public final class AppCoordinator: ObservableObject {
         }
         translationPopup.onActiveDismissed = { [weak self] dismissedID in
             guard let self else { return }
+            self.hoverMonitor.notifyPopupDismissedExternally()
             if dismissedID == nil || dismissedID == self.activeTranslationRequestID {
                 self.cancelActiveTranslation(dismissCard: false)
             }
@@ -1358,8 +1679,8 @@ public final class AppCoordinator: ObservableObject {
         finderExecutor.onOpenSettings = { [weak self] in
             self?.onOpenSettingsTab?(.rightClick)
         }
-        finderExecutor.onToastMessage = { [weak self] msg in
-            self?.toastController.showMessage(msg)
+        finderExecutor.onToastMessage = { [weak self] msg, isError in
+            self?.toastController.showMessage(msg, style: isError ? .error : .success)
         }
     }
 
@@ -1371,12 +1692,10 @@ public final class AppCoordinator: ObservableObject {
             },
             actionHandler: { [weak self] req in
                 guard let self else { return (false, "Host unavailable") }
-                // Atomic claim guarantees that if the 2.5s timeout fires first, the queued MainActor closure
-                // sees `.timedOut` and NEVER executes after returning "Host busy" (fixes P2-B4!).
                 let claim = MainActorClaimBox()
-                DispatchQueue.main.async { [weak self] in
+                Self.scheduleOnMainCommonModes {
                     guard claim.tryClaim() else { return }
-                    MainActor.assumeIsolated {
+                    MainActor.assumeIsolated { [weak self] in
                         let outcome: (Bool, String?)
                         if let self {
                             outcome = self.finderExecutor.execute(req, settings: self.settings)
@@ -1392,9 +1711,9 @@ public final class AppCoordinator: ObservableObject {
                 guard let self else { return (false, "Host unavailable") }
                 let parsed = rawURLs.compactMap { URL(string: $0) }
                 let claim = MainActorClaimBox()
-                DispatchQueue.main.async { [weak self] in
+                Self.scheduleOnMainCommonModes {
                     guard claim.tryClaim() else { return }
-                    MainActor.assumeIsolated {
+                    MainActor.assumeIsolated { [weak self] in
                         guard let self else {
                             claim.complete(with: (false, "Host unavailable"))
                             return
@@ -1405,13 +1724,76 @@ public final class AppCoordinator: ObservableObject {
                     }
                 }
                 return claim.wait(timeoutSeconds: 2.2)
+            },
+            activateHandler: { [weak self] in
+                guard let self else { return (false, "Host unavailable") }
+                let claim = MainActorClaimBox()
+                Self.scheduleOnMainCommonModes {
+                    guard claim.tryClaim() else { return }
+                    MainActor.assumeIsolated { [weak self] in
+                        guard let self else {
+                            claim.complete(with: (false, "Host unavailable"))
+                            return
+                        }
+                        self.onActivateDashboardRequested?()
+                        claim.complete(with: (true, nil))
+                    }
+                }
+                return claim.wait(timeoutSeconds: 2.2)
             }
         )
+        server.onServerStoppedUnexpectedly = { [weak self] reason in
+            Task { @MainActor [weak self] in
+                self?.handleUnexpectedIPCStop(reason: reason)
+            }
+        }
         let status = server.startWithStatus()
         ipcStartupStatus = status
+        isIPCDedupCorrupted = server.isDedupStoreCorrupted
         if status.isStarted {
             ipcServer = server
+            // Reset retry counter only after server remains stably alive for 5 seconds (prevents hot crash loops)
+            ipcStableResetTask?.cancel()
+            ipcStableResetTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(5))
+                guard let self, !Task.isCancelled, self.ipcStartupStatus.isStarted else { return }
+                self.ipcRestartAttempts = 0
+            }
         }
+    }
+
+    private func handleUnexpectedIPCStop(reason: String) {
+        guard !isShuttingDown else { return }
+        ipcStableResetTask?.cancel()
+        ipcStableResetTask = nil
+        ipcStartupStatus = .bindFailed(reason)
+        ipcServer = nil
+        guard ipcRestartTask == nil, ipcRestartAttempts < 3 else { return }
+
+        ipcRestartTask = Task { @MainActor [weak self] in
+            defer { self?.ipcRestartTask = nil }
+            while let self, !Task.isCancelled, !self.isShuttingDown, self.ipcRestartAttempts < 3 {
+                self.ipcRestartAttempts += 1
+                let delaySeconds = Double(self.ipcRestartAttempts) * 1.5
+                try? await Task.sleep(for: .seconds(delaySeconds))
+                guard !Task.isCancelled, !self.isShuttingDown else { return }
+                self.startAuthenticatedIPCServer()
+                if self.ipcStartupStatus.isStarted {
+                    self.pingFinderSnapshotChanged()
+                    return
+                }
+            }
+        }
+    }
+
+    /// Runs a block on the main thread's RunLoop in `.commonModes` so even when an NSAlert or
+    /// NSSavePanel/NSOpenPanel modal loop is open, Finder IPC requests are not starved into timeout.
+    private nonisolated static func scheduleOnMainCommonModes(_ block: @escaping @Sendable () -> Void) {
+        let rl = CFRunLoopGetMain()
+        CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue) {
+            block()
+        }
+        CFRunLoopWakeUp(rl)
     }
 
     private func saveImageWithPanel(_ image: CGImage) {
@@ -1420,22 +1802,29 @@ public final class AppCoordinator: ObservableObject {
         panel.allowedContentTypes = [.png]
         panel.nameFieldStringValue = "Oclix-\(Int(Date().timeIntervalSince1970)).png"
         if panel.runModal() == .OK, let url = panel.url {
-            let rep = NSBitmapImageRep(cgImage: image)
-            guard let data = rep.representation(using: .png, properties: [:]) else {
-                toastController.showMessage(
-                    L10n.tr("capture.save_failed", language: settings.language, "PNG encode failed"),
-                    isError: true
-                )
-                return
-            }
-            do {
-                try data.write(to: url, options: .atomic)
-                toastController.showMessage(L10n.tr("capture.saved", language: settings.language))
-            } catch {
-                toastController.showMessage(
-                    L10n.tr("capture.save_failed", language: settings.language, error.localizedDescription),
-                    isError: true
-                )
+            let lang = settings.language
+            Task { @MainActor [weak self] in
+                let saveError: String? = await Task.detached(priority: .userInitiated) {
+                    let rep = NSBitmapImageRep(cgImage: image)
+                    guard let data = rep.representation(using: .png, properties: [:]) else {
+                        return "PNG encode failed"
+                    }
+                    do {
+                        try data.write(to: url, options: .atomic)
+                        return nil
+                    } catch {
+                        return error.localizedDescription
+                    }
+                }.value
+                guard let self else { return }
+                if let errMsg = saveError {
+                    self.toastController.showMessage(
+                        L10n.tr("capture.save_failed", language: lang, errMsg),
+                        style: .error
+                    )
+                } else {
+                    self.toastController.showMessage(L10n.tr("capture.saved", language: lang), style: .success)
+                }
             }
         }
     }
@@ -1505,7 +1894,6 @@ private final class MainActorClaimBox: @unchecked Sendable {
                 return (acc, reason)
             case .claimed:
                 lock.unlock()
-                // MainActor already claimed execution -> wait briefly (<= 3.0s total, strictly inside 5.0s client socket timeout)
                 _ = sem.wait(timeout: .now() + 0.8)
                 lock.lock()
                 defer { lock.unlock() }

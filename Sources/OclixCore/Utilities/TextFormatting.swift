@@ -82,13 +82,20 @@ public enum TextFormatting {
         return preserveParagraphs ? resultParagraphs.joined(separator: "\n\n") : resultParagraphs.joined(separator: " ")
     }
 
+    private static let listHeadingRegex = try! NSRegularExpression(
+        pattern: #"^(\d+[\.\)、]|\(\d+\)|[一二三四五六七八九十]+、)\s*"#
+    )
+    private static let cjInterSpaceRegex = try! NSRegularExpression(
+        pattern: #"(?<=[\p{Han}\p{Hiragana}\p{Katakana}])[ \t]+(?=[\p{Han}\p{Hiragana}\p{Katakana}])"#
+    )
+    private static let multiSpaceRegex = try! NSRegularExpression(pattern: #"[ \t]{2,}"#)
+    private static let cjkPunctSpaceRegex = try! NSRegularExpression(pattern: #"[ \t]+([，。！？；：、）】》」』])"#)
+
     private static func looksLikeListOrHeading(_ line: String) -> Bool {
         let prefixes = ["- ", "• ", "* ", "· ", "— ", "# ", "## ", "### "]
         if prefixes.contains(where: { line.hasPrefix($0) }) { return true }
-        if line.range(of: #"^(\d+[\.\)、]|\(\d+\)|[一二三四五六七八九十]+、)\s*"#, options: .regularExpression) != nil {
-            return true
-        }
-        return false
+        let ns = line as NSString
+        return listHeadingRegex.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) != nil
     }
 
     private static func endsSentenceClearly(_ text: String) -> Bool {
@@ -110,16 +117,14 @@ public enum TextFormatting {
         return true
     }
 
-    /// Removes spurious OCR spaces between consecutive Chinese/Japanese characters while preserving Korean and Latin word spaces.
+    /// Removes spurious OCR spaces between consecutive Chinese/Japanese characters in O(N) using precompiled lookaround regexes.
     public static func cleanCJKSpacing(_ text: String) -> String {
-        var output = text
-        let cjRange = #"([\p{Han}\p{Hiragana}\p{Katakana}])[ \t]+([\p{Han}\p{Hiragana}\p{Katakana}])"#
-        while let range = output.range(of: cjRange, options: .regularExpression) {
-            let replaced = String(output[range]).replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "\t", with: "")
-            output.replaceSubrange(range, with: replaced)
-        }
-        output = output.replacingOccurrences(of: #"[ \t]{2,}"#, with: " ", options: .regularExpression)
-        output = output.replacingOccurrences(of: #"[ \t]+([，。！？；：、）】》」』])"#, with: "$1", options: .regularExpression)
+        let fullRange1 = NSRange(location: 0, length: (text as NSString).length)
+        var output = cjInterSpaceRegex.stringByReplacingMatches(in: text, range: fullRange1, withTemplate: "")
+        let fullRange2 = NSRange(location: 0, length: (output as NSString).length)
+        output = multiSpaceRegex.stringByReplacingMatches(in: output, range: fullRange2, withTemplate: " ")
+        let fullRange3 = NSRange(location: 0, length: (output as NSString).length)
+        output = cjkPunctSpaceRegex.stringByReplacingMatches(in: output, range: fullRange3, withTemplate: "$1")
         return output
     }
 

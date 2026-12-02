@@ -39,4 +39,8 @@ public enum LaunchAtLoginManager {
             return .failure(error)
         }
     }
+
+    public static func openLoginItemsSettings() {
+        SMAppService.openSystemSettingsLoginItems()
+    }
 }

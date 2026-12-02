@@ -37,23 +37,23 @@
 ## 🚀 Feature Overview
 
 ### 1. Finder Right-Click Manager (Click)
-- **Mutually Authenticated Sandboxed IPC**: Sandboxed `OclixFinderSync.appex` and `Oclix.app` verify each other on the same container Unix socket via XNU `LOCAL_PEERTOKEN` (`audit_token_t`), `SecCode`, canonical path, and CDHash/Team ID (fail-closed), with cross-restart replay protection, safe cold-start menu entry, and minimal menu-only snapshots (no scripts/env vars exposed).
-- **Open With External Apps**: Auto-detects 25+ popular terminals, IDEs, editors, and design tools (Terminal, iTerm2, Warp, Ghostty, WezTerm, Alacritty, VS Code, Cursor, Windsurf, Trae, Zed, Xcode, JetBrains suite, Typora, Obsidian, Sublime Text, CotEditor, Photoshop, Figma, Preview, IINA) with terminal-aware parent-folder opening and quote-aware arguments.
+- **Mutually Authenticated Zero-Disk-Read Kernel IPC**: Sandboxed `OclixFinderSync.appex` and `Oclix.app` mutually verify each other over the container Unix socket via XNU `LOCAL_PEERCRED` + `LOCAL_PEERTOKEN` + `csops_audittoken` (zero forbidden parent-bundle reads inside App Sandbox, 50–100x faster verification, `SO_NOSIGPIPE` hardened, cross-restart serialized replay protection, and automatic detection/cleanup of stale duplicate extension registrations).
+- **Open With External Apps**: Async scanning of 25+ popular terminals, IDEs, editors, and design tools (including `~/Applications` and JetBrains Toolbox) with full in-app editing of launch arguments, environment variables, and terminal target modes.
 - **New File Templates**: `.txt`, `.md`, `.json`, standards-compliant OOXML `.docx` / `.xlsx` / `.pptx`, and custom user templates (any file format) using exclusive atomic creation (`O_CREAT | O_EXCL`) and safe Finder-only auto-rename.
 - **Power Actions**: Copy full paths (plain text) / file names, Direct Delete (strictly explicit item selection only, full scrollable target inspection, TOCTOU inode/device re-verification before deletion, system/home/volume roots protected), Toggle Hidden, AirDrop, Pinned Quick Folders, injection-safe Custom Shell Scripts (isolated `python3 -I` bound to `127.0.0.1` for static preview), and direct **OCR / Visual Translate** on selected images & PDFs.
 - **Flexible Layout & External Volume Safety**: Configure top-level vs. `Oclix` submenu per item, choose original/monochrome/no icon styles, and work seamlessly on external drives and iCloud Drive without altering sidebar drive icons.
 
 ### 2. Capture, Annotation, Pin & Offline OCR (Oculus · OCR)
-- **Frozen-Screen Multi-Display Capture**: HiDPI-aware geometric intersection mapping across mixed-DPI monitors and full-screen Spaces, excluding Oclix's own windows, with an 8x pixel magnifier and `Space` full-screen selection.
-- **Irreversible Privacy Redaction & Pinned Screenshots**: Rectangle, vector arrow, 100% opaque solid privacy redaction blocks across all outputs (zero pixelated source pixels retained), undo, and aspect-ratio-safe floating pinned windows (scroll to zoom, `Option + scroll` for opacity, `ESC`/double-click to close, right-click to OCR/Translate/Save).
-- **Apple Vision OCR**: Transitive row-clustered line sorting, text + multi-QR/barcode recognition (toast surfaces the primary URL + count badge; editor lists all detected URLs with a safe scheme allowlist), full multi-page PDF OCR with skipped-page reporting, clipboard image & file OCR, and drag-and-drop onto the menu bar icon.
+- **GPU-Layered Multi-Display Capture**: Concurrent multi-display `ScreenCaptureKit` snapshots with hardware-accelerated layer separation (smooth dragging on 5K displays), HiDPI-aware geometric intersection mapping across mixed-DPI monitors and full-screen Spaces, excluding Oclix's own windows, with an independent 8x pixel magnifier and `Space` full-screen selection.
+- **Irreversible Privacy Redaction & Pinned Screenshots**: Rectangle, vector arrow, 100% opaque solid privacy redaction blocks across all outputs (zero pixelated source pixels retained), undo, and aspect-ratio-safe floating pinned windows (scroll to zoom, `Option + scroll` or context menu for opacity, `ESC`/double-click to close, right-click to OCR/Translate/async Save).
+- **Apple Vision OCR**: Transitive row-clustered line sorting, text + multi-QR/barcode recognition (auto-sizing toast + scrollable editor URL list with safe scheme allowlist), streaming bounded-memory multi-page PDF OCR with live progress and cancellation propagation, clipboard image & file OCR, and drag-and-drop onto the menu bar icon.
 - **Smart CJK/PDF Paragraph Formatting**: Joins hard line breaks, repairs English word hyphens, cleans spurious CJ spaces while preserving Korean inter-word spaces, and supports custom vocabulary & preferred languages.
 - **Automation**: Built-in `oclix` CLI, `oclix://` URL schemes (sensitive actions such as `oclix://translate?text=...`, `clipboard-ocr`, and `selection-translate` are opt-in in General Settings), Raycast Script Commands (`Resources/Integrations/Raycast/`), and extensible `OCREngine` protocol.
 
 ### 3. Visual & Hover Translation (Oculus · Translate)
 - **Three Interaction Modes**: Region screenshot translate, standalone-modifier cursor hover lookup (tracks full modifier + ordinary key release cycles; online engines wait for clean standalone release to prevent accidental chord uploads), and selection translate (authoritative `AXUIElement` extraction with zero clipboard mutation; seamlessly falls back to region translate when an app does not expose AX selection).
-- **Offline-First + Optional Online/AI**: Default macOS 15 Apple Offline Translation (end-to-end deadline, job-bound session identity & one-click language pack download) + local Dictionary phonetics & POS-grouped senses; optional OpenAI-compatible (DeepSeek / GPT / Claude / Ollama), DeepL (explicitly rejects unsupported language pairs), and Google providers with boundary-preserving long-text chunking and origin-bound Keychain credentials.
-- **Learning Tools**: Auto ZH ↔ EN direction detection, language-aware offline TTS pronunciation (US/UK accents), pinnable translucent cards (`ESC` to dismiss), double-click word lookup inside sentences, and Vocabulary export to **TXT / CSV (formula-safe) / Anki TSV (HTML-escaped)**.
+- **Offline-First + Optional Online/AI**: Default macOS 15 Apple Offline Translation (end-to-end deadline, warm session reuse & one-click language pack download) + local Dictionary phonetics & POS-grouped senses; optional OpenAI-compatible (DeepSeek / GPT / Claude / keyless local Ollama with custom System Prompt), DeepL (explicitly rejects unsupported language pairs), and Google providers with pooled Keep-Alive HTTP/2 sessions, concurrent boundary-preserving chunking, origin-bound Keychain credentials, and a 200-entry LRU translation cache.
+- **Live Environment Diagnostics & Learning Tools**: Built-in Permissions & Runtime Diagnostics card (auto-detects macOS build, native `arm64` vs Rosetta 2, app location, IPC health, and registered `pluginkit` extension paths), auto ZH ↔ EN direction detection, language-aware offline TTS pronunciation (with Stop button & US/UK accents), pinnable translucent cards (`ESC` to dismiss), clickable word chips + double-click lookup, and Vocabulary export to **TXT / CSV (formula-safe) / Anki TSV (HTML-escaped)**.
 
 ---
 
@@ -69,7 +69,7 @@ Download from [GitHub Releases](https://github.com/6667084/Oclix/releases):
 
 Verify checksum:
 ```bash
-shasum -a 256 -c Oclix-1.1.0-arm64.dmg.sha256
+shasum -a 256 -c Oclix-1.2.0-arm64.dmg.sha256
 ```
 
 If opening an ad-hoc signed community release for the first time, clear the quarantine flag once:
@@ -95,8 +95,8 @@ git clone https://github.com/6667084/Oclix.git
 cd Oclix
 
 swift test
-bash scripts/build_app.sh --arch arm64 --version 1.1.0
-bash scripts/build_app.sh --arch universal --version 1.1.0
+bash scripts/build_app.sh --arch arm64 --version 1.2.0
+bash scripts/build_app.sh --arch universal --version 1.2.0
 ```
 
 ---

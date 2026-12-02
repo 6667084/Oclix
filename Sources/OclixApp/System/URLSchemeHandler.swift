@@ -8,8 +8,10 @@ public enum OclixURLCommand: Sendable, Equatable {
     case selectionTranslate
     case translateText(String)
     case toggleHover
+    case openDashboard
     case openSettings
     case openHistory
+    case openVocabulary
     case openPermissions
     case checkUpdate
 
@@ -19,7 +21,7 @@ public enum OclixURLCommand: Sendable, Equatable {
         switch self {
         case .clipboardOCR, .selectionTranslate, .translateText, .toggleHover:
             return true
-        case .captureOCR, .captureTranslate, .unifiedCapture, .openSettings, .openHistory, .openPermissions, .checkUpdate:
+        case .captureOCR, .captureTranslate, .unifiedCapture, .openDashboard, .openSettings, .openHistory, .openVocabulary, .openPermissions, .checkUpdate:
             return false
         }
     }
@@ -49,10 +51,14 @@ public enum URLSchemeHandler {
             return .selectionTranslate
         case "hover-toggle":
             return .toggleHover
+        case "dashboard", "overview", "":
+            return .openDashboard
         case "settings", "preferences":
             return .openSettings
-        case "history", "dashboard", "vocab":
+        case "history":
             return .openHistory
+        case "vocab", "vocabulary":
+            return .openVocabulary
         case "permissions", "doctor":
             return .openPermissions
         case "update", "check-update":

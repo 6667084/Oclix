@@ -125,7 +125,7 @@ public enum UpdateTrustPolicy {
               url.host?.lowercased() == "api.github.com" else {
             return false
         }
-        return url.path.lowercased().hasPrefix("/repos/\(repositoryOwner)/\(repositoryName)/".lowercased())
+        return url.standardized.path.lowercased().hasPrefix("/repos/\(repositoryOwner)/\(repositoryName)/".lowercased())
     }
 
     public static func isTrustedDownloadURL(_ url: URL) -> Bool {
@@ -135,7 +135,7 @@ public enum UpdateTrustPolicy {
         }
         if host == "github.com" {
             let prefix = "/\(repositoryOwner)/\(repositoryName)/releases/".lowercased()
-            return url.path.lowercased().hasPrefix(prefix)
+            return url.standardized.path.lowercased().hasPrefix(prefix)
         }
         let trustedCDNs = [
             "objects.githubusercontent.com",
@@ -151,7 +151,7 @@ public enum UpdateTrustPolicy {
             return false
         }
         let prefix = "/\(repositoryOwner)/\(repositoryName)/".lowercased()
-        return url.path.lowercased().hasPrefix(prefix)
+        return url.standardized.path.lowercased().hasPrefix(prefix)
     }
 }
 
@@ -497,12 +497,44 @@ public enum AtomicBundleUpdater {
                     to: statusRecordURL
                 )
             } else {
+                // Target reverted to previous version after an interrupted swap; clean up leftover staging dir + journal
+                try? fm.removeItem(atPath: journal.stagingRootPath)
                 try? fm.removeItem(at: journalURL)
             }
         case .committed, .rolledBack:
             try? fm.removeItem(atPath: journal.stagingRootPath)
             try? fm.removeItem(at: journalURL)
         }
+    }
+
+    /// Persists an initial `.prepared` transaction journal before the host app terminates,
+    /// closing the crash window before the detached updater helper takes over.
+    @discardableResult
+    public static func writePreLaunchPreparedJournal(
+        transactionID: String,
+        helperPID: Int32,
+        targetAppPath: String,
+        stagedAppPath: String,
+        stagingRootPath: String,
+        expectedVersion: String,
+        expectedCDHashes: [String],
+        reEnableFinderExtension: Bool,
+        journalURL: URL = SharedConfigStore().updateTransactionURL
+    ) -> Bool {
+        let journal = UpdateTransactionJournal(
+            transactionID: transactionID,
+            helperPID: helperPID,
+            targetAppPath: targetAppPath,
+            stagedAppPath: stagedAppPath,
+            stagingRootPath: stagingRootPath,
+            expectedVersion: expectedVersion,
+            expectedCDHashes: expectedCDHashes.sorted(),
+            previousCDHashes: [],
+            reEnableFinderExtension: reEnableFinderExtension,
+            phase: .prepared,
+            updatedAt: Date()
+        )
+        return writeJournal(journal, to: journalURL)
     }
 
     /// Runs the complete journaled atomic swap -> quarantine strip -> FinderSync re-register -> relaunch ->
@@ -709,7 +741,7 @@ public enum AtomicBundleUpdater {
         var candidatePID: pid_t? = nil
         if launchRes?.terminationStatus == 0 {
             let expectedPrefix = "OK:\(transactionID):\(expectedVersion):"
-            for _ in 0..<120 { // wait up to 12s for verified health ACK
+            for _ in 0..<300 { // wait up to 30s for verified health ACK (accommodates macOS 15 first-launch XProtect/Gatekeeper checks)
                 if let text = try? String(contentsOfFile: ackFile, encoding: .utf8) {
                     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                     if trimmed.hasPrefix(expectedPrefix),
@@ -763,22 +795,145 @@ public enum AtomicBundleUpdater {
                 ApplyOutcome(succeeded: false, rolledBack: true, message: "New version v\(expectedVersion) failed startup health check; atomically rolled back to previous installation."),
                 extensionWarning: rbExtWarning
             )
+            // Clean up journal & staging dir BEFORE relaunching the restored app to prevent race with recovery
+            try? fm.removeItem(at: txJournalURL)
+            try? fm.removeItem(atPath: stagingRootPath)
             _ = try? ProcessRunner.run(
                 executablePath: "/usr/bin/open",
                 arguments: ["-n", targetAppPath],
                 timeoutSeconds: 10
             )
-            try? fm.removeItem(at: txJournalURL)
-            try? fm.removeItem(atPath: stagingRootPath)
             return outcome
         }
 
         return finish(ApplyOutcome(succeeded: false, rolledBack: false, message: "New version failed health check and rollback swap failed (errno=\(errno))."))
     }
 
+    public struct PluginkitRegistration: Sendable, Equatable {
+        public let statusMarker: String // "+", "-", "!", or ""
+        public let isEnabled: Bool
+        public let bundleID: String
+        public let version: String?
+        public let uuid: String?
+        public let path: String
+
+        public init(
+            statusMarker: String,
+            isEnabled: Bool,
+            bundleID: String,
+            version: String?,
+            uuid: String?,
+            path: String
+        ) {
+            self.statusMarker = statusMarker
+            self.isEnabled = isEnabled
+            self.bundleID = bundleID
+            self.version = version
+            self.uuid = uuid
+            self.path = path
+        }
+    }
+
+    /// Parses `pluginkit -m -D -v -i <bundleID>` lines into structured registrations including exact `.appex` paths.
+    public static func parsePluginkitRegistrations(_ stdout: String, bundleID: String) -> [PluginkitRegistration] {
+        var results: [PluginkitRegistration] = []
+        for rawLine in stdout.components(separatedBy: .newlines) {
+            guard rawLine.range(of: bundleID, options: .caseInsensitive) != nil else { continue }
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            var marker = ""
+            if trimmed.hasPrefix("+") || trimmed.hasPrefix("-") || trimmed.hasPrefix("!") {
+                marker = String(trimmed.prefix(1))
+            }
+            // Tab-separated columns in `pluginkit -m -v`: "<flag> <bundleID>(<ver>)\t<UUID>\t<timestamp>\t<path>"
+            let cols = rawLine.components(separatedBy: "\t").map { $0.trimmingCharacters(in: .whitespaces) }
+            let path: String
+            let uuid: String?
+            if cols.count >= 4 {
+                uuid = cols[1]
+                path = cols[3]
+            } else if let range = rawLine.range(of: "/.*\\.appex", options: .regularExpression) {
+                uuid = cols.count >= 2 ? cols[1] : nil
+                path = String(rawLine[range]).trimmingCharacters(in: .whitespaces)
+            } else {
+                continue
+            }
+            var version: String?
+            if let openParen = cols[0].firstIndex(of: "("), let closeParen = cols[0].lastIndex(of: ")"), openParen < closeParen {
+                version = String(cols[0][cols[0].index(after: openParen)..<closeParen])
+            }
+            results.append(PluginkitRegistration(
+                statusMarker: marker,
+                isEnabled: marker == "+",
+                bundleID: bundleID,
+                version: version,
+                uuid: uuid,
+                path: path
+            ))
+        }
+        return results
+    }
+
+    /// Removes stale `pluginkit` registrations whose `.appex` path does not match `keepingAppexPath`,
+    /// and gently terminates lingering `OclixFinderSync` processes from other install paths so macOS `pkd`
+    /// reloads the active bundle's extension cleanly.
+    public static func unregisterStaleFinderExtensions(keepingAppexPath: String?) -> [String] {
+        let canonicalKeep = keepingAppexPath.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
+        var removedPaths: [String] = []
+        if let res = try? ProcessRunner.run(
+            executablePath: "/usr/bin/pluginkit",
+            arguments: ["-m", "-D", "-v", "-i", OclixIPC.finderExtensionBundleIdentifier],
+            timeoutSeconds: 8
+        ), res.terminationStatus == 0 {
+            let regs = parsePluginkitRegistrations(res.stdoutString, bundleID: OclixIPC.finderExtensionBundleIdentifier)
+            for reg in regs {
+                let canonicalReg = URL(fileURLWithPath: reg.path).resolvingSymlinksInPath().path
+                if let keep = canonicalKeep, canonicalReg == keep {
+                    continue
+                }
+                _ = try? ProcessRunner.run(
+                    executablePath: "/usr/bin/pluginkit",
+                    arguments: ["-r", reg.path],
+                    timeoutSeconds: 6
+                )
+                removedPaths.append(reg.path)
+            }
+        }
+        terminateStaleFinderExtensionProcesses(keepingAppexPath: canonicalKeep)
+        return removedPaths
+    }
+
+    private static func terminateStaleFinderExtensionProcesses(keepingAppexPath: String?) {
+        let count = proc_listallpids(nil, 0)
+        guard count > 0 else { return }
+        var pids = [pid_t](repeating: 0, count: Int(count) + 64)
+        let bytesCount = Int32(pids.count * MemoryLayout<pid_t>.size)
+        let numPids = Int(proc_listallpids(&pids, bytesCount))
+        guard numPids > 0 else { return }
+        let bounded = min(numPids, pids.count)
+        let expectedExec = keepingAppexPath.map {
+            URL(fileURLWithPath: $0).appendingPathComponent("Contents/MacOS/OclixFinderSync").resolvingSymlinksInPath().path
+        }
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        for i in 0..<bounded {
+            let pid = pids[i]
+            if pid <= 0 || pid == selfPID { continue }
+            var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+            let len = proc_pidpath(pid, &buf, UInt32(buf.count))
+            guard len > 0 else { continue }
+            let rawPath = String(decoding: buf.prefix(Int(len)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            guard rawPath.hasSuffix("/OclixFinderSync.appex/Contents/MacOS/OclixFinderSync") else { continue }
+            let canonicalPath = URL(fileURLWithPath: rawPath).resolvingSymlinksInPath().path
+            if let expectedExec, canonicalPath == expectedExec {
+                continue
+            }
+            _ = Darwin.kill(pid, SIGTERM)
+        }
+    }
+
     private static func registerEmbeddedFinderExtension(in appPath: String, enable: Bool) -> String? {
         let appexPath = "\(appPath)/Contents/PlugIns/OclixFinderSync.appex"
         guard FileManager.default.fileExists(atPath: appexPath) else { return nil }
+        _ = unregisterStaleFinderExtensions(keepingAppexPath: appexPath)
         var warnings: [String] = []
         do {
             let addRes = try ProcessRunner.run(
@@ -804,6 +959,31 @@ public enum AtomicBundleUpdater {
                 }
             } catch {
                 warnings.append("pluginkit -e error: \(error.localizedDescription)")
+            }
+        }
+        // Gently terminate any previous extension instance at the same path after swap so pkd respawns the new binary
+        let expectedExec = URL(fileURLWithPath: appexPath)
+            .appendingPathComponent("Contents/MacOS/OclixFinderSync")
+            .resolvingSymlinksInPath().path
+        let count = proc_listallpids(nil, 0)
+        if count > 0 {
+            var pids = [pid_t](repeating: 0, count: Int(count) + 64)
+            let bytesCount = Int32(pids.count * MemoryLayout<pid_t>.size)
+            let numPids = Int(proc_listallpids(&pids, bytesCount))
+            if numPids > 0 {
+                for i in 0..<min(numPids, pids.count) {
+                    let pid = pids[i]
+                    if pid <= 0 { continue }
+                    var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+                    let len = proc_pidpath(pid, &buf, UInt32(buf.count))
+                    if len > 0 {
+                        let p = URL(fileURLWithPath: String(decoding: buf.prefix(Int(len)).map { UInt8(bitPattern: $0) }, as: UTF8.self))
+                            .resolvingSymlinksInPath().path
+                        if p == expectedExec {
+                            _ = Darwin.kill(pid, SIGTERM)
+                        }
+                    }
+                }
             }
         }
         return warnings.isEmpty ? nil : warnings.joined(separator: "; ")

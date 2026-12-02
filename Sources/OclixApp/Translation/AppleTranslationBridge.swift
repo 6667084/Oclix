@@ -42,15 +42,16 @@ public enum LanguagePackPreparationOutcome: Sendable, Equatable {
 }
 
 /// Bridges macOS 15's SwiftUI-only `.translationTask` modifier to async/await callers
-/// via a hidden non-activating host NSPanel with end-to-end deadlines (covering availability check,
-/// queue wait, and execution), job-bound session snapshots, cooperative cancellation,
-/// and single-settlement continuation safety.
+/// via a lazily created hidden host NSPanel with true non-blocking deadlines, availability caching,
+/// serialized language-pack preparation, cooperative cancellation, and single-settlement continuations.
 @MainActor
 public final class AppleTranslationBridge {
     public static let shared = AppleTranslationBridge()
 
     private let state = TranslationBridgeState()
     private var hostPanel: NSPanel?
+    private var availabilityCache: [String: (status: LanguagePackStatus, checkedAt: Date)] = [:]
+    private var inFlightPrepareTasks: [String: Task<LanguagePackPreparationOutcome, Never>] = [:]
 
     private init() {}
 
@@ -66,32 +67,56 @@ public final class AppleTranslationBridge {
         panel.backgroundColor = .clear
         panel.alphaValue = 0.01
         panel.ignoresMouseEvents = true
-        panel.level = .floating
+        panel.level = .normal
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.contentView = NSHostingView(rootView: TranslationBridgeHostView(state: state))
         panel.orderBack(nil)
         self.hostPanel = panel
     }
 
-    public func checkAvailability(sourceCode: String, targetCode: String) async -> LanguagePackStatus {
+    public func shutdown() {
+        for task in inFlightPrepareTasks.values {
+            task.cancel()
+        }
+        inFlightPrepareTasks.removeAll()
+        state.cancelAll()
+        hostPanel?.orderOut(nil)
+        hostPanel?.close()
+        hostPanel = nil
+    }
+
+    public func invalidateAvailabilityCache() {
+        availabilityCache.removeAll()
+    }
+
+    public func checkAvailability(sourceCode: String, targetCode: String, forceRefresh: Bool = false) async -> LanguagePackStatus {
+        let key = "\(sourceCode)->\(targetCode)"
+        if !forceRefresh,
+           let cached = availabilityCache[key],
+           Date().timeIntervalSince(cached.checkedAt) < (cached.status == .installed ? 120.0 : 10.0) {
+            return cached.status
+        }
         let availability = LanguageAvailability()
         let src = Locale.Language(identifier: sourceCode)
         let dst = Locale.Language(identifier: targetCode)
         let status = await availability.status(from: src, to: dst)
+        let mapped: LanguagePackStatus
         switch status {
         case .installed:
-            return .installed
+            mapped = .installed
         case .supported:
-            return .downloadable
+            mapped = .downloadable
         case .unsupported:
-            return .unsupported
+            mapped = .unsupported
         @unknown default:
-            return .unsupported
+            mapped = .unsupported
         }
+        availabilityCache[key] = (mapped, Date())
+        return mapped
     }
 
     /// End-to-end deadline-bounded translation: timeout starts immediately upon entry, covering
-    /// availability lookup, queue wait, and `.translationTask` execution.
+    /// availability lookup (with true non-blocking timeout race), queue wait, and `.translationTask` execution.
     public func translate(
         text: String,
         sourceCode: String,
@@ -103,9 +128,10 @@ public final class AppleTranslationBridge {
         try Task.checkCancellation()
 
         let deadline = Date().addingTimeInterval(max(2.0, timeoutSeconds))
-        let status = try await checkAvailabilityWithDeadline(
+        let status = try await checkAvailabilityWithHardDeadline(
             sourceCode: sourceCode,
             targetCode: targetCode,
+            forceRefresh: promptDownloadIfNeeded,
             deadline: deadline
         )
         try Task.checkCancellation()
@@ -144,74 +170,140 @@ public final class AppleTranslationBridge {
         }
     }
 
-    private func checkAvailabilityWithDeadline(
+    /// Truly non-blocking deadline race: returns immediately on timeout even if system `LanguageAvailability` XPC hangs.
+    private func checkAvailabilityWithHardDeadline(
         sourceCode: String,
         targetCode: String,
+        forceRefresh: Bool,
         deadline: Date
     ) async throws -> LanguagePackStatus {
+        let key = "\(sourceCode)->\(targetCode)"
+        if !forceRefresh,
+           let cached = availabilityCache[key],
+           Date().timeIntervalSince(cached.checkedAt) < (cached.status == .installed ? 120.0 : 10.0) {
+            return cached.status
+        }
+
         let remaining = deadline.timeIntervalSinceNow
         guard remaining > 0.2 else { throw AppleTranslationError.timedOut }
 
-        return try await withThrowingTaskGroup(of: LanguagePackStatus.self) { group in
-            group.addTask {
-                await self.checkAvailability(sourceCode: sourceCode, targetCode: targetCode)
+        final class SingleSettleBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var settled = false
+            private var continuation: CheckedContinuation<LanguagePackStatus, Error>?
+            private var pendingResult: Result<LanguagePackStatus, Error>?
+
+            func setContinuation(_ c: CheckedContinuation<LanguagePackStatus, Error>) {
+                lock.lock()
+                if let pending = pendingResult {
+                    pendingResult = nil
+                    settled = true
+                    lock.unlock()
+                    c.resume(with: pending)
+                    return
+                }
+                continuation = c
+                lock.unlock()
             }
-            group.addTask {
-                try await Task.sleep(for: .seconds(remaining))
-                throw AppleTranslationError.timedOut
+
+            func resolve(_ result: Result<LanguagePackStatus, Error>) {
+                lock.lock()
+                guard !settled else {
+                    lock.unlock()
+                    return
+                }
+                if let c = continuation {
+                    settled = true
+                    continuation = nil
+                    lock.unlock()
+                    c.resume(with: result)
+                } else {
+                    settled = true
+                    pendingResult = result
+                    lock.unlock()
+                }
             }
-            defer { group.cancelAll() }
-            guard let first = try await group.next() else {
-                throw AppleTranslationError.timedOut
+        }
+
+        let box = SingleSettleBox()
+        let timeoutTask = Task {
+            try? await Task.sleep(for: .seconds(remaining))
+            box.resolve(.failure(AppleTranslationError.timedOut))
+        }
+        let probeTask = Task { @MainActor in
+            let s = await self.checkAvailability(sourceCode: sourceCode, targetCode: targetCode, forceRefresh: forceRefresh)
+            timeoutTask.cancel()
+            box.resolve(.success(s))
+        }
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                box.setContinuation(cont)
             }
-            return first
+        } onCancel: {
+            timeoutTask.cancel()
+            probeTask.cancel()
+            box.resolve(.failure(CancellationError()))
         }
     }
 
-    /// Triggers macOS system dialog to download a missing offline translation pack, returning a concrete outcome.
+    /// Triggers macOS system dialog to download a missing offline translation pack with per-language-pair concurrency isolation.
     public func prepareLanguagePack(sourceCode: String, targetCode: String) async -> LanguagePackPreparationOutcome {
-        ensureStarted()
-        let status = await checkAvailability(sourceCode: sourceCode, targetCode: targetCode)
-        switch status {
-        case .installed:
-            return .ready
-        case .unsupported:
-            return .unsupported
-        case .downloadable:
-            break
+        let pairKey = "\(sourceCode)->\(targetCode)"
+        if let existing = inFlightPrepareTasks[pairKey] {
+            return await existing.value
         }
 
-        if let panel = hostPanel {
-            let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 200, y: 200, width: 800, height: 600)
-            panel.setFrame(NSRect(x: visible.midX - 180, y: visible.midY - 80, width: 360, height: 160), display: false)
-            panel.ignoresMouseEvents = false
-            panel.alphaValue = 0.02
-            panel.orderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-        }
+        let task = Task<LanguagePackPreparationOutcome, Never> { @MainActor [weak self] in
+            guard let self else { return .failed("Bridge released.") }
+            defer { self.inFlightPrepareTasks.removeValue(forKey: pairKey) }
 
-        defer {
-            if let panel = hostPanel {
-                panel.ignoresMouseEvents = true
-                panel.alphaValue = 0.01
-                panel.setFrame(NSRect(x: -10000, y: -10000, width: 24, height: 24), display: false)
-                panel.orderBack(nil)
+            self.ensureStarted()
+            let status = await self.checkAvailability(sourceCode: sourceCode, targetCode: targetCode, forceRefresh: true)
+            switch status {
+            case .installed:
+                return .ready
+            case .unsupported:
+                return .unsupported
+            case .downloadable:
+                break
+            }
+
+            if let panel = self.hostPanel {
+                let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 200, y: 200, width: 800, height: 600)
+                panel.setFrame(NSRect(x: visible.midX - 180, y: visible.midY - 80, width: 360, height: 160), display: false)
+                panel.ignoresMouseEvents = false
+                panel.alphaValue = 0.02
+                panel.orderFront(nil)
+                NSApp.activate(ignoringOtherApps: false)
+            }
+
+            defer {
+                if let panel = self.hostPanel {
+                    panel.ignoresMouseEvents = true
+                    panel.alphaValue = 0.01
+                    panel.setFrame(NSRect(x: -10000, y: -10000, width: 24, height: 24), display: false)
+                    panel.orderBack(nil)
+                }
+                self.invalidateAvailabilityCache()
+            }
+
+            do {
+                _ = try await self.translate(
+                    text: "Hello",
+                    sourceCode: sourceCode,
+                    targetCode: targetCode,
+                    promptDownloadIfNeeded: true,
+                    timeoutSeconds: 120.0
+                )
+                let updatedStatus = await self.checkAvailability(sourceCode: sourceCode, targetCode: targetCode, forceRefresh: true)
+                return updatedStatus == .installed ? .ready : .failed("Language pack download was not completed.")
+            } catch {
+                return .failed(error.localizedDescription)
             }
         }
-
-        do {
-            _ = try await translate(
-                text: "Hello",
-                sourceCode: sourceCode,
-                targetCode: targetCode,
-                promptDownloadIfNeeded: true,
-                timeoutSeconds: 120.0
-            )
-            let updatedStatus = await checkAvailability(sourceCode: sourceCode, targetCode: targetCode)
-            return updatedStatus == .installed ? .ready : .failed("Language pack download was not completed.")
-        } catch {
-            return .failed(error.localizedDescription)
-        }
+        inFlightPrepareTasks[pairKey] = task
+        return await task.value
     }
 }
 
@@ -235,7 +327,7 @@ private final class TranslationBridgeState: ObservableObject {
     }
 
     @Published var configuration: TranslationSession.Configuration?
-    @Published var activeSessionNonce: UUID = UUID()
+    @Published var activePairIdentity: String = ""
     private var activeJob: PendingJob?
     private var queue: [PendingJob] = []
 
@@ -262,7 +354,6 @@ private final class TranslationBridgeState: ObservableObject {
             prepareFirst: prepareFirst
         )
 
-        // Start end-to-end deadline timer immediately on enqueue so queued jobs also respect total timeout
         let deadlineTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(remaining))
             guard !Task.isCancelled else { return }
@@ -281,9 +372,8 @@ private final class TranslationBridgeState: ObservableObject {
         processNextIfIdle()
     }
 
-    func activeJobSpec(matchingSessionNonce nonce: UUID) -> JobSpec? {
-        guard activeSessionNonce == nonce else { return nil }
-        return activeJob?.spec
+    func currentActiveJobSpec() -> JobSpec? {
+        activeJob?.spec
     }
 
     func cancel(jobID: UUID) {
@@ -298,6 +388,20 @@ private final class TranslationBridgeState: ObservableObject {
         }
     }
 
+    func cancelAll() {
+        for job in queue {
+            job.deadlineTask?.cancel()
+            job.continuation.resume(throwing: AppleTranslationError.cancelled)
+        }
+        queue.removeAll()
+        if let active = activeJob {
+            activeJob = nil
+            active.deadlineTask?.cancel()
+            active.continuation.resume(throwing: AppleTranslationError.cancelled)
+        }
+        configuration = nil
+    }
+
     private func timeout(jobID: UUID) {
         if let idx = queue.firstIndex(where: { $0.spec.id == jobID }) {
             let removed = queue.remove(at: idx)
@@ -310,8 +414,6 @@ private final class TranslationBridgeState: ObservableObject {
         }
     }
 
-    /// Single-settlement completion guard: resumes the job's CheckedContinuation at most once
-    /// and ignores stale callbacks from previously timed-out or cancelled jobs.
     func settleActiveJob(expectedID: UUID, result: Result<String, Error>) {
         guard let job = activeJob, job.spec.id == expectedID else {
             return
@@ -338,17 +440,17 @@ private final class TranslationBridgeState: ObservableObject {
                 continue
             }
             activeJob = next
-            activeSessionNonce = next.spec.id
-
-            if var current = configuration, current.source == next.source, current.target == next.target {
+            let pairID = "\(next.spec.sourceCode)->\(next.spec.targetCode)"
+            if activePairIdentity == pairID, var current = configuration {
+                // Reuse existing host view & TranslationSession pipeline via lightweight invalidate()
                 current.invalidate()
                 configuration = current
             } else {
+                activePairIdentity = pairID
                 configuration = TranslationSession.Configuration(source: next.source, target: next.target)
             }
             return
         }
-        configuration = nil
     }
 }
 
@@ -356,14 +458,12 @@ private struct TranslationBridgeHostView: View {
     @ObservedObject var state: TranslationBridgeState
 
     var body: some View {
-        // Bind SwiftUI view identity to the active job's UUID so `.translationTask` never delivers
-        // a late callback from an older job into a newer job's session!
+        // Key only on language-pair identity so consecutive same-pair translations reuse the warm SwiftUI host
         Color.clear
-            .id(state.activeSessionNonce)
+            .id(state.activePairIdentity)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .translationTask(state.configuration) { session in
-                let capturedNonce = await MainActor.run { state.activeSessionNonce }
-                guard let spec = await MainActor.run(body: { state.activeJobSpec(matchingSessionNonce: capturedNonce) }) else {
+                guard let spec = await MainActor.run(body: { state.currentActiveJobSpec() }) else {
                     return
                 }
                 do {

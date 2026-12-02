@@ -1,18 +1,22 @@
 import AppKit
+import Carbon
 import OclixCore
 import SwiftUI
 
 public struct SettingsView: View {
     @ObservedObject public var coordinator: AppCoordinator
+    @ObservedObject public var router: WindowRouter
     @Binding public var selectedTab: SettingsTab
     @ObservedObject private var shortcutManager = GlobalShortcutManager.shared
     @ObservedObject private var updater = UpdateManager.shared
+    @ObservedObject private var permissions = PermissionManager.shared
 
     // Local draft buffers so typing newlines/spaces/endpoints never rewrites or interrupts subsystems per keystroke
     @State private var customWordsDraft: String = ""
     @State private var preferredLanguagesDraft: String = ""
     @State private var endpointDraft: String = ""
     @State private var modelDraft: String = ""
+    @State private var systemPromptDraft: String = ""
     @State private var openAIKeyDraft: String = ""
     @State private var deepLKeyDraft: String = ""
     @State private var openAIKeyLoadError: OSStatus?
@@ -20,9 +24,19 @@ public struct SettingsView: View {
     @State private var keychainNotice: String?
     @State private var keychainNoticeIsError: Bool = false
     @State private var launchLoginNotice: String?
+    private enum PendingConfirmation {
+        case resetDefaults
+        case clearOpenAIKey
+        case clearDeepLKey
+    }
 
-    public init(coordinator: AppCoordinator, selectedTab: Binding<SettingsTab>) {
+    @State private var recordingAction: ShortcutAction? = nil
+    @State private var keyLoadDebounceTask: Task<Void, Never>? = nil
+    @State private var pendingConfirmation: PendingConfirmation? = nil
+
+    public init(coordinator: AppCoordinator, router: WindowRouter, selectedTab: Binding<SettingsTab>) {
         self.coordinator = coordinator
+        self.router = router
         self._selectedTab = selectedTab
     }
 
@@ -30,24 +44,35 @@ public struct SettingsView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    tabChip(.general, key: "settings.general", symbol: "gearshape")
-                    tabChip(.rightClick, key: "settings.rightclick", symbol: "cursorarrow.click.2")
-                    tabChip(.ocr, key: "settings.ocr", symbol: "text.viewfinder")
-                    tabChip(.translation, key: "settings.translation", symbol: "translate")
-                    tabChip(.shortcuts, key: "settings.shortcuts", symbol: "command")
-                    tabChip(.backup, key: "settings.backup", symbol: "externaldrive.badge.checkmark")
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        tabChip(.general, key: "settings.general", symbol: "gearshape")
+                        tabChip(.modules, key: "settings.modules", symbol: "switch.2")
+                        tabChip(.rightClick, key: "settings.rightclick", symbol: "cursorarrow.click.2")
+                        tabChip(.ocr, key: "settings.ocr", symbol: "text.viewfinder")
+                        tabChip(.translation, key: "settings.translation", symbol: "translate")
+                        tabChip(.shortcuts, key: "settings.shortcuts", symbol: "command")
+                        tabChip(.backup, key: "settings.backup", symbol: "externaldrive.badge.checkmark")
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
                 }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 10)
+                .fixedSize(horizontal: false, vertical: true)
+                .onChange(of: selectedTab) { _, next in
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        proxy.scrollTo(next, anchor: .center)
+                    }
+                }
             }
 
             Divider()
 
             switch selectedTab {
-            case .general, .modules:
+            case .general:
                 generalSettingsPane
+            case .modules:
+                modulesSettingsPane
             case .rightClick:
                 RightClickSettingsView(coordinator: coordinator)
             case .ocr:
@@ -56,28 +81,218 @@ public struct SettingsView: View {
                 translationSettingsPane
             case .shortcuts:
                 shortcutsSettingsPane
-            case .permissions:
-                OnboardingPermissionView(coordinator: coordinator)
             case .backup:
                 backupAndAboutPane
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear {
-            syncDraftsFromSettings()
+            syncDraftsFromSettings(loadKeychain: selectedTab == .translation)
+            router.onWindowWillClose = { [weak coordinator] in
+                guard coordinator != nil else { return }
+                flushAllPendingDrafts()
+                stopActiveShortcutRecording()
+            }
         }
-        .onChange(of: selectedTab) { _, _ in
-            syncDraftsFromSettings()
+        .onDisappear {
+            keyLoadDebounceTask?.cancel()
+            router.onWindowWillClose = nil
+            // Defer draft commit and hotkey resume off the SwiftUI view-teardown pass
+            // so sidebar switches save drafts cleanly without triggering "Publishing changes from within view updates".
+            let words = customWordsDraft
+            let langs = preferredLanguagesDraft
+            let ep = endpointDraft
+            let mdl = modelDraft
+            let prompt = systemPromptDraft
+            let wasRecording = (recordingAction != nil)
+            let coord = coordinator
+            Task { @MainActor in
+                Self.commitDraftValues(
+                    coordinator: coord,
+                    customWords: words,
+                    preferredLanguages: langs,
+                    endpoint: ep,
+                    model: mdl,
+                    systemPrompt: prompt
+                )
+                if wasRecording {
+                    var active: [ShortcutAction: KeyCombo] = [:]
+                    for (action, combo) in coord.settings.shortcuts {
+                        switch action {
+                        case .captureOCR, .clipboardOCR:
+                            if coord.settings.enableOCRModule { active[action] = combo }
+                        case .captureTranslate, .selectionTranslate, .toggleHoverTranslate:
+                            if coord.settings.enableTranslationModule { active[action] = combo }
+                        case .unifiedCapture:
+                            if coord.settings.enableOCRModule || coord.settings.enableTranslationModule { active[action] = combo }
+                        }
+                    }
+                    GlobalShortcutManager.shared.resumeAfterRecording(desiredShortcuts: active)
+                }
+            }
+        }
+        .onChange(of: selectedTab) { oldTab, newTab in
+            // Commit previous tab's drafts BEFORE loading the new tab's drafts (never inside .onDisappear view update!)
+            flushDrafts(for: oldTab)
+            if oldTab == .shortcuts {
+                stopActiveShortcutRecording()
+            }
+            syncDraftsFromSettings(loadKeychain: newTab == .translation)
+        }
+        .confirmationDialog(
+            confirmationTitle,
+            isPresented: Binding(
+                get: { pendingConfirmation != nil },
+                set: { if !$0 { pendingConfirmation = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            switch pendingConfirmation {
+            case .resetDefaults:
+                Button(L10n.tr("backup.reset", language: lang), role: .destructive) {
+                    pendingConfirmation = nil
+                    coordinator.resetFactoryDefaults()
+                    syncDraftsFromSettings(loadKeychain: selectedTab == .translation)
+                }
+            case .clearOpenAIKey:
+                Button(L10n.tr("trans.keychain.clear_key", language: lang), role: .destructive) {
+                    pendingConfirmation = nil
+                    clearOpenAIKeyFromKeychain()
+                }
+            case .clearDeepLKey:
+                Button(L10n.tr("trans.keychain.clear_key", language: lang), role: .destructive) {
+                    pendingConfirmation = nil
+                    clearDeepLKeyFromKeychain()
+                }
+            case .none:
+                EmptyView()
+            }
+            Button(L10n.tr("common.cancel", language: lang), role: .cancel) {
+                pendingConfirmation = nil
+            }
+        } message: {
+            if pendingConfirmation == .resetDefaults {
+                Text(L10n.tr("backup.reset_confirm.message", language: lang))
+            }
         }
     }
 
-    private func syncDraftsFromSettings() {
+    private var confirmationTitle: String {
+        switch pendingConfirmation {
+        case .resetDefaults:
+            return L10n.tr("backup.reset_confirm.title", language: lang)
+        case .clearOpenAIKey, .clearDeepLKey:
+            return L10n.tr("trans.keychain.clear_confirm", language: lang)
+        case .none:
+            return ""
+        }
+    }
+
+    @MainActor
+    private static func commitDraftValues(
+        coordinator: AppCoordinator,
+        customWords: String,
+        preferredLanguages: String,
+        endpoint: String,
+        model: String,
+        systemPrompt: String
+    ) {
+        let words = customWords
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        let langs = preferredLanguages
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validEndpoint = KeychainSecretStore.validatedOrigin(forEndpoint: trimmedEndpoint) != nil ? trimmedEndpoint : nil
+        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPrompt = systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let changed = words != coordinator.settings.ocr.customWords
+            || (!langs.isEmpty && langs != coordinator.settings.ocr.preferredLanguages)
+            || (validEndpoint != nil && validEndpoint != coordinator.settings.translation.onlineConfig.openAIEndpoint)
+            || (!trimmedModel.isEmpty && trimmedModel != coordinator.settings.translation.onlineConfig.openAIModel)
+            || (!trimmedPrompt.isEmpty && trimmedPrompt != coordinator.settings.translation.onlineConfig.openAISystemPrompt)
+
+        guard changed else { return }
+        coordinator.updateSettings { s in
+            if words != s.ocr.customWords { s.ocr.customWords = words }
+            if !langs.isEmpty && langs != s.ocr.preferredLanguages { s.ocr.preferredLanguages = langs }
+            if let ep = validEndpoint, ep != s.translation.onlineConfig.openAIEndpoint {
+                s.translation.onlineConfig.openAIEndpoint = ep
+            }
+            if !trimmedModel.isEmpty && trimmedModel != s.translation.onlineConfig.openAIModel {
+                s.translation.onlineConfig.openAIModel = trimmedModel
+            }
+            if !trimmedPrompt.isEmpty && trimmedPrompt != s.translation.onlineConfig.openAISystemPrompt {
+                s.translation.onlineConfig.openAISystemPrompt = trimmedPrompt
+            }
+        }
+    }
+
+    private func switchTab(to target: SettingsTab) {
+        guard target != selectedTab else { return }
+        flushDrafts(for: selectedTab)
+        selectedTab = target
+    }
+
+    private func flushDrafts(for tab: SettingsTab) {
+        switch tab {
+        case .ocr:
+            commitCustomWords()
+            commitPreferredLanguages()
+        case .translation:
+            commitOpenAIEndpoint()
+            commitOpenAIModel()
+            commitOpenAISystemPrompt()
+        default:
+            break
+        }
+    }
+
+    private func flushAllPendingDrafts() {
+        commitCustomWords()
+        commitPreferredLanguages()
+        commitOpenAIEndpoint()
+        commitOpenAIModel()
+        commitOpenAISystemPrompt()
+    }
+
+    private func syncDraftsFromSettings(loadKeychain: Bool) {
         customWordsDraft = coordinator.settings.ocr.customWords.joined(separator: "\n")
         preferredLanguagesDraft = coordinator.settings.ocr.preferredLanguages.joined(separator: ", ")
         endpointDraft = coordinator.settings.translation.onlineConfig.openAIEndpoint
         modelDraft = coordinator.settings.translation.onlineConfig.openAIModel
+        systemPromptDraft = coordinator.settings.translation.onlineConfig.openAISystemPrompt
         keychainNotice = nil
-        reloadOpenAIKeyFromKeychain(forEndpoint: endpointDraft)
-        reloadDeepLKeyFromKeychain(useFreeAPI: coordinator.settings.translation.onlineConfig.deepLUseFreeAPI)
+        if loadKeychain {
+            reloadOpenAIKeyFromKeychain(forEndpoint: endpointDraft)
+            reloadDeepLKeyFromKeychain(useFreeAPI: coordinator.settings.translation.onlineConfig.deepLUseFreeAPI)
+        }
+    }
+
+    private func stopActiveShortcutRecording() {
+        if recordingAction != nil {
+            recordingAction = nil
+            GlobalShortcutManager.shared.resumeAfterRecording(desiredShortcuts: activeShortcutMap())
+        }
+    }
+
+    private func activeShortcutMap() -> [ShortcutAction: KeyCombo] {
+        var active: [ShortcutAction: KeyCombo] = [:]
+        for (action, combo) in coordinator.settings.shortcuts {
+            switch action {
+            case .captureOCR, .clipboardOCR:
+                if coordinator.settings.enableOCRModule { active[action] = combo }
+            case .captureTranslate, .selectionTranslate, .toggleHoverTranslate:
+                if coordinator.settings.enableTranslationModule { active[action] = combo }
+            case .unifiedCapture:
+                if coordinator.settings.enableOCRModule || coordinator.settings.enableTranslationModule { active[action] = combo }
+            }
+        }
+        return active
     }
 
     private func reloadOpenAIKeyFromKeychain(forEndpoint endpoint: String) {
@@ -117,7 +332,7 @@ public struct SettingsView: View {
     private func tabChip(_ tab: SettingsTab, key: String, symbol: String) -> some View {
         let active = selectedTab == tab
         return Button {
-            selectedTab = tab
+            switchTab(to: tab)
         } label: {
             Label(L10n.tr(key, language: lang), systemImage: symbol)
                 .font(.system(size: 12.5, weight: active ? .semibold : .medium))
@@ -127,6 +342,7 @@ public struct SettingsView: View {
                 .foregroundStyle(active ? Color.accentColor : .primary)
         }
         .buttonStyle(.plain)
+        .id(tab)
     }
 
     // MARK: - General Pane
@@ -164,12 +380,13 @@ public struct SettingsView: View {
                     }
                 }
 
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 6) {
                     Toggle(L10n.tr("general.launch_at_login", language: lang), isOn: Binding(
-                        get: { LaunchAtLoginManager.isEnabled },
+                        get: { permissions.launchAtLoginState == .enabled },
                         set: { val in
                             switch LaunchAtLoginManager.setEnabled(val) {
                             case .success(let actualState):
+                                permissions.launchAtLoginState = actualState
                                 coordinator.updateSettings { $0.launchAtLogin = (actualState == .enabled) }
                                 if actualState == .requiresApproval {
                                     launchLoginNotice = L10n.tr("general.launch_at_login.pending", language: lang)
@@ -177,12 +394,25 @@ public struct SettingsView: View {
                                     launchLoginNotice = nil
                                 }
                             case .failure(let err):
-                                coordinator.updateSettings { $0.launchAtLogin = LaunchAtLoginManager.isEnabled }
+                                permissions.launchAtLoginState = LaunchAtLoginManager.status
+                                coordinator.updateSettings { $0.launchAtLogin = (permissions.launchAtLoginState == .enabled) }
                                 launchLoginNotice = L10n.tr("general.launch_at_login.failed", language: lang, err.localizedDescription)
                             }
                         }
                     ))
-                    if let notice = launchLoginNotice {
+
+                    if permissions.launchAtLoginState == .requiresApproval {
+                        HStack(spacing: 8) {
+                            Text(L10n.tr("general.launch_at_login.pending", language: lang))
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Spacer()
+                            Button(L10n.tr("perm.open_settings", language: lang)) {
+                                LaunchAtLoginManager.openLoginItemsSettings()
+                            }
+                            .controlSize(.small)
+                        }
+                    } else if let notice = launchLoginNotice {
                         Text(notice)
                             .font(.caption)
                             .foregroundStyle(.orange)
@@ -227,6 +457,54 @@ public struct SettingsView: View {
                     Text(L10n.tr("general.history_retention.days", language: lang, 30)).tag(30)
                     Text(L10n.tr("general.history_retention.days", language: lang, 90)).tag(90)
                     Text(L10n.tr("general.history_retention.forever", language: lang)).tag(0)
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    // MARK: - Modules Pane
+
+    private var modulesSettingsPane: some View {
+        Form {
+            Section(L10n.tr("settings.modules", language: lang)) {
+                Toggle(isOn: Binding(
+                    get: { coordinator.settings.enableRightClickModule },
+                    set: { val in coordinator.updateSettings { $0.enableRightClickModule = val } }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label(L10n.tr("module.rightclick", language: lang), systemImage: "cursorarrow.click.2")
+                            .font(.headline)
+                        Text(L10n.tr("module.rightclick.desc", language: lang))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Toggle(isOn: Binding(
+                    get: { coordinator.settings.enableOCRModule },
+                    set: { val in coordinator.updateSettings { $0.enableOCRModule = val } }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label(L10n.tr("module.ocr", language: lang), systemImage: "text.viewfinder")
+                            .font(.headline)
+                        Text(L10n.tr("module.ocr.desc", language: lang))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Toggle(isOn: Binding(
+                    get: { coordinator.settings.enableTranslationModule },
+                    set: { val in coordinator.updateSettings { $0.enableTranslationModule = val } }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label(L10n.tr("module.translation", language: lang), systemImage: "translate")
+                            .font(.headline)
+                        Text(L10n.tr("module.translation.desc", language: lang))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
         }
@@ -285,30 +563,39 @@ public struct SettingsView: View {
                     Text(L10n.tr("ocr.languages", language: lang))
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    TextField("zh-Hans, en-US, zh-Hant, ja-JP, ko-KR", text: $preferredLanguagesDraft)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 12.5, design: .monospaced))
-                        .onSubmit { commitPreferredLanguages() }
-                        .onDisappear { commitPreferredLanguages() }
+                    TextField(
+                        "",
+                        text: $preferredLanguagesDraft,
+                        prompt: Text("zh-Hans, en-US, zh-Hant, ja-JP, ko-KR")
+                    )
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12.5, design: .monospaced))
+                    .onSubmit { commitPreferredLanguages() }
+                    .accessibilityLabel(L10n.tr("ocr.languages", language: lang))
                 }
             }
 
+            Section(L10n.tr("ocr.engine", language: lang)) {
+                LabeledContent(L10n.tr("ocr.engine", language: lang), value: L10n.tr("ocr.engine.vision", language: lang))
+                Text(L10n.tr("ocr.engine.custom_note", language: lang))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section(L10n.tr("ocr.custom_words", language: lang)) {
-                // Local draft prevents stripping newlines/trailing spaces mid-typing (P2-24)
                 TextEditor(text: $customWordsDraft)
                     .font(.system(size: 12.5, design: .monospaced))
                     .frame(minHeight: 88)
-                    .onDisappear { commitCustomWords() }
 
                 HStack {
-                    Text(L10n.tr("ocr.engine.custom_note", language: lang))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                     Spacer()
                     Button(L10n.tr("common.done", language: lang)) {
                         commitCustomWords()
                         commitPreferredLanguages()
+                        coordinator.toastController.showMessage(L10n.tr("common.saved", language: lang), style: .success, duration: 1.8)
                     }
+                    .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                 }
             }
@@ -336,7 +623,7 @@ public struct SettingsView: View {
         }
     }
 
-    // MARK: - Translation Pane (Origin-Bound Keychain Credentials)
+    // MARK: - Translation Pane (Origin-Bound Keychain Credentials + Debounced Lookup)
 
     private var translationSettingsPane: some View {
         Form {
@@ -359,7 +646,15 @@ public struct SettingsView: View {
             Section(L10n.tr("trans.engine", language: lang)) {
                 Picker(L10n.tr("trans.engine", language: lang), selection: Binding(
                     get: { coordinator.settings.translation.engine },
-                    set: { val in coordinator.updateSettings { $0.translation.engine = val } }
+                    set: { val in
+                        keychainNotice = nil
+                        coordinator.updateSettings { $0.translation.engine = val }
+                        if val == .openAICompatible {
+                            reloadOpenAIKeyFromKeychain(forEndpoint: endpointDraft)
+                        } else if val == .deepL {
+                            reloadDeepLKeyFromKeychain(useFreeAPI: coordinator.settings.translation.onlineConfig.deepLUseFreeAPI)
+                        }
+                    }
                 )) {
                     Text(L10n.tr("trans.engine.apple", language: lang)).tag(TranslationEngineKind.appleOffline)
                     Text(L10n.tr("trans.engine.openai", language: lang)).tag(TranslationEngineKind.openAICompatible)
@@ -371,11 +666,14 @@ public struct SettingsView: View {
                     TextField(L10n.tr("trans.openai.endpoint", language: lang), text: $endpointDraft)
                         .onSubmit { commitOpenAIEndpoint() }
                         .onChange(of: endpointDraft) { _, newValue in
-                            // Immediately reload the Keychain key bound strictly to the new origin (never leak key across hosts)
                             keychainNotice = nil
-                            reloadOpenAIKeyFromKeychain(forEndpoint: newValue)
+                            keyLoadDebounceTask?.cancel()
+                            keyLoadDebounceTask = Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(300))
+                                guard !Task.isCancelled else { return }
+                                reloadOpenAIKeyFromKeychain(forEndpoint: newValue)
+                            }
                         }
-                        .onDisappear { commitOpenAIEndpoint() }
 
                     if KeychainSecretStore.validatedOrigin(forEndpoint: endpointDraft) == nil {
                         Label(L10n.tr("trans.openai.invalid_endpoint", language: lang), systemImage: "exclamationmark.triangle.fill")
@@ -385,7 +683,15 @@ public struct SettingsView: View {
 
                     TextField(L10n.tr("trans.openai.model", language: lang), text: $modelDraft)
                         .onSubmit { commitOpenAIModel() }
-                        .onDisappear { commitOpenAIModel() }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(L10n.tr("trans.openai.system_prompt", language: lang))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextEditor(text: $systemPromptDraft)
+                            .font(.system(size: 12))
+                            .frame(minHeight: 54, maxHeight: 84)
+                    }
 
                     if let status = openAIKeyLoadError {
                         HStack(spacing: 8) {
@@ -400,7 +706,6 @@ public struct SettingsView: View {
                         }
                     }
 
-                    // Explicit Save/Clear prevents transient Keychain read failures or typing mid-edit from deleting saved keys
                     SecureField(L10n.tr("trans.openai.key", language: lang), text: $openAIKeyDraft)
                         .disabled(openAIKeyLoadError != nil)
                         .onSubmit { saveOpenAIKeyToKeychain() }
@@ -412,19 +717,34 @@ public struct SettingsView: View {
                                 .foregroundStyle(keychainNoticeIsError ? .orange : .green)
                         }
                         Spacer()
-                        Button(L10n.tr("trans.keychain.clear_key", language: lang), role: .destructive) {
-                            clearOpenAIKeyFromKeychain()
+
+                        Button(L10n.tr("trans.openai.save_config", language: lang)) {
+                            commitOpenAIEndpoint()
+                            commitOpenAIModel()
+                            commitOpenAISystemPrompt()
+                            keychainNoticeIsError = false
+                            keychainNotice = L10n.tr("common.saved", language: lang)
                         }
                         .controlSize(.small)
+                        .fixedSize()
                         .disabled(KeychainSecretStore.validatedOrigin(forEndpoint: endpointDraft) == nil)
+
+                        Button(L10n.tr("trans.keychain.clear_key", language: lang), role: .destructive) {
+                            pendingConfirmation = .clearOpenAIKey
+                        }
+                        .controlSize(.small)
+                        .fixedSize()
+                        .disabled(openAIKeyLoadError != nil || KeychainSecretStore.validatedOrigin(forEndpoint: endpointDraft) == nil)
 
                         Button(L10n.tr("trans.keychain.save_key", language: lang)) {
                             commitOpenAIEndpoint()
                             commitOpenAIModel()
+                            commitOpenAISystemPrompt()
                             saveOpenAIKeyToKeychain()
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
+                        .fixedSize()
                         .disabled(openAIKeyLoadError != nil || KeychainSecretStore.validatedOrigin(forEndpoint: endpointDraft) == nil || openAIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 } else if coordinator.settings.translation.engine == .deepL {
@@ -453,15 +773,18 @@ public struct SettingsView: View {
                         }
                         Spacer()
                         Button(L10n.tr("trans.keychain.clear_key", language: lang), role: .destructive) {
-                            clearDeepLKeyFromKeychain()
+                            pendingConfirmation = .clearDeepLKey
                         }
                         .controlSize(.small)
+                        .fixedSize()
+                        .disabled(deepLKeyLoadError != nil)
 
                         Button(L10n.tr("trans.keychain.save_key", language: lang)) {
                             saveDeepLKeyToKeychain()
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
+                        .fixedSize()
                         .disabled(deepLKeyLoadError != nil || deepLKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
 
@@ -484,22 +807,20 @@ public struct SettingsView: View {
                 }
 
                 if coordinator.settings.translation.directionMode == .fixedPair {
-                    HStack {
-                        Picker(L10n.tr("trans.source_lang", language: lang), selection: Binding(
-                            get: { coordinator.settings.translation.fixedSourceLanguage },
-                            set: { val in coordinator.updateSettings { $0.translation.fixedSourceLanguage = val } }
-                        )) {
-                            ForEach(SupportedLanguageOption.all) { opt in
-                                Text(opt.displayName(language: lang)).tag(opt.code)
-                            }
+                    Picker(L10n.tr("trans.source_lang", language: lang), selection: Binding(
+                        get: { coordinator.settings.translation.fixedSourceLanguage },
+                        set: { val in coordinator.updateSettings { $0.translation.fixedSourceLanguage = val } }
+                    )) {
+                        ForEach(SupportedLanguageOption.all) { opt in
+                            Text(opt.displayName(language: lang)).tag(opt.code)
                         }
-                        Picker(L10n.tr("trans.target_lang", language: lang), selection: Binding(
-                            get: { coordinator.settings.translation.fixedTargetLanguage },
-                            set: { val in coordinator.updateSettings { $0.translation.fixedTargetLanguage = val } }
-                        )) {
-                            ForEach(SupportedLanguageOption.all) { opt in
-                                Text(opt.displayName(language: lang)).tag(opt.code)
-                            }
+                    }
+                    Picker(L10n.tr("trans.target_lang", language: lang), selection: Binding(
+                        get: { coordinator.settings.translation.fixedTargetLanguage },
+                        set: { val in coordinator.updateSettings { $0.translation.fixedTargetLanguage = val } }
+                    )) {
+                        ForEach(SupportedLanguageOption.all) { opt in
+                            Text(opt.displayName(language: lang)).tag(opt.code)
                         }
                     }
                 }
@@ -510,6 +831,12 @@ public struct SettingsView: View {
                     get: { coordinator.settings.translation.hoverEnabled },
                     set: { val in coordinator.updateSettings { $0.translation.hoverEnabled = val } }
                 ))
+
+                if coordinator.settings.translation.hoverEnabled && coordinator.settings.translation.engine != .appleOffline {
+                    Label(L10n.tr("trans.hover.online_note", language: lang), systemImage: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
 
                 Picker(L10n.tr("trans.hover.key", language: lang), selection: Binding(
                     get: { coordinator.settings.translation.hoverTriggerKey },
@@ -572,6 +899,13 @@ public struct SettingsView: View {
         }
     }
 
+    private func commitOpenAISystemPrompt() {
+        let trimmed = systemPromptDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty && trimmed != coordinator.settings.translation.onlineConfig.openAISystemPrompt {
+            coordinator.updateSettings { $0.translation.onlineConfig.openAISystemPrompt = trimmed }
+        }
+    }
+
     private func saveOpenAIKeyToKeychain() {
         guard openAIKeyLoadError == nil,
               let account = KeychainSecretStore.openAIAccount(forEndpoint: endpointDraft) else { return }
@@ -626,27 +960,53 @@ public struct SettingsView: View {
         }
     }
 
-    // MARK: - Shortcuts Pane (Internal Duplicates, Bare Key Rejection & Live OS Status)
+    // MARK: - Shortcuts Pane (Exclusive Recording, Hotkey Pause, Clear & Distinct OSStatus Errors)
 
     private var shortcutsSettingsPane: some View {
         let internalDuplicates = ShortcutConflictDetector.internalConflicts(in: coordinator.settings.shortcuts)
         return Form {
+            if shortcutManager.handlerInstallStatus != noErr {
+                Section {
+                    Label(
+                        L10n.tr("shortcut.handler_failed", language: lang, Int(shortcutManager.handlerInstallStatus)),
+                        systemImage: "exclamationmark.octagon.fill"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                }
+            }
+
             Section(L10n.tr("settings.shortcuts", language: lang)) {
                 ForEach(ShortcutAction.allCases) { action in
                     ShortcutRowView(
                         action: action,
-                        combo: coordinator.settings.shortcuts[action] ?? action.defaultCombo,
+                        combo: coordinator.settings.shortcuts[action],
                         duplicateActions: internalDuplicates[action] ?? [],
                         registrationError: shortcutManager.registrationFailures[action],
-                        language: lang
-                    ) { updated in
-                        coordinator.updateSettings { $0.shortcuts[action] = updated }
-                    }
+                        language: lang,
+                        recordingAction: $recordingAction,
+                        onRecordingWillStart: {
+                            GlobalShortcutManager.shared.pauseForRecording()
+                        },
+                        onRecordingDidEnd: {
+                            GlobalShortcutManager.shared.resumeAfterRecording(desiredShortcuts: activeShortcutMap())
+                        },
+                        onChanged: { updated in
+                            coordinator.updateSettings { s in
+                                if let updated {
+                                    s.shortcuts[action] = updated
+                                } else {
+                                    s.shortcuts.removeValue(forKey: action)
+                                }
+                            }
+                        }
+                    )
                 }
 
                 HStack {
                     Spacer()
                     Button(L10n.tr("shortcut.reset", language: lang)) {
+                        stopActiveShortcutRecording()
                         coordinator.updateSettings { $0.shortcuts = OclixSettings.defaultShortcuts }
                     }
                 }
@@ -666,12 +1026,20 @@ public struct SettingsView: View {
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.orange)
                         HStack(spacing: 10) {
+                            if let url = coordinator.corruptedConfigBackupURL {
+                                Button(L10n.tr("history.reveal_backup", language: lang)) {
+                                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                                }
+                                .buttonStyle(.bordered)
+                            }
                             Button(L10n.tr("backup.import", language: lang)) {
-                                coordinator.importSettingsBackup()
+                                if coordinator.importSettingsBackup() {
+                                    syncDraftsFromSettings(loadKeychain: false)
+                                }
                             }
                             .buttonStyle(.borderedProminent)
                             Button(L10n.tr("backup.reset", language: lang), role: .destructive) {
-                                coordinator.resetFactoryDefaults()
+                                pendingConfirmation = .resetDefaults
                             }
                             .buttonStyle(.bordered)
                         }
@@ -705,10 +1073,15 @@ public struct SettingsView: View {
                             Text(L10n.tr("about.architecture", language: lang, OclixVersion.currentArchitectureDisplayName))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                            if let lastCheck = updater.lastCheckedAt {
+                                Text(L10n.tr("update.last_checked", language: lang, lastCheck.formatted(date: .abbreviated, time: .shortened)))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                         Spacer()
                         Button {
-                            Task { await updater.checkForUpdates(userInitiated: true) }
+                            Task { await updater.checkForUpdates(userInitiated: true, language: lang) }
                         } label: {
                             Label(L10n.tr("update.check_now", language: lang), systemImage: "arrow.triangle.2.circlepath")
                         }
@@ -729,14 +1102,16 @@ public struct SettingsView: View {
                     .buttonStyle(.borderedProminent)
 
                     Button(L10n.tr("backup.import", language: lang)) {
-                        coordinator.importSettingsBackup()
+                        if coordinator.importSettingsBackup() {
+                            syncDraftsFromSettings(loadKeychain: false)
+                        }
                     }
                     .buttonStyle(.bordered)
 
                     Spacer()
 
                     Button(L10n.tr("backup.reset", language: lang), role: .destructive) {
-                        coordinator.resetFactoryDefaults()
+                        pendingConfirmation = .resetDefaults
                     }
                 }
             }
@@ -857,10 +1232,21 @@ public struct SettingsView: View {
                     .foregroundStyle(.blue)
             }
 
-        case .failed(let msg):
-            Label(L10n.tr("update.failed", language: lang, msg), systemImage: "exclamationmark.triangle.fill")
-                .font(.caption)
-                .foregroundStyle(.orange)
+        case .failed(let msg, let retryInfo):
+            HStack(spacing: 10) {
+                Label(L10n.tr("update.failed", language: lang, msg), systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                Spacer()
+                Button(L10n.tr("common.retry", language: lang)) {
+                    if let retryInfo {
+                        updater.installUpdateAndRestart(retryInfo, language: lang)
+                    } else {
+                        Task { await updater.checkForUpdates(userInitiated: true, language: lang) }
+                    }
+                }
+                .controlSize(.small)
+            }
         }
     }
 
@@ -872,34 +1258,61 @@ public struct SettingsView: View {
 
 private struct ShortcutRowView: View {
     let action: ShortcutAction
-    let combo: KeyCombo
+    let combo: KeyCombo?
     let duplicateActions: [ShortcutAction]
     let registrationError: OSStatus?
     let language: AppLanguage
-    let onChanged: (KeyCombo) -> Void
+    @Binding var recordingAction: ShortcutAction?
+    let onRecordingWillStart: () -> Void
+    let onRecordingDidEnd: () -> Void
+    let onChanged: (KeyCombo?) -> Void
 
-    @State private var isRecording = false
     @State private var invalidAttemptMessage: String?
     @State private var monitor: Any?
+    @State private var resignObserver: NSObjectProtocol?
+
+    private var isRecording: Bool { recordingAction == action }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack {
+            HStack(spacing: 8) {
                 Text(L10n.tr(action.localizationKey, language: language))
                 Spacer()
                 Button {
-                    if isRecording { stopRecording() } else { startRecording() }
+                    if isRecording {
+                        stopRecording(notifyResume: true)
+                    } else {
+                        startRecording()
+                    }
                 } label: {
-                    Text(isRecording ? L10n.tr("shortcut.recording", language: language) : combo.displayString)
-                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(
-                            isRecording ? Color.accentColor.opacity(0.2) : Color.primary.opacity(0.08),
-                            in: RoundedRectangle(cornerRadius: 6)
-                        )
+                    Text(
+                        isRecording
+                            ? L10n.tr("shortcut.recording", language: language)
+                            : (combo?.displayString ?? L10n.tr("shortcut.unassigned", language: language))
+                    )
+                    .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(combo == nil && !isRecording ? .secondary : .primary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(
+                        isRecording ? Color.accentColor.opacity(0.2) : Color.primary.opacity(0.08),
+                        in: RoundedRectangle(cornerRadius: 6)
+                    )
                 }
                 .buttonStyle(.plain)
+
+                if combo != nil && !isRecording {
+                    Button {
+                        invalidAttemptMessage = nil
+                        onChanged(nil)
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.tr("shortcut.clear", language: language))
+                    .help(L10n.tr("shortcut.clear", language: language))
+                }
             }
 
             if let invalidMsg = invalidAttemptMessage {
@@ -915,7 +1328,7 @@ private struct ShortcutRowView: View {
                     .foregroundStyle(.red)
             }
 
-            if let conflict = combo.knownExternalConflict(language: language) {
+            if let combo, let conflict = combo.knownExternalConflict(language: language) {
                 Label(
                     L10n.tr("shortcut.conflict_warning", language: language, conflict),
                     systemImage: "exclamationmark.triangle.fill"
@@ -926,22 +1339,44 @@ private struct ShortcutRowView: View {
 
             if let errCode = registrationError {
                 Label(
-                    L10n.tr("shortcut.register_failed", language: language, Int(errCode)),
+                    localizedRegistrationError(errCode),
                     systemImage: "exclamationmark.octagon.fill"
                 )
                 .font(.caption)
                 .foregroundStyle(.red)
             }
         }
-        .onDisappear { stopRecording() }
+        .onChange(of: recordingAction) { _, newValue in
+            if newValue != action && monitor != nil {
+                cleanupMonitorOnly()
+            }
+        }
+        .onDisappear {
+            let wasRecording = isRecording
+            cleanupMonitorOnly()
+            if wasRecording {
+                let onEnd = onRecordingDidEnd
+                Task { @MainActor in
+                    onEnd()
+                }
+            }
+        }
+    }
+
+    private func localizedRegistrationError(_ code: OSStatus) -> String {
+        if code == OSStatus(paramErr) {
+            return L10n.tr("shortcut.invalid_bare_key", language: language)
+        }
+        return L10n.tr("shortcut.register_failed", language: language, Int(code))
     }
 
     private func startRecording() {
         invalidAttemptMessage = nil
-        isRecording = true
+        onRecordingWillStart()
+        recordingAction = action
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            if event.keyCode == 53 { // ESC
-                stopRecording()
+            if event.keyCode == 53 { // ESC cancels recording
+                stopRecording(notifyResume: true)
                 return nil
             }
             let mods = GlobalShortcutManager.carbonModifiers(from: event.modifierFlags)
@@ -952,16 +1387,40 @@ private struct ShortcutRowView: View {
             }
             invalidAttemptMessage = nil
             onChanged(candidate)
-            stopRecording()
+            stopRecording(notifyResume: true)
             return nil
+        }
+        resignObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                if recordingAction == action {
+                    stopRecording(notifyResume: true)
+                }
+            }
         }
     }
 
-    private func stopRecording() {
-        isRecording = false
+    private func stopRecording(notifyResume: Bool) {
+        cleanupMonitorOnly()
+        if recordingAction == action {
+            recordingAction = nil
+        }
+        if notifyResume {
+            onRecordingDidEnd()
+        }
+    }
+
+    private func cleanupMonitorOnly() {
         if let mon = monitor {
             NSEvent.removeMonitor(mon)
             monitor = nil
+        }
+        if let obs = resignObserver {
+            NotificationCenter.default.removeObserver(obs)
+            resignObserver = nil
         }
     }
 }

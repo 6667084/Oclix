@@ -39,17 +39,17 @@ macOS 日常高频工作流里，我们常常要同时安装 3～4 个菜单栏�
 ## 🚀 核心功能一览
 
 ### 1. 访达右键管理（Click）
-基于沙盒 `FinderSync Extension` 与主应用双进程架构，通过扩展容器内短路径 Unix Domain Socket + **双向 macOS 内核 `LOCAL_PEERTOKEN` & `SecCode` + CDHash 校验** 通信（防本地进程伪造、防恶意服务端窃听、防跨重启重放、提供无缓存时的安全启动入口、无付费开发者证书也可稳定运行）：
-- **用指定 App 打开**：自动扫描并内置 **25+ 热门开发/效率应用预设**（Terminal、iTerm2、Warp、Ghostty、WezTerm、Alacritty、VS Code、Cursor、Windsurf、Trae、Zed、Xcode、JetBrains 全家桶、Typora、Obsidian、Sublime Text、CotEditor、Photoshop、Figma、Preview、IINA）；终端类应用智能识别所在目录，支持带引号的安全启动参数与环境变量。
+基于沙盒 `FinderSync Extension` 与主应用双进程架构，通过扩展容器内短路径 Unix Domain Socket + **零磁盘读取 XNU 内核 `LOCAL_PEERCRED` / `LOCAL_PEERTOKEN` / `csops_audittoken` 双向验签**（App Sandbox 下零拒绝、校验速度提升 50–100 倍、防本地进程伪造、防恶意服务端窃听、防跨重启重放与瞬时断链 `SIGPIPE`、多副本扩展路径冲突自动检测与一键清理）：
+- **用指定 App 打开**：自动异步扫描并内置 **25+ 热门开发/效率应用预设**（含 `~/Applications` 与 JetBrains Toolbox，覆盖 Terminal、iTerm2、Warp、Ghostty、WezTerm、Alacritty、VS Code、Cursor、Windsurf、Trae、Zed、Xcode、JetBrains 全家桶、Typora、Obsidian、Sublime Text、CotEditor、Photoshop、Figma、Preview、IINA）；支持编辑应用名称、终端打开模式、带引号的安全启动参数与环境变量。
 - **新建常用文件**：支持 `.txt`、`.md`、`.json`、完整 ECMA-376 标准 OOXML `.docx` / `.xlsx` / `.pptx` 及任意自定义文件模板（如 iWork / Sketch 等），独占原子创建防并发覆盖，创建后自动选中并在访达前台安全进入重命名。
 - **高频文件动作**：复制完整路径（纯文本多选逐行）、复制文件名、彻底删除（仅针对明确选中的项目、强制主机二次确认、完整滚动清单展示全部目标、删除前二次核验目标与父目录 inode/设备身份防 TOCTOU 替换、自动保护系统路径/用户目录/挂载卷根）、切换文件隐藏状态、隔空投送（AirDrop）、常用目录快速直达（Pin）、自定义 Shell 脚本动作（通过固定 `osascript` 参数与安全编码防路径注入，内置静态预览默认隔离模式且仅绑定 `127.0.0.1`）。
 - **视觉联动直达**：选中图片（PNG/JPG/HEIC/WebP 等）或 PDF 时，右键自动出现「Oclix OCR 识别文字」与「Oclix 识图翻译」。
 - **菜单定制与外接盘保护**：每个动作支持自由切换 **顶层直出** 或 **收进 Oclix 子菜单**，支持原色应用图标 / 单色 SF Symbol / 无图标三种风格；覆盖外接硬盘、U盘与 iCloud Drive，且不污染侧边栏磁盘图标。
 
 ### 2. 截图、标注、贴图与离线 OCR（Oculus · OCR）
-- **冻结屏幕 + 多屏 HiDPI 精准框选**：基于 `ScreenCaptureKit`（自动排除 Oclix 自身窗口防残影），支持内建屏 + 外接 4K/2K 异形缩放精准交集裁剪，全屏视频/游戏/虚拟桌面（Spaces）上均可呼出，附带 8x 像素放大镜与 `Space` 整屏选区。
-- **不可逆隐私遮盖标注与贴图置顶（Pin）**：内置矩形、矢量箭头、不可逆纯色隐私遮盖与撤销；无论 OCR、翻译、贴图、复制还是保存，隐私遮盖均向外像素对齐绘制 **100% 不透明实心色块**（不保留任何源自原图的像素化纹理，退化或渲染失败直接中止绝不回退原图）；支持按原图比例置顶贴图（滚轮缩放、`Option + 滚轮` 调透明度、ESC/双击关闭、右键直接 OCR/翻译/保存）。
-- **Apple Vision 离线识别**：采用严格传递的行聚类排序算法，高精度识别中/英/日/韩等多语混排文字、二维码与条形码（浮条展示主链接与数量徽章、编辑窗列出全部已识别链接、拒绝自定义应用协议）、完整多页 PDF 文档（异常页明确提示不静默跳过）、剪贴板图片/图片文件，以及直接**拖拽图片/PDF 到菜单栏图标识别**。
+- **冻结屏幕 + 多屏 HiDPI GPU 分层框选**：基于 `ScreenCaptureKit` 多屏并发截图（自动排除 Oclix 自身窗口防残影）与硬件加速图层分离渲染，拖拽零卡顿，支持内建屏 + 外接 4K/2K 异形缩放精准交集裁剪，全屏视频/游戏/虚拟桌面（Spaces）上均可呼出，附带独立 8x 像素放大镜与 `Space` 整屏选区。
+- **不可逆隐私遮盖标注与贴图置顶（Pin）**：内置矩形、矢量箭头、不可逆纯色隐私遮盖与撤销；无论 OCR、翻译、贴图、复制还是保存，隐私遮盖均向外像素对齐绘制 **100% 不透明实心色块**（不保留任何源自原图的像素化纹理，退化或渲染失败直接中止绝不回退原图）；支持按原图比例置顶贴图（滚轮缩放、`Option + 滚轮` 或右键菜单调透明度、ESC/双击关闭、右键直接 OCR/翻译/后台异步保存）。
+- **Apple Vision 离线识别**：采用严格传递的行聚类排序算法，高精度识别中/英/日/韩等多语混排文字、二维码与条形码（浮条自动适配高度展示主链接与数量徽章、编辑窗列出全部已识别链接、拒绝自定义应用协议）、**流式有界内存多页 PDF 并发 OCR**（实时进度反馈、支持即时取消与异常页提示）、剪贴板图片/图片文件，以及直接**拖拽图片/PDF 到菜单栏图标识别**。
 - **中文与 PDF 智能排版**：自动合并 PDF 硬换行、修复英文断词连字符、清理中日汉字间误识别空格同时保留韩文词间空格；编辑结果窗切换排版时自动保留手工修改。
 - **自定义词库 & 自动化生态**：支持自定义识别语言与专业术语词库；提供 `oclix://` URL Scheme（敏感外部自动化默认关闭可按需开启）、`oclix` CLI 工具、Apple Shortcuts 与 Raycast 脚本命令（位于 `Resources/Integrations/Raycast/`）；预留 `OCREngine` 多引擎扩展协议。
 
@@ -58,13 +58,13 @@ macOS 日常高频工作流里，我们常常要同时安装 3～4 个菜单栏�
   1. **快捷键框选截图翻译**：拉框即识别整段文字并弹出毛玻璃对照卡片；
   2. **光标悬停即时取词 / 取句**：严格跟踪全部修饰键与普通按键释放周期，仅允许从无按键状态独立触发；离线模式支持「按住持续跟随 / 单次轻按 / 短按保留」，在线引擎下统一等待独立松开后才发送请求，防止慢速组合键误上传文本；
   3. **划词翻译**：直接通过辅助功能（`AXUIElement`）权威提取已选中文本（不改写或猜测用户剪贴板归属）；若当前应用未暴露辅助功能选区，则无缝切换为框选识图翻译。
-- **离线优先 + 可选在线/AI 引擎**：默认使用 **macOS 15 原生 Apple 离线翻译**（端到端截止时间、任务 ID 绑定与语言包一键下载重译）+ **macOS 本地系统词典（`DCSCopyTextDefinition`）**；也支持自由切换 **OpenAI 兼容接口（DeepSeek / GPT / Claude / 本地 Ollama）**、**DeepL API**（不支持的固定语言对明确报错）或 **Google 翻译**（支持保边界长文本自动分块）。
+- **离线优先 + 可选在线/AI 引擎**：默认使用 **macOS 15 原生 Apple 离线翻译**（端到端截止时间、会话热复用与语言包一键下载重译）+ **macOS 本地系统词典（`DCSCopyTextDefinition`）**；也支持自由切换 **OpenAI 兼容接口（DeepSeek / GPT / Claude / 本地无 Key Ollama，支持自定义 System Prompt）**、**DeepL API**（不支持的固定语言对明确报错）或 **Google 翻译**（同源连接池 Keep-Alive + 并发保边界长文本分块）；内置 200 条 LRU 翻译缓存实现毫秒级秒开。
 - **隐私与密钥安全**：所有在线 API Key **按服务域名（Origin）隔离存入 macOS 系统钥匙串（Keychain）**，拒绝带 `user:pass@` 或查询参数的 Endpoint URL，写入后验证可读取，旧版迁移先备份并校验来源，永不编码进 `settings.json` 或 JSON 备份；远程接口强制 HTTPS，仅回环本地地址允许 HTTP。
 - **词典释义、发音与生词本**：自动识别中英互译方向；单词模式展示音标与按词性分组的词典释义；离线 TTS 朗读（自动按词条语言发声，支持美音/英音切换）；翻译卡片支持 **图钉置顶**、**ESC 关闭**、**双击单词二次查词**、一键收藏生词并导出 **TXT / CSV（带电子表格公式注入防护） / Anki TSV（HTML 安全转义）**。
 
 ### 4. 一键自动更新、菜单栏主控台与权限体检
 - **一键自动更新并自动重启**：启动时可选自动静默检查 GitHub Releases，或随时在菜单栏/主控台/设置页/CLI（`oclix update`）手动检查；发现新版本后逐跳校验官方 HTTPS 并限制下载体积上限 → 校验 `.sha256` 与 **固定 Ed25519 发布者公钥签名清单（`.sig`，同时绑定 DMG 哈希与内部 `Oclix.app` 全架构 CDHash 精确集合）** → 只读挂载校验 Bundle ID / 版本号 / `codesign --verify --deep --strict` / 签名清单 CDHash（Developer ID 签名版同时强制 Team ID 一致）→ 在目标同卷暂存并由当前已安装受信任原生二进制（复制后复核 CDHash）执行事务日志化的单系统调用 `renamex_np(RENAME_SWAP)` 原子替换 → 清除隔离属性并重新注册 FinderSync 扩展（如有提示持久保留至下次展示）→ **自动重启并校验绑定本次事务 ID 与进程身份的启动健康 ACK，超时未通过则终止候选进程并原子回滚至旧版；异常中断的残留事务会在下次正常启动时自动清理**（注：只读 DMG 映像、不支持 `RENAME_SWAP` 的卷或当前用户不可写目录会安全提示手动下载，不以管理员权限执行临时脚本）。
-- **菜单栏 + 可选主控台**：支持切换 **Dock 图标**，包含总览、历史记录（按保留天数同步清理磁盘、定时与唤醒自动清理；当配置文件损坏时自动进入只读保护暂停历史裁剪，损坏历史文件保留副本且支持一键清空恢复）、生词本、权限与语言包体检、偏好设置。
+- **菜单栏 + 可选主控台与实时环境诊断**：支持切换 **Dock 图标**，包含总览、历史记录、生词本、**权限与运行环境体检**（自动识别 macOS 版本/Build、原生 arm64 或 Rosetta 架构、安装位置、IPC 通信服务状态及系统已登记的访达扩展副本路径，一键修复多副本冲突）与 7 大偏好设置面板（含独立模块开关）。
 - **安全备份迁移**：支持一键导出 / 导入 JSON 配置与生词本（严格校验格式拒绝任意 JSON 与空模板、自动排除密钥并清洗异常 Endpoint、纯设置导入不改动生词本、导入前弹窗展示完整应用与目录清单、先保留原文件安全副本并按原始字节事务式回滚，导入时将在线引擎重置为离线 Apple 翻译并默认停用导入的外部应用、常用目录、Shell 动作与自定义模板路径待审阅；配置文件损坏时普通设置改动绝不覆盖原损坏文件，仅用户明确导入或恢复出厂默认后才恢复写入）。
 
 ---
@@ -85,7 +85,7 @@ macOS 日常高频工作流里，我们常常要同时安装 3～4 个菜单栏�
 打开 `.dmg` 后将 **Oclix.app** 拖入「应用程序」文件夹即可。验证下载完整性：
 
 ```bash
-shasum -a 256 -c Oclix-1.1.0-arm64.dmg.sha256
+shasum -a 256 -c Oclix-1.2.0-arm64.dmg.sha256
 ```
 
 > **关于开源免签版本的首次打开提示**：  
@@ -147,7 +147,7 @@ oclix doctor
 - `oclix://selection-translate` — 划词翻译（需在「通用设置」中启用外部敏感自动化）
 - `oclix://hover-toggle` — 切换悬停取词开关
 - `oclix://check-update` — 检查更新并呼出更新面板
-- `oclix://settings` / `oclix://history` / `oclix://permissions` — 打开对应界面
+- `oclix://settings` / `oclix://history` / `oclix://vocabulary` / `oclix://permissions` — 打开对应界面
 
 ---
 
@@ -163,10 +163,10 @@ cd Oclix
 swift test
 
 # 构建 Apple Silicon 原生版 .app 与 .dmg
-bash scripts/build_app.sh --arch arm64 --version 1.1.0
+bash scripts/build_app.sh --arch arm64 --version 1.2.0
 
 # 构建 Universal (arm64 + x86_64) 通用版 .app 与 .dmg
-bash scripts/build_app.sh --arch universal --version 1.1.0
+bash scripts/build_app.sh --arch universal --version 1.2.0
 ```
 
 如需在 Xcode 中打开工程，可使用仓库内置的 `project.yml` 执行 `xcodegen generate`（采用只读引用 `INFOPLIST_FILE` 与 `CODE_SIGN_ENTITLEMENTS`，不会覆盖仓库配置文件，并自动内置签名 CLI）。

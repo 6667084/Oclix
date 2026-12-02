@@ -19,18 +19,46 @@ public final class GlobalShortcutManager: ObservableObject {
     private var activeRegistrations: [ShortcutAction: ActiveRegistration] = [:]
     private var idToAction: [UInt32: ShortcutAction] = [:]
     private var nextID: UInt32 = 1
+    private var pausedShortcutsBackup: [ShortcutAction: KeyCombo]?
+    private var isPausedForRecording = false
 
     @Published public private(set) var registrationFailures: [ShortcutAction: OSStatus] = [:]
+    @Published public private(set) var handlerInstallStatus: OSStatus = noErr
     public var onActionTriggered: ((ShortcutAction) -> Void)?
 
     private init() {
         installHandler()
     }
 
+    /// Temporarily unregisters all Carbon hotkeys while the user records a new shortcut in Settings,
+    /// preventing existing Oclix shortcuts from hijacking the keystroke and launching capture overlays.
+    public func pauseForRecording() {
+        guard !isPausedForRecording else { return }
+        isPausedForRecording = true
+        pausedShortcutsBackup = activeRegistrations.mapValues(\.combo)
+        for (_, reg) in activeRegistrations {
+            UnregisterEventHotKey(reg.ref)
+        }
+        activeRegistrations.removeAll()
+        idToAction.removeAll()
+    }
+
+    public func resumeAfterRecording(desiredShortcuts: [ShortcutAction: KeyCombo]? = nil) {
+        guard isPausedForRecording else { return }
+        isPausedForRecording = false
+        let toRestore = desiredShortcuts ?? pausedShortcutsBackup ?? [:]
+        pausedShortcutsBackup = nil
+        _ = register(shortcuts: toRestore)
+    }
+
     /// Differentially updates global Carbon hotkeys while preserving previously working registrations
     /// when a newly edited shortcut conflicts or fails system registration.
     @discardableResult
     public func register(shortcuts: [ShortcutAction: KeyCombo]) -> [ShortcutAction: OSStatus] {
+        if isPausedForRecording {
+            pausedShortcutsBackup = shortcuts
+            return [:]
+        }
         var failures: [ShortcutAction: OSStatus] = [:]
 
         // 1. Unregister actions removed from active map (e.g., disabled module)
@@ -45,20 +73,20 @@ public final class GlobalShortcutManager: ObservableObject {
         for action in ShortcutAction.allCases {
             guard let desired = shortcuts[action] else { continue }
 
+            if internalDups[action] != nil {
+                // Actively unregister conflicting duplicates so runtime behavior strictly matches UI warnings
+                unregister(action: action)
+                failures[action] = OSStatus(eventHotKeyExistsErr)
+                continue
+            }
+
             if let existing = activeRegistrations[action], existing.combo == desired {
-                if internalDups[action] != nil {
-                    failures[action] = OSStatus(eventHotKeyExistsErr)
-                }
                 continue
             }
 
             guard desired.isValidGlobalShortcut else {
+                unregister(action: action)
                 failures[action] = OSStatus(paramErr)
-                continue
-            }
-
-            if internalDups[action] != nil {
-                failures[action] = OSStatus(eventHotKeyExistsErr)
                 continue
             }
 
@@ -83,12 +111,23 @@ public final class GlobalShortcutManager: ObservableObject {
     }
 
     public func unregisterAll() {
+        isPausedForRecording = false
+        pausedShortcutsBackup = nil
         for (_, reg) in activeRegistrations {
             UnregisterEventHotKey(reg.ref)
         }
         activeRegistrations.removeAll()
         idToAction.removeAll()
+        nextID = 1
         registrationFailures = [:]
+    }
+
+    public func shutdown() {
+        unregisterAll()
+        if let ref = eventHandlerRef {
+            RemoveEventHandler(ref)
+            eventHandlerRef = nil
+        }
     }
 
     private func unregister(action: ShortcutAction) {
@@ -123,7 +162,7 @@ public final class GlobalShortcutManager: ObservableObject {
             eventKind: UInt32(kEventHotKeyPressed)
         )
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-        InstallEventHandler(
+        let status = InstallEventHandler(
             GetApplicationEventTarget(),
             { _, eventRef, userData -> OSStatus in
                 guard let eventRef, let userData else { return noErr }
@@ -141,7 +180,7 @@ public final class GlobalShortcutManager: ObservableObject {
                     let manager = Unmanaged<GlobalShortcutManager>.fromOpaque(userData).takeUnretainedValue()
                     let id = hotKeyID.id
                     Task { @MainActor in
-                        if let action = manager.idToAction[id] {
+                        if !manager.isPausedForRecording, let action = manager.idToAction[id] {
                             manager.onActionTriggered?(action)
                         }
                     }
@@ -153,6 +192,7 @@ public final class GlobalShortcutManager: ObservableObject {
             selfPtr,
             &eventHandlerRef
         )
+        handlerInstallStatus = status
     }
 
     public static func carbonModifiers(from flags: NSEvent.ModifierFlags) -> UInt32 {

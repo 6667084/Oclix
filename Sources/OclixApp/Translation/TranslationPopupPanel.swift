@@ -4,11 +4,90 @@ import OclixCore
 import SwiftUI
 
 @MainActor
+private final class TranslationCardViewModel: ObservableObject {
+    @Published var result: TranslationResult
+    @Published var language: AppLanguage
+    @Published var speechAccent: SpeechAccent
+    @Published var isLoading: Bool
+    @Published var isPinned: Bool
+    @Published var isSaved: Bool
+    @Published var copiedTarget: Bool = false
+    @Published var copiedSource: Bool = false
+    @Published var isSourceExpanded: Bool = false
+    @Published var isDownloadingPack: Bool = false
+    @Published var downloadFeedback: String?
+    @Published var cachedWords: [String] = []
+
+    var onPinToggle: (Bool) -> Void = { _ in }
+    var onSaveVocab: () -> Bool = { false }
+    var onDownloadLangPack: () async -> LanguagePackPreparationOutcome = { .unsupported }
+    var onDoubleClickWord: (String) -> Void = { _ in }
+    var onClose: () -> Void = {}
+
+    init(
+        result: TranslationResult,
+        language: AppLanguage,
+        speechAccent: SpeechAccent,
+        isLoading: Bool,
+        isPinned: Bool,
+        isSaved: Bool
+    ) {
+        self.result = result
+        self.language = language
+        self.speechAccent = speechAccent
+        self.isLoading = isLoading
+        self.isPinned = isPinned
+        self.isSaved = isSaved
+        self.cachedWords = Self.extractInteractiveWords(from: result.sourceText, isSingleWord: result.isSingleWord, isLoading: isLoading)
+    }
+
+    func update(
+        result: TranslationResult,
+        language: AppLanguage,
+        speechAccent: SpeechAccent,
+        isLoading: Bool,
+        isSaved: Bool
+    ) {
+        self.result = result
+        self.language = language
+        self.speechAccent = speechAccent
+        self.isLoading = isLoading
+        self.isSaved = isSaved
+        self.copiedTarget = false
+        self.copiedSource = false
+        self.isSourceExpanded = false
+        self.isDownloadingPack = false
+        self.downloadFeedback = nil
+        self.cachedWords = Self.extractInteractiveWords(from: result.sourceText, isSingleWord: result.isSingleWord, isLoading: isLoading)
+    }
+
+    static func extractInteractiveWords(from text: String, isSingleWord: Bool, isLoading: Bool) -> [String] {
+        guard !isSingleWord && !isLoading else { return [] }
+        var seen = Set<String>()
+        var result: [String] = []
+        text.enumerateSubstrings(in: text.startIndex..<text.endIndex, options: .byWords) { sub, _, _, _ in
+            guard let w = sub?.trimmingCharacters(in: .whitespacesAndNewlines), !w.isEmpty else { return }
+            let isCJKWord = w.contains(where: { TextFormatting.isCJK($0) })
+            let isAlphaWord = w.count >= 2 && w.allSatisfy({ $0.isLetter || $0 == "-" })
+            guard isCJKWord || isAlphaWord else { return }
+            let key = w.lowercased()
+            if seen.insert(key).inserted {
+                result.append(w)
+            }
+        }
+        return Array(result.prefix(24))
+    }
+}
+
+@MainActor
 public final class TranslationPopupController {
     private var activePanel: TranslationFloatingPanel?
+    private var activeViewModel: TranslationCardViewModel?
+    private var activePanelID: UUID?
     private var activeRequestID: UUID?
     private var activeHoverSessionID: UUID?
-    private var pinnedPanels: [UUID: TranslationFloatingPanel] = [:]
+    private var activeUserMovedOrigin: CGPoint?
+    private var pinnedPanels: [UUID: (panel: TranslationFloatingPanel, vm: TranslationCardViewModel)] = [:]
     private var globalClickMonitor: Any?
     private var localClickMonitor: Any?
     private var localKeyMonitor: Any?
@@ -25,7 +104,7 @@ public final class TranslationPopupController {
         if let active = activePanel, active.frame.insetBy(dx: -16, dy: -16).contains(point) {
             return true
         }
-        return pinnedPanels.values.contains { $0.frame.contains(point) }
+        return pinnedPanels.values.contains { $0.panel.frame.contains(point) }
     }
 
     public func showLoading(
@@ -33,14 +112,17 @@ public final class TranslationPopupController {
         sourcePreview: String,
         language: AppLanguage,
         requestID: UUID,
-        hoverSessionID: UUID? = nil
+        hoverSessionID: UUID? = nil,
+        isSingleWord: Bool? = nil
     ) {
+        let singleWord = isSingleWord ?? TextFormatting.isLikelySingleWord(sourcePreview)
         let placeholder = TranslationResult(
             sourceText: sourcePreview,
             translatedText: L10n.tr("trans.popup.translating", language: language),
             sourceLanguageCode: "…",
             targetLanguageCode: "…",
-            engineUsed: "Oclix"
+            engineUsed: "Oclix",
+            isSingleWord: singleWord
         )
         present(
             result: placeholder,
@@ -65,7 +147,7 @@ public final class TranslationPopupController {
         let screen = NSScreen.screens.first(where: { $0.frame.contains(anchorInAppKit) }) ?? NSScreen.main
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
 
-        let cardWidth: CGFloat = result.isSingleWord ? 370 : 450
+        let cardWidth: CGFloat = result.isSingleWord ? 380 : 460
         let cardHeight: CGFloat = estimateHeight(for: result)
 
         let clamped = ScreenCoordinateMapper.clampPopupOrigin(
@@ -79,13 +161,40 @@ public final class TranslationPopupController {
             )
         )
 
-        let frame = NSRect(x: clamped.x, y: clamped.y, width: cardWidth, height: cardHeight)
+        let isUpdatingSameRequest = (activePanel != nil && activeRequestID == requestID)
+        let targetOrigin: CGPoint
+        if isUpdatingSameRequest, let existing = activePanel {
+            // Preserve the top-left corner (including any user drag during loading!) so the card never jumps!
+            let topY = existing.frame.maxY
+            let x = min(max(existing.frame.origin.x, visible.minX + 8), visible.maxX - cardWidth - 8)
+            let y = min(max(topY - cardHeight, visible.minY + 8), visible.maxY - cardHeight - 8)
+            targetOrigin = CGPoint(x: x, y: y)
+        } else {
+            activeUserMovedOrigin = nil
+            targetOrigin = CGPoint(x: clamped.x, y: clamped.y)
+        }
+
+        let frame = NSRect(origin: targetOrigin, size: CGSize(width: cardWidth, height: cardHeight))
+        let savedInitial = result.isPersistableResult ? (isWordSaved?(result.sourceText) ?? false) : false
 
         let panel: TranslationFloatingPanel
-        if let existing = activePanel {
+        let vm: TranslationCardViewModel
+        let panelID: UUID
+
+        if let existing = activePanel, let existingVM = activeViewModel, let existingID = activePanelID {
             panel = existing
+            vm = existingVM
+            panelID = existingID
+            vm.update(
+                result: result,
+                language: language,
+                speechAccent: speechAccent,
+                isLoading: isLoading,
+                isSaved: savedInitial
+            )
             panel.setFrame(frame, display: true)
         } else {
+            panelID = UUID()
             panel = TranslationFloatingPanel(
                 contentRect: frame,
                 styleMask: [.borderless, .nonactivatingPanel],
@@ -97,70 +206,92 @@ public final class TranslationPopupController {
             panel.backgroundColor = .clear
             panel.hasShadow = true
             panel.isMovableByWindowBackground = true
+            panel.allowsToolTipsWhenApplicationIsInactive = true
             panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+
+            vm = TranslationCardViewModel(
+                result: result,
+                language: language,
+                speechAccent: speechAccent,
+                isLoading: isLoading,
+                isPinned: false,
+                isSaved: savedInitial
+            )
+            panel.contentView = NSHostingView(rootView: TranslationCardView(model: vm))
             activePanel = panel
+            activeViewModel = vm
+            activePanelID = panelID
         }
 
         activeRequestID = requestID
         activeHoverSessionID = hoverSessionID
 
-        let panelID = UUID()
-        let savedInitial = result.isPersistableResult ? (isWordSaved?(result.sourceText) ?? false) : false
-
-        let cardView = TranslationCardView(
-            result: result,
-            language: language,
-            speechAccent: speechAccent,
-            isLoading: isLoading,
-            initialPinned: false,
-            initialSaved: savedInitial,
-            onPinToggle: { [weak self, weak panel] pinned in
-                guard let self, let panel else { return }
+        vm.onPinToggle = { [weak self, weak panel, weak vm] pinned in
+            guard let self, let panel, let vm else { return }
+            if pinned {
                 if panel === self.activePanel {
-                    if pinned {
-                        self.pinnedPanels[panelID] = panel
-                        self.activePanel = nil
-                        self.activeRequestID = nil
-                        self.activeHoverSessionID = nil
-                        self.syncDismissMonitors()
+                    self.pinnedPanels[panelID] = (panel, vm)
+                    self.activePanel = nil
+                    self.activeViewModel = nil
+                    self.activePanelID = nil
+                    self.activeRequestID = nil
+                    self.activeHoverSessionID = nil
+                    self.syncDismissMonitors()
+                }
+            } else {
+                // Unpinning returns the card to active unpinned management instead of abruptly closing it!
+                if let entry = self.pinnedPanels.removeValue(forKey: panelID) {
+                    if self.activePanel !== entry.panel {
+                        self.dismissUnpinned()
                     }
-                } else if !pinned {
-                    self.pinnedPanels.removeValue(forKey: panelID)
-                    panel.orderOut(nil)
-                }
-            },
-            onSaveVocab: { [weak self] in
-                guard result.isPersistableResult else { return false }
-                return self?.onToggleVocabulary?(result) ?? false
-            },
-            onDownloadLangPack: { [weak self] in
-                let outcome = await AppleTranslationBridge.shared.prepareLanguagePack(
-                    sourceCode: result.sourceLanguageCode,
-                    targetCode: result.targetLanguageCode
-                )
-                await PermissionManager.shared.refreshAll()
-                // Only retry if this exact popup & requestID are STILL active (never resurface after dismiss or engine switch!)
-                if outcome == .ready, let self, self.activeRequestID == requestID {
-                    self.onRetryAfterLanguagePackDownload?(result.sourceText, anchorInAppKit, requestID)
-                }
-                return outcome
-            },
-            onDoubleClickWord: { [weak self, weak panel] word in
-                let anchor = panel?.frame.origin ?? anchorInAppKit
-                self?.onDoubleClickWord?(word, CGPoint(x: anchor.x + 24, y: anchor.y + 40))
-            },
-            onClose: { [weak self, weak panel] in
-                guard let self, let panel else { return }
-                if panel === self.activePanel {
-                    self.dismissUnpinned()
-                } else {
-                    self.pinnedPanels.removeValue(forKey: panelID)
-                    panel.orderOut(nil)
+                    self.activePanel = entry.panel
+                    self.activeViewModel = entry.vm
+                    self.activePanelID = panelID
+                    self.activeRequestID = nil
+                    self.activeHoverSessionID = nil
+                    self.syncDismissMonitors()
                 }
             }
-        )
+        }
+        vm.onSaveVocab = { [weak self, weak vm] in
+            guard let cur = vm?.result, cur.isPersistableResult else { return false }
+            return self?.onToggleVocabulary?(cur) ?? false
+        }
+        vm.onDownloadLangPack = { [weak self, weak vm, weak panel] in
+            guard let cur = vm?.result else { return .unsupported }
+            let outcome = await AppleTranslationBridge.shared.prepareLanguagePack(
+                sourceCode: cur.sourceLanguageCode,
+                targetCode: cur.targetLanguageCode
+            )
+            await PermissionManager.shared.refreshAll(
+                force: true,
+                translationSource: cur.sourceLanguageCode,
+                translationTarget: cur.targetLanguageCode
+            )
+            if outcome == .ready {
+                TranslationCoordinator.shared.clearCache()
+                if let self, self.activeRequestID == requestID {
+                    let retryAnchor = panel.map { CGPoint(x: $0.frame.midX, y: $0.frame.maxY) } ?? anchorInAppKit
+                    self.onRetryAfterLanguagePackDownload?(cur.sourceText, retryAnchor, requestID)
+                }
+            }
+            return outcome
+        }
+        vm.onDoubleClickWord = { [weak self, weak panel] word in
+            let anchor = panel?.frame.origin ?? anchorInAppKit
+            self?.onDoubleClickWord?(word, CGPoint(x: anchor.x + 24, y: anchor.y + 40))
+        }
+        vm.onClose = { [weak self, weak panel] in
+            guard let self, let panel else { return }
+            SpeechService.shared.stop()
+            if panel === self.activePanel {
+                self.dismissUnpinned()
+            } else {
+                self.pinnedPanels.removeValue(forKey: panelID)
+                panel.orderOut(nil)
+            }
+        }
 
-        panel.contentView = NSHostingView(rootView: cardView)
         panel.orderFrontRegardless()
         syncDismissMonitors()
     }
@@ -170,30 +301,35 @@ public final class TranslationPopupController {
         let dismissedID = activeRequestID
         activePanel?.orderOut(nil)
         activePanel = nil
+        activeViewModel = nil
+        activePanelID = nil
         activeRequestID = nil
         activeHoverSessionID = nil
         syncDismissMonitors()
         if hadActive {
+            SpeechService.shared.stop()
             onActiveDismissed?(dismissedID)
         }
     }
 
-    /// Dismisses the active unpinned card ONLY if it belongs to the specified hover session ID
-    /// (prevents a stale hover release from closing a manual capture or selection card).
+    public func dismissAll() {
+        dismissUnpinned()
+        for (_, entry) in pinnedPanels {
+            entry.panel.orderOut(nil)
+        }
+        pinnedPanels.removeAll()
+    }
+
     public func dismissIfOwnedByHoverSession(_ sessionID: UUID) {
         guard activeHoverSessionID == sessionID else { return }
         dismissUnpinned()
     }
 
-    /// Dismisses the active unpinned card ONLY if it belongs to the specified request ID
-    /// (prevents a stale/cancelled request from closing a newer request's card).
     public func dismissIfMatchingRequestID(_ requestID: UUID) {
         guard activeRequestID == requestID else { return }
         dismissUnpinned()
     }
 
-    /// Centralized monitor lifecycle: installs monitors iff an active unpinned panel exists,
-    /// removing them immediately on dismiss or pin (zero leaked monitors).
     private func syncDismissMonitors() {
         if activePanel == nil {
             if let m = globalClickMonitor { NSEvent.removeMonitor(m); globalClickMonitor = nil }
@@ -226,7 +362,7 @@ public final class TranslationPopupController {
         if localKeyMonitor == nil {
             localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 guard let self, self.activePanel != nil else { return event }
-                if event.keyCode == 53 { // ESC dismisses active unpinned popup
+                if event.keyCode == 53 { // ESC
                     self.dismissUnpinned()
                     return nil
                 }
@@ -236,18 +372,22 @@ public final class TranslationPopupController {
     }
 
     private func estimateHeight(for result: TranslationResult) -> CGFloat {
-        var h: CGFloat = 178
+        var h: CGFloat = 186
         if result.dictionaryEntry != nil {
             let senseCount = result.dictionaryEntry?.senses.count ?? 0
-            h += CGFloat(min(4, max(1, senseCount)) * 42 + 28)
+            h += CGFloat(min(4, max(1, senseCount)) * 42 + 30)
         }
-        if result.sourceText.count > 80 || result.translatedText.count > 80 {
-            h += 90
+        let targetLines = max(1, Int(ceil(Double(result.translatedText.count) / 36.0)))
+        if targetLines > 2 {
+            h += CGFloat(min(180, (targetLines - 2) * 20))
+        }
+        if !result.isSingleWord && result.sourceText.count > 40 {
+            h += 44
         }
         if result.needsLanguagePackDownload || result.isError {
-            h += 48
+            h += 68
         }
-        return min(540, max(188, h))
+        return min(540, max(196, h))
     }
 }
 
@@ -256,59 +396,33 @@ private final class TranslationFloatingPanel: NSPanel {
 }
 
 private struct TranslationCardView: View {
-    let result: TranslationResult
-    let language: AppLanguage
-    let speechAccent: SpeechAccent
-    let isLoading: Bool
-    let onPinToggle: (Bool) -> Void
-    let onSaveVocab: () -> Bool
-    let onDownloadLangPack: () async -> LanguagePackPreparationOutcome
-    let onDoubleClickWord: (String) -> Void
-    let onClose: () -> Void
+    @ObservedObject var model: TranslationCardViewModel
+    @ObservedObject private var speech = SpeechService.shared
 
-    @State private var isPinned: Bool
-    @State private var isSaved: Bool
-    @State private var copiedTarget = false
-    @State private var isDownloadingPack = false
-    @State private var downloadFeedback: String?
-
-    init(
-        result: TranslationResult,
-        language: AppLanguage,
-        speechAccent: SpeechAccent,
-        isLoading: Bool,
-        initialPinned: Bool,
-        initialSaved: Bool,
-        onPinToggle: @escaping (Bool) -> Void,
-        onSaveVocab: @escaping () -> Bool,
-        onDownloadLangPack: @escaping () async -> LanguagePackPreparationOutcome,
-        onDoubleClickWord: @escaping (String) -> Void,
-        onClose: @escaping () -> Void
-    ) {
-        self.result = result
-        self.language = language
-        self.speechAccent = speechAccent
-        self.isLoading = isLoading
-        self.onPinToggle = onPinToggle
-        self.onSaveVocab = onSaveVocab
-        self.onDownloadLangPack = onDownloadLangPack
-        self.onDoubleClickWord = onDoubleClickWord
-        self.onClose = onClose
-        _isPinned = State(initialValue: initialPinned)
-        _isSaved = State(initialValue: initialSaved)
+    private func displayLang(_ code: String) -> String {
+        if code == "…" { return "…" }
+        if let opt = SupportedLanguageOption.all.first(where: { $0.code == code }) {
+            return opt.displayName(language: model.language)
+        }
+        return code
     }
 
     var body: some View {
+        let result = model.result
+        let language = model.language
+        let isLongSource = !result.isSingleWord && result.sourceText.count > 120
+
         VStack(alignment: .leading, spacing: 10) {
             // Header bar
             HStack(spacing: 8) {
                 Image(systemName: "translate")
-                    .foregroundStyle(.blue)
+                    .foregroundStyle(Color.accentColor)
                     .font(.system(size: 13, weight: .semibold))
 
-                Text("\(result.sourceLanguageCode) → \(result.targetLanguageCode)")
+                Text("\(displayLang(result.sourceLanguageCode)) → \(displayLang(result.targetLanguageCode))")
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
 
                 Text(result.engineUsed)
                     .font(.system(size: 10.5, weight: .medium))
@@ -316,63 +430,82 @@ private struct TranslationCardView: View {
                     .padding(.vertical, 2)
                     .background(Color.accentColor.opacity(0.12), in: Capsule())
                     .foregroundStyle(Color.accentColor)
+                    .lineLimit(1)
+                    .fixedSize()
 
-                Spacer()
-
-                Button {
-                    SpeechService.shared.speak(
-                        result.sourceText,
-                        languageCode: result.sourceLanguageCode,
-                        accent: speechAccent
-                    )
-                } label: {
-                    Image(systemName: "speaker.wave.2")
-                        .font(.system(size: 12))
-                }
-                .buttonStyle(.plain)
-                .disabled(isLoading)
-                .help(L10n.tr("trans.popup.speak", language: language))
+                Spacer(minLength: 4)
 
                 Button {
-                    isSaved = onSaveVocab()
+                    if speech.isSpeaking {
+                        speech.stop()
+                    } else {
+                        speech.speak(
+                            result.sourceText,
+                            languageCode: result.sourceLanguageCode,
+                            accent: model.speechAccent
+                        )
+                    }
                 } label: {
-                    Image(systemName: isSaved ? "star.fill" : "star")
-                        .foregroundStyle(isSaved ? .yellow : .secondary)
+                    Image(systemName: speech.isSpeaking ? "stop.circle.fill" : "speaker.wave.2")
+                        .foregroundStyle(speech.isSpeaking ? Color.accentColor : .secondary)
                         .font(.system(size: 12.5))
+                        .frame(width: 22, height: 22)
                 }
                 .buttonStyle(.plain)
-                .disabled(isLoading || !result.isPersistableResult)
-                .help(L10n.tr(isSaved ? "trans.popup.saved_vocab" : "trans.popup.save_vocab", language: language))
+                .disabled(model.isLoading)
+                .help(L10n.tr(speech.isSpeaking ? "trans.popup.stop_speak" : "trans.popup.speak", language: language))
+                .accessibilityLabel(L10n.tr(speech.isSpeaking ? "trans.popup.stop_speak" : "trans.popup.speak", language: language))
 
                 Button {
-                    isPinned.toggle()
-                    onPinToggle(isPinned)
+                    model.isSaved = model.onSaveVocab()
                 } label: {
-                    Image(systemName: isPinned ? "pin.fill" : "pin")
-                        .foregroundStyle(isPinned ? Color.accentColor : .secondary)
-                        .font(.system(size: 12))
+                    Image(systemName: model.isSaved ? "star.fill" : "star")
+                        .foregroundStyle(model.isSaved ? Color(red: 0.85, green: 0.58, blue: 0.0) : .secondary)
+                        .font(.system(size: 12.5))
+                        .frame(width: 22, height: 22)
                 }
                 .buttonStyle(.plain)
-                .disabled(isLoading)
-                .help(L10n.tr("trans.popup.pin", language: language))
+                .disabled(model.isLoading || !result.isPersistableResult)
+                .help(L10n.tr(model.isSaved ? "trans.popup.saved_vocab" : "trans.popup.save_vocab", language: language))
+                .accessibilityLabel(L10n.tr(model.isSaved ? "trans.popup.saved_vocab" : "trans.popup.save_vocab", language: language))
 
-                Button(action: onClose) {
+                Button {
+                    model.isPinned.toggle()
+                    model.onPinToggle(model.isPinned)
+                } label: {
+                    Image(systemName: model.isPinned ? "pin.fill" : "pin")
+                        .foregroundStyle(model.isPinned ? Color.accentColor : .secondary)
+                        .font(.system(size: 12))
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+                .disabled(model.isLoading)
+                .help(L10n.tr("trans.popup.pin", language: language))
+                .accessibilityLabel(L10n.tr("trans.popup.pin", language: language))
+
+                Button(action: model.onClose) {
                     Image(systemName: "xmark")
                         .font(.system(size: 11, weight: .bold))
                         .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
                 }
                 .buttonStyle(.plain)
+                .help(L10n.tr("ocr.close", language: language))
+                .accessibilityLabel(L10n.tr("ocr.close", language: language))
             }
 
             Divider()
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
+                    // Source text (collapsed to 3 lines for long paragraphs so translation is ALWAYS visible immediately!)
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
                             Text(result.sourceText)
                                 .font(.system(size: result.isSingleWord ? 16 : 13, weight: result.isSingleWord ? .bold : .medium))
                                 .textSelection(.enabled)
+                                .lineLimit(isLongSource && !model.isSourceExpanded ? 3 : nil)
+                                .frame(maxWidth: .infinity, alignment: .leading)
 
                             if let phonetic = result.dictionaryEntry?.phonetic {
                                 Text(phonetic)
@@ -381,8 +514,32 @@ private struct TranslationCardView: View {
                             }
                         }
 
-                        if !result.isSingleWord && !isLoading {
-                            InteractiveWordStrip(text: result.sourceText, onDoubleClickWord: onDoubleClickWord)
+                        if isLongSource {
+                            Button(L10n.tr(model.isSourceExpanded ? "common.collapse" : "common.expand", language: language)) {
+                                model.isSourceExpanded.toggle()
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption)
+                        }
+
+                        if !model.cachedWords.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 4) {
+                                    ForEach(model.cachedWords, id: \.self) { word in
+                                        Button {
+                                            model.onDoubleClickWord(word)
+                                        } label: {
+                                            Text(word)
+                                                .font(.system(size: 11))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5))
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help(L10n.tr("trans.popup.click_word_hint", language: language))
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -401,7 +558,7 @@ private struct TranslationCardView: View {
                         .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                     } else {
                         HStack(alignment: .top, spacing: 8) {
-                            if isLoading {
+                            if model.isLoading {
                                 ProgressView().controlSize(.small)
                             }
                             Text(result.translatedText)
@@ -417,18 +574,18 @@ private struct TranslationCardView: View {
                     if result.needsLanguagePackDownload {
                         HStack(spacing: 8) {
                             Button {
-                                isDownloadingPack = true
-                                downloadFeedback = L10n.tr("trans.lang_pack_downloading", language: language)
+                                model.isDownloadingPack = true
+                                model.downloadFeedback = L10n.tr("trans.lang_pack_downloading", language: language)
                                 Task {
-                                    let outcome = await onDownloadLangPack()
-                                    isDownloadingPack = false
+                                    let outcome = await model.onDownloadLangPack()
+                                    model.isDownloadingPack = false
                                     switch outcome {
                                     case .ready:
-                                        downloadFeedback = L10n.tr("trans.lang_pack_ready", language: language)
+                                        model.downloadFeedback = L10n.tr("trans.lang_pack_ready", language: language)
                                     case .unsupported:
-                                        downloadFeedback = L10n.tr("perm.status.unsupported", language: language)
+                                        model.downloadFeedback = L10n.tr("perm.status.unsupported", language: language)
                                     case .failed(let msg):
-                                        downloadFeedback = L10n.tr("trans.lang_pack_failed", language: language, msg)
+                                        model.downloadFeedback = L10n.tr("trans.lang_pack_failed", language: language, msg)
                                     }
                                 }
                             } label: {
@@ -437,14 +594,14 @@ private struct TranslationCardView: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
-                            .disabled(isDownloadingPack)
+                            .disabled(model.isDownloadingPack)
 
-                            if isDownloadingPack {
+                            if model.isDownloadingPack {
                                 ProgressView().controlSize(.small)
                             }
                         }
 
-                        if let feedback = downloadFeedback {
+                        if let feedback = model.downloadFeedback {
                             Text(feedback)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -479,32 +636,42 @@ private struct TranslationCardView: View {
 
             // Footer actions
             HStack(spacing: 8) {
-                if !result.isSingleWord && !isLoading {
-                    Text(L10n.tr("trans.popup.double_click_hint", language: language))
+                if !model.cachedWords.isEmpty {
+                    Text(L10n.tr("trans.popup.click_word_hint", language: language))
                         .font(.system(size: 10.5))
                         .foregroundStyle(.tertiary)
+                        .lineLimit(1)
                 }
-                Spacer()
+                Spacer(minLength: 4)
                 Button {
                     copyToClipboard(result.sourceText)
+                    model.copiedSource = true
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(1.5))
+                        model.copiedSource = false
+                    }
                 } label: {
-                    Text(L10n.tr("trans.popup.copy_source", language: language))
+                    Text(model.copiedSource ? "✓" : L10n.tr("trans.popup.copy_source", language: language))
                         .font(.system(size: 11.5))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(isLoading)
+                .disabled(model.isLoading)
 
                 Button {
                     copyToClipboard(result.translatedText)
-                    copiedTarget = true
+                    model.copiedTarget = true
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(1.5))
+                        model.copiedTarget = false
+                    }
                 } label: {
-                    Text(copiedTarget ? "✓" : L10n.tr("trans.popup.copy_result", language: language))
+                    Text(model.copiedTarget ? "✓" : L10n.tr("trans.popup.copy_result", language: language))
                         .font(.system(size: 11.5, weight: .semibold))
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .disabled(isLoading || !result.isPersistableResult)
+                .disabled(model.isLoading || !result.isPersistableResult)
             }
         }
         .padding(14)
@@ -520,46 +687,5 @@ private struct TranslationCardView: View {
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(text, forType: .string)
-    }
-}
-
-/// Clickable word tokens under a multi-word sentence so users can double-click any word for instant secondary lookup.
-private struct InteractiveWordStrip: View {
-    let text: String
-    let onDoubleClickWord: (String) -> Void
-
-    private var words: [String] {
-        var seen = Set<String>()
-        var result: [String] = []
-        text.enumerateSubstrings(in: text.startIndex..<text.endIndex, options: .byWords) { sub, _, _, _ in
-            guard let w = sub?.trimmingCharacters(in: .whitespacesAndNewlines), !w.isEmpty else { return }
-            let isCJKWord = w.contains(where: { TextFormatting.isCJK($0) })
-            let isAlphaWord = w.count >= 2 && w.allSatisfy({ $0.isLetter || $0 == "-" })
-            guard isCJKWord || isAlphaWord else { return }
-            let key = w.lowercased()
-            if seen.insert(key).inserted {
-                result.append(w)
-            }
-        }
-        return Array(result.prefix(24))
-    }
-
-    var body: some View {
-        if !words.isEmpty {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 4) {
-                    ForEach(words, id: \.self) { word in
-                        Text(word)
-                            .font(.system(size: 11))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5))
-                            .onTapGesture(count: 2) {
-                                onDoubleClickWord(word)
-                            }
-                    }
-                }
-            }
-        }
     }
 }

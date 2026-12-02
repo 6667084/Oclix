@@ -7,12 +7,16 @@ import OclixCore
 final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
     private let configStore = SharedConfigStore()
     private let ipcClient: OclixIPCClient
-    private let ipcQueue = DispatchQueue(label: "io.github.6667084.oclix.findersync.ipc", qos: .userInitiated)
+    private let snapshotQueue = DispatchQueue(label: "io.github.6667084.oclix.findersync.snapshot", qos: .userInitiated)
+    private let actionQueue = DispatchQueue(label: "io.github.6667084.oclix.findersync.action", qos: .userInitiated)
     private let stateLock = NSLock()
 
     private var snapshot: FinderMenuSnapshot
     private var hasAuthenticatedSnapshot: Bool
+    private var lastSnapshotFetchAt: Date = .distantPast
+    private var snapshotFetchInFlight = false
     private var iconCache: [String: NSImage] = [:]
+    private let maxIconCacheEntries = 64
     private var workspaceObservers: [NSObjectProtocol] = []
     private var dncObservers: [NSObjectProtocol] = []
 
@@ -36,7 +40,7 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
         refreshMonitoredDirectories()
         observeVolumeMounts()
         observeSnapshotPings()
-        pullSnapshotAsync()
+        pullSnapshotAsync(force: true)
     }
 
     deinit {
@@ -93,21 +97,74 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.pullSnapshotAsync()
+            self?.pullSnapshotAsync(force: true)
         }
         dncObservers = [token]
     }
 
-    private func pullSnapshotAsync() {
-        ipcQueue.async { [weak self] in
-            guard let self, let fresh = self.ipcClient.fetchSnapshot() else { return }
-            self.configStore.cacheFinderSnapshotInDefaults(fresh)
-            self.stateLock.lock()
+    private func pullSnapshotAsync(force: Bool = false) {
+        let now = Date()
+        stateLock.lock()
+        if snapshotFetchInFlight {
+            stateLock.unlock()
+            return
+        }
+        if !force && hasAuthenticatedSnapshot && now.timeIntervalSince(lastSnapshotFetchAt) < 60.0 {
+            stateLock.unlock()
+            return
+        }
+        snapshotFetchInFlight = true
+        stateLock.unlock()
+
+        snapshotQueue.async { [weak self] in
+            guard let self else { return }
+            defer {
+                self.stateLock.lock()
+                self.snapshotFetchInFlight = false
+                self.stateLock.unlock()
+            }
+            let detailed = self.ipcClient.fetchSnapshotDetailed()
+            if detailed.unauthorized {
+                // Host app was likely atomically upgraded while this older extension process remained alive;
+                // exit cleanly so macOS pkd/Finder immediately respawns the updated embedded .appex.
+                Darwin.exit(0)
+            }
+            guard let fresh = detailed.snapshot else { return }
+            self.applyFreshSnapshot(fresh)
+        }
+    }
+
+    private func applyFreshSnapshot(_ fresh: FinderMenuSnapshot) {
+        stateLock.lock()
+        let changed = !Self.snapshotContentEquals(self.snapshot, fresh) || !self.hasAuthenticatedSnapshot
+        self.lastSnapshotFetchAt = Date()
+        if changed {
+            let validPaths = Set(fresh.externalApps.map(\.appPath))
+            self.iconCache = self.iconCache.filter { validPaths.contains($0.key) }
             self.snapshot = fresh
             self.hasAuthenticatedSnapshot = true
-            self.iconCache.removeAll()
-            self.stateLock.unlock()
         }
+        stateLock.unlock()
+
+        if changed {
+            self.configStore.cacheFinderSnapshotInDefaults(fresh)
+        }
+    }
+
+    private static func snapshotContentEquals(_ a: FinderMenuSnapshot, _ b: FinderMenuSnapshot) -> Bool {
+        a.isEnabled == b.isEnabled
+            && a.language == b.language
+            && a.iconStyle == b.iconStyle
+            && a.enableOCRBridge == b.enableOCRBridge
+            && a.enableTranslateBridge == b.enableTranslateBridge
+            && a.externalApps == b.externalApps
+            && a.builtInActions == b.builtInActions
+            && a.newFilePlacement == b.newFilePlacement
+            && a.fileTemplates == b.fileTemplates
+            && a.quickFoldersPlacement == b.quickFoldersPlacement
+            && a.quickFolders == b.quickFolders
+            && a.customShellPlacement == b.customShellPlacement
+            && a.customShellActions == b.customShellActions
     }
 
     private func currentSnapshotState() -> (snapshot: FinderMenuSnapshot, hasAuthenticated: Bool) {
@@ -119,10 +176,9 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
     // MARK: - Context Menu Rendering
 
     override func menu(for menuKind: FIMenuKind) -> NSMenu? {
-        // Trigger background refresh opportunistically so menu stays up to date after host restarts
-        pullSnapshotAsync()
-
+        // Throttled refresh: only polls if unauthenticated or stale (>60s); live edits arrive via DistributedNotificationCenter.
         let (snap, hasAuth) = currentSnapshotState()
+        pullSnapshotAsync(force: !hasAuth)
         if !hasAuth {
             // Cold-start safe entry: before the first authenticated snapshot arrives, expose ONLY a single safe
             // "Launch Oclix" menu item so the user can wake Oclix directly from Finder without destructive actions.
@@ -412,14 +468,17 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
         case .original:
             if let path = appPath {
                 stateLock.lock()
-                let cached = iconCache[path]
-                stateLock.unlock()
-                if let cached {
+                if let cached = iconCache[path] {
+                    stateLock.unlock()
                     item.image = cached
                 } else {
+                    stateLock.unlock()
                     let img = NSWorkspace.shared.icon(forFile: path)
                     img.size = NSSize(width: 16, height: 16)
                     stateLock.lock()
+                    if iconCache.count >= maxIconCacheEntries {
+                        iconCache.removeAll()
+                    }
                     iconCache[path] = img
                     stateLock.unlock()
                     item.image = img
@@ -445,47 +504,72 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
             timestamp: Date()
         )
 
-        ipcQueue.async { [weak self] in
+        actionQueue.async { [weak self] in
             guard let self else { return }
             let firstAttempt = self.ipcClient.sendAction(request)
             if firstAttempt.delivered {
                 if !firstAttempt.accepted {
-                    DispatchQueue.main.async { NSSound.beep() }
+                    if payload.command == .openSettings {
+                        self.openHostSettingsFallback()
+                    } else {
+                        DispatchQueue.main.async { NSSound.beep() }
+                    }
                 }
                 return
             }
 
-            // Host app not running yet: cold-launch Oclix.app and retry delivery with identical requestID
+            // Host app not running yet: cold-launch our exact parent Oclix.app and retry delivery with identical requestID
             self.launchHostAppIfNotRunning()
             for _ in 0..<25 {
-                Thread.sleep(forTimeInterval: 0.18)
+                Thread.sleep(forTimeInterval: 0.16)
                 let attempt = self.ipcClient.sendAction(request)
                 if attempt.delivered {
                     // Refresh snapshot once host is up
                     if let fresh = self.ipcClient.fetchSnapshot() {
-                        self.configStore.cacheFinderSnapshotInDefaults(fresh)
-                        self.stateLock.lock()
-                        self.snapshot = fresh
-                        self.hasAuthenticatedSnapshot = true
-                        self.iconCache.removeAll()
-                        self.stateLock.unlock()
+                        self.applyFreshSnapshot(fresh)
                     }
                     if !attempt.accepted {
-                        DispatchQueue.main.async { NSSound.beep() }
+                        if payload.command == .openSettings {
+                            self.openHostSettingsFallback()
+                        } else {
+                            DispatchQueue.main.async { NSSound.beep() }
+                        }
                     }
                     return
                 }
+            }
+            if payload.command == .openSettings {
+                self.openHostSettingsFallback()
+                return
             }
             // Retries exhausted without delivery: give audible error feedback instead of failing silently
             DispatchQueue.main.async { NSSound.beep() }
         }
     }
 
+    private func openHostSettingsFallback() {
+        if let url = URL(string: "oclix://settings") {
+            DispatchQueue.main.async {
+                NSWorkspace.shared.open(url)
+            }
+        }
+    }
+
+    private func parentHostAppURL() -> URL? {
+        let candidate = Bundle.main.bundleURL
+            .deletingLastPathComponent() // PlugIns
+            .deletingLastPathComponent() // Contents
+            .deletingLastPathComponent() // Oclix.app
+        if candidate.pathExtension == "app" {
+            return candidate
+        }
+        return NSWorkspace.shared.urlForApplication(withBundleIdentifier: OclixIPC.hostBundleIdentifier)
+    }
+
     private func launchHostAppIfNotRunning() {
         let hostBundleID = OclixIPC.hostBundleIdentifier
         let running = NSRunningApplication.runningApplications(withBundleIdentifier: hostBundleID)
-        if running.isEmpty,
-           let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: hostBundleID) {
+        if running.isEmpty, let appURL = parentHostAppURL() {
             let cfg = NSWorkspace.OpenConfiguration()
             cfg.activates = false
             NSWorkspace.shared.openApplication(at: appURL, configuration: cfg)
@@ -493,7 +577,7 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
     }
 }
 
-private final class MenuActionPayload: NSObject {
+private final class MenuActionPayload: NSObject, @unchecked Sendable {
     let command: FinderActionCommand
     let itemId: String?
     let targetPaths: [String]
