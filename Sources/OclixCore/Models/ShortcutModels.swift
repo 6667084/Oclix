@@ -69,6 +69,17 @@ public struct KeyCombo: Codable, Equatable, Hashable, Sendable {
         KeyModifiers(rawValue: modifiers)
     }
 
+    /// Global shortcuts must include at least one non-Shift modifier (⌘ / ⌥ / ⌃),
+    /// unless the key is a dedicated Function key (F1–F12). Blocks bare typing keys.
+    public var isValidGlobalShortcut: Bool {
+        let functionKeys: Set<UInt32> = [96, 97, 98, 99, 100, 101, 103, 109, 111, 118, 120, 122]
+        if functionKeys.contains(keyCode) {
+            return true
+        }
+        let mods = modifierSet
+        return mods.contains(.command) || mods.contains(.option) || mods.contains(.control)
+    }
+
     public var displayString: String {
         var parts: [String] = []
         let mods = modifierSet
@@ -99,7 +110,29 @@ public struct KeyCombo: Codable, Equatable, Hashable, Sendable {
         if mods == [.option] && keyCode == 0 {
             return zh ? "QQ 截图 / 常见划词软件" : "QQ / Common Capture Tool"
         }
+        if mods == [.command] && [6, 7, 8, 9, 12, 13, 0, 1].contains(keyCode) {
+            return zh ? "系统常用编辑快捷键" : "Standard macOS Editing Shortcut"
+        }
         return nil
+    }
+}
+
+public enum ShortcutConflictDetector {
+    /// Returns a map of actions whose KeyCombo collides with another Oclix action.
+    public static func internalConflicts(in shortcuts: [ShortcutAction: KeyCombo]) -> [ShortcutAction: [ShortcutAction]] {
+        var byCombo: [KeyCombo: [ShortcutAction]] = [:]
+        for action in ShortcutAction.allCases {
+            if let combo = shortcuts[action] {
+                byCombo[combo, default: []].append(action)
+            }
+        }
+        var conflicts: [ShortcutAction: [ShortcutAction]] = [:]
+        for (_, actions) in byCombo where actions.count > 1 {
+            for action in actions {
+                conflicts[action] = actions.filter { $0 != action }
+            }
+        }
+        return conflicts
     }
 }
 

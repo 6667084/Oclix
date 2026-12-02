@@ -3,13 +3,15 @@ set -euo pipefail
 
 # Oclix Unified macOS Bundle & DMG Builder
 # Supports: --arch arm64 | x86_64 | universal
-#           --version 1.0.0
+#           --version 1.1.0
+#           --build-number 2
 #           --sign-identity "-" (default ad-hoc, or Developer ID Application: ...)
 #           --skip-dmg
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 ARCH="arm64"
-VERSION="1.0.0"
+VERSION="1.1.0"
+BUILD_NUMBER=""
 SIGN_IDENTITY="${OCLIX_SIGN_IDENTITY:--}"
 SKIP_DMG="false"
 
@@ -17,6 +19,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --arch) ARCH="$2"; shift 2 ;;
     --version) VERSION="$2"; shift 2 ;;
+    --build-number) BUILD_NUMBER="$2"; shift 2 ;;
     --sign-identity) SIGN_IDENTITY="$2"; shift 2 ;;
     --skip-dmg) SKIP_DMG="true"; shift ;;
     *) echo "Unknown argument: $1"; exit 1 ;;
@@ -28,7 +31,18 @@ case "$ARCH" in
   *) echo "Unsupported --arch '$ARCH'. Use arm64, x86_64, or universal."; exit 1 ;;
 esac
 
-echo "==> Building Oclix v${VERSION} (${ARCH})..."
+if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+  echo "Invalid --version '$VERSION'. Expected SemVer (e.g. 1.1.0)."
+  exit 1
+fi
+
+if [[ -z "$BUILD_NUMBER" ]]; then
+  # Derive monotonically increasing integer build number from SemVer (e.g. 1.1.0 -> 10100)
+  IFS='.-' read -r V_MAJ V_MIN V_PAT _ <<< "$VERSION"
+  BUILD_NUMBER="$((10#${V_MAJ:-1} * 10000 + 10#${V_MIN:-0} * 100 + 10#${V_PAT:-0}))"
+fi
+
+echo "==> Building Oclix v${VERSION} (build ${BUILD_NUMBER}, ${ARCH})..."
 cd "$ROOT_DIR"
 
 # Ensure icon and templates exist
@@ -51,12 +65,21 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS/cli" \
          "$APPEX_BUNDLE/Contents/MacOS"
 
 SDK_PATH="$(xcrun --show-sdk-path)"
-CORE_SOURCES=($(find Sources/OclixCore -name '*.swift' | sort))
-EXT_SOURCES=($(find Sources/OclixFinderSync -name '*.swift' | sort))
+
+# Safe NUL-delimited source file collection (whitespace-safe, passes ShellCheck)
+CORE_SOURCES=()
+while IFS= read -r -d '' file; do
+  CORE_SOURCES+=("$file")
+done < <(find Sources/OclixCore -name '*.swift' -print0 | LC_ALL=C sort -z)
+
+EXT_SOURCES=()
+while IFS= read -r -d '' file; do
+  EXT_SOURCES+=("$file")
+done < <(find Sources/OclixFinderSync -name '*.swift' -print0 | LC_ALL=C sort -z)
 
 build_single_arch() {
   local target_arch="$1"
-  echo "==> Compiling SwiftPM products (Oclix & oclix) for ${target_arch}..."
+  echo "==> Compiling SwiftPM products (Oclix & oclix-cli) for ${target_arch}..."
   swift build -c release --arch "$target_arch"
 
   local bin_dir
@@ -87,6 +110,7 @@ build_single_arch() {
     -lOclixCore \
     -framework AppKit \
     -framework FinderSync \
+    -framework Security \
     -Xlinker -e -Xlinker _NSExtensionMain \
     -o "$ext_out" \
     "${EXT_SOURCES[@]}"
@@ -117,11 +141,13 @@ chmod +x "$APP_BUNDLE/Contents/MacOS/Oclix" \
          "$APP_BUNDLE/Contents/MacOS/cli/oclix" \
          "$APPEX_BUNDLE/Contents/MacOS/OclixFinderSync"
 
-# Copy plists, icon, and templates
+# Copy plists, icon, and templates & inject synchronized version/build metadata
 cp Resources/Info.plist "$APP_BUNDLE/Contents/Info.plist"
 cp Resources/FinderSync-Info.plist "$APPEX_BUNDLE/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "$APP_BUNDLE/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER}" "$APP_BUNDLE/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "$APPEX_BUNDLE/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER}" "$APPEX_BUNDLE/Contents/Info.plist"
 cp Resources/Assets/AppIcon.icns "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 cp -R Resources/Templates/. "$APP_BUNDLE/Contents/Resources/Templates/"
 
@@ -136,17 +162,17 @@ codesign "${SIGN_FLAGS[@]}" --entitlements Resources/FinderSync.entitlements "$A
 codesign "${SIGN_FLAGS[@]}" "$APP_BUNDLE/Contents/MacOS/cli/oclix"
 codesign "${SIGN_FLAGS[@]}" --entitlements Resources/Oclix.entitlements "$APP_BUNDLE"
 
-echo "==> Verifying binary architectures..."
+echo "==> Verifying binary architectures & deep strict signature..."
 file "$APP_BUNDLE/Contents/MacOS/Oclix"
 file "$APP_BUNDLE/Contents/MacOS/cli/oclix"
 file "$APPEX_BUNDLE/Contents/MacOS/OclixFinderSync"
-codesign --verify --deep --strict "$APP_BUNDLE"
+codesign --verify --deep --strict --all-architectures "$APP_BUNDLE"
 
 if [[ "$SKIP_DMG" == "false" ]]; then
   DMG_STAGE="$STAGE_DIR/dmg-root"
   DMG_NAME="Oclix-${VERSION}-${ARCH}.dmg"
   DMG_PATH="$DIST_DIR/$DMG_NAME"
-  rm -rf "$DMG_STAGE" "$DMG_PATH"
+  rm -rf "$DMG_STAGE" "$DMG_PATH" "${DMG_PATH}.sha256"
   mkdir -p "$DMG_STAGE"
   cp -R "$APP_BUNDLE" "$DMG_STAGE/"
   ln -s /Applications "$DMG_STAGE/Applications"
@@ -157,7 +183,15 @@ if [[ "$SKIP_DMG" == "false" ]]; then
     -ov -format UDZO \
     "$DMG_PATH"
 
-  shasum -a 256 "$DMG_PATH" | tee "${DMG_PATH}.sha256"
+  # Write relative filename inside .sha256 so `shasum -a 256 -c` works on any machine
+  (cd "$DIST_DIR" && shasum -a 256 "$DMG_NAME") | tee "${DMG_PATH}.sha256"
+
+  # In local maintainer builds (outside CI), sign automatically if local Ed25519 key exists.
+  # In CI, signing runs strictly in its own isolated post-build step so build scripts never receive signing keys.
+  if [[ -z "${CI:-}" && -r "${HOME}/.config/oclix-release/ed25519.key" ]]; then
+    swift scripts/sign_release_asset.swift "$DMG_PATH" "$VERSION"
+    swift scripts/sign_release_asset.swift --verify "$DMG_PATH" "$VERSION"
+  fi
   echo "==> Built: $DMG_PATH"
 else
   echo "==> Built App Bundle: $APP_BUNDLE"

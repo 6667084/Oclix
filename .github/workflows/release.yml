@@ -7,69 +7,147 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 1.0.0)"
+        description: "Release version (SemVer, e.g. 1.1.0)"
         required: true
-        default: "1.0.0"
+        default: "1.1.0"
+
+# Normalize concurrency group to canonical version tag so tag push and workflow_dispatch
+# targeting the same version can NEVER race each other!
+concurrency:
+  group: release-${{ github.event.inputs.version != '' && format('v{0}', github.event.inputs.version) || github.ref_name }}
+  cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
+  # Job 1: Build & test WITHOUT access to OCLIX_UPDATE_ED25519_KEY_B64.
+  # If the tag release already exists, performs immutable verification and stops cleanly.
+  prepare-and-build:
     runs-on: macos-15
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      release_exists: ${{ steps.existing.outputs.release_exists }}
+      arm_sha256: ${{ steps.digests.outputs.arm_sha256 }}
+      uni_sha256: ${{ steps.digests.outputs.uni_sha256 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Resolve release version
+      - name: Resolve and validate release version & tag binding
         id: meta
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
-          if [[ -n "${{ github.event.inputs.version }}" ]]; then
-            VER="${{ github.event.inputs.version }}"
+          if [[ -n "${INPUT_VERSION}" ]]; then
+            VER="${INPUT_VERSION}"
             TAG="v${VER}"
+            # Ensure manual workflow_dispatch matches the version in Sources/OclixCore/Config/OclixVersion.swift
+            CODE_VER="$(sed -n 's/.*public static let fallbackVersion = "\([^"]*\)".*/\1/p' Sources/OclixCore/Config/OclixVersion.swift | head -n 1)"
+            if [[ -z "$CODE_VER" || "$CODE_VER" != "$VER" ]]; then
+              echo "Manual input version (${VER}) does not match OclixVersion.fallbackVersion (${CODE_VER})." >&2
+              exit 1
+            fi
           else
-            TAG="${GITHUB_REF_NAME}"
+            if [[ "${REF_TYPE}" != "tag" ]]; then
+              echo "Non-dispatch trigger must be a Git tag." >&2
+              exit 1
+            fi
+            TAG="${REF_NAME}"
             VER="${TAG#v}"
+          fi
+          if [[ ! "${VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release version format: ${VER}" >&2
+            exit 1
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
+      - name: Run unit tests
+        run: swift test
+
+      - name: Check immutable existing release status (fail-closed on API error)
+        id: existing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set +e
+          OUT="$(gh release view "$TAG" --json tagName 2>&1)"
+          RC=$?
+          set -e
+          if [[ $RC -eq 0 ]]; then
+            echo "release_exists=true" >> "$GITHUB_OUTPUT"
+            echo "Release ${TAG} already exists; switching strictly to immutable verification mode (will never overwrite)."
+          elif echo "$OUT" | grep -qi "release not found"; then
+            echo "release_exists=false" >> "$GITHUB_OUTPUT"
+            echo "No existing release for ${TAG}; proceeding to isolated build."
+          else
+            echo "GitHub API error checking release ${TAG}: $OUT" >&2
+            exit 1
+          fi
+
+      - name: Verify existing published release (all 6 assets, strict SHA-256, Ed25519 v2, DMG slices & Cask)
+        if: steps.existing.outputs.release_exists == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VER: ${{ steps.meta.outputs.version }}
+        run: |
+          mkdir -p verify-dist
+          gh release download "$TAG" --dir verify-dist
+          bash scripts/verify_cask_alignment.sh "$VER" verify-dist
+
       - name: Optional Developer ID certificate import
-        if: ${{ secrets.DEVELOPER_ID_CERT_BASE64 != '' }}
+        if: steps.existing.outputs.release_exists == 'false'
         env:
           CERT_BASE64: ${{ secrets.DEVELOPER_ID_CERT_BASE64 }}
           CERT_PASS: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD }}
         run: |
+          if [[ -z "${CERT_BASE64:-}" ]]; then
+            echo "No Developer ID certificate configured; using ad-hoc signing."
+            exit 0
+          fi
           KEYCHAIN="$RUNNER_TEMP/oclix-signing.keychain-db"
           security create-keychain -p "oclix-temp" "$KEYCHAIN"
           security set-keychain-settings -lut 21600 "$KEYCHAIN"
           security unlock-keychain -p "oclix-temp" "$KEYCHAIN"
-          echo "$CERT_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
-          security import "$RUNNER_TEMP/cert.p12" -P "$CERT_PASS" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          printf '%s' "$CERT_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -P "${CERT_PASS:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN"
           security list-keychain -d user -s "$KEYCHAIN"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "oclix-temp" "$KEYCHAIN"
 
-      - name: Run unit tests
-        run: swift test
-
-      - name: Build Apple Silicon native DMG (arm64)
+      - name: Build Apple Silicon native DMG (arm64, isolated from Ed25519 key)
+        if: steps.existing.outputs.release_exists == 'false'
         env:
           OCLIX_SIGN_IDENTITY: ${{ secrets.DEVELOPER_ID_IDENTITY || '-' }}
-        run: bash scripts/build_app.sh --arch arm64 --version "${{ steps.meta.outputs.version }}"
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: bash scripts/build_app.sh --arch arm64 --version "${RELEASE_VERSION}"
 
-      - name: Build Universal DMG (arm64 + x86_64)
+      - name: Build Universal DMG (arm64 + x86_64, isolated from Ed25519 key)
+        if: steps.existing.outputs.release_exists == 'false'
         env:
           OCLIX_SIGN_IDENTITY: ${{ secrets.DEVELOPER_ID_IDENTITY || '-' }}
-        run: bash scripts/build_app.sh --arch universal --version "${{ steps.meta.outputs.version }}"
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: bash scripts/build_app.sh --arch universal --version "${RELEASE_VERSION}"
 
-      - name: Optional Apple Notarization
-        if: ${{ secrets.APPLE_ID != '' && secrets.APPLE_APP_PASSWORD != '' && secrets.APPLE_TEAM_ID != '' }}
+      - name: Optional Apple Notarization and Post-Staple Checksum Refresh
+        if: steps.existing.outputs.release_exists == 'false'
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          VER: ${{ steps.meta.outputs.version }}
         run: |
-          for dmg in dist/Oclix-*.dmg; do
+          if [[ -z "${APPLE_ID:-}" || -z "${APPLE_APP_PASSWORD:-}" || -z "${APPLE_TEAM_ID:-}" ]]; then
+            echo "Apple notarization credentials not configured; skipping notarization."
+            exit 0
+          fi
+          for arch in arm64 universal; do
+            dmg="dist/Oclix-${VER}-${arch}.dmg"
             xcrun notarytool submit "$dmg" \
               --apple-id "$APPLE_ID" \
               --password "$APPLE_APP_PASSWORD" \
@@ -77,15 +155,98 @@ jobs:
               --wait
             xcrun stapler staple "$dmg"
           done
+          (
+            cd dist
+            for arch in arm64 universal; do
+              shasum -a 256 "Oclix-${VER}-${arch}.dmg" > "Oclix-${VER}-${arch}.dmg.sha256"
+            done
+          )
 
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Record pre-signing DMG SHA-256 digests
+        id: digests
+        if: steps.existing.outputs.release_exists == 'false'
+        env:
+          VER: ${{ steps.meta.outputs.version }}
+        run: |
+          ARM_SHA="$(shasum -a 256 "dist/Oclix-${VER}-arm64.dmg" | awk '{print $1}')"
+          UNI_SHA="$(shasum -a 256 "dist/Oclix-${VER}-universal.dmg" | awk '{print $1}')"
+          echo "arm_sha256=${ARM_SHA}" >> "$GITHUB_OUTPUT"
+          echo "uni_sha256=${UNI_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload built DMGs for isolated signing job
+        if: steps.existing.outputs.release_exists == 'false'
+        uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: Oclix ${{ steps.meta.outputs.tag }}
-          generate_release_notes: true
-          files: |
+          name: oclix-unsigned-dmgs-${{ steps.meta.outputs.version }}
+          path: |
             dist/Oclix-${{ steps.meta.outputs.version }}-arm64.dmg
             dist/Oclix-${{ steps.meta.outputs.version }}-arm64.dmg.sha256
             dist/Oclix-${{ steps.meta.outputs.version }}-universal.dmg
             dist/Oclix-${{ steps.meta.outputs.version }}-universal.dmg.sha256
+          if-no-files-found: error
+          retention-days: 1
+
+  # Job 2: Fresh clean runner isolated from build steps.
+  # Verifies artifact digests against Job 1 outputs, signs Ed25519 v2 manifests, runs strict 6-asset gate,
+  # and publishes an immutable GitHub Release.
+  sign-and-publish:
+    needs: prepare-and-build
+    if: needs.prepare-and-build.outputs.release_exists == 'false'
+    runs-on: macos-15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository (clean workspace)
+        uses: actions/checkout@v4
+
+      - name: Download built DMGs from build job
+        uses: actions/download-artifact@v4
+        with:
+          name: oclix-unsigned-dmgs-${{ needs.prepare-and-build.outputs.version }}
+          path: dist
+
+      - name: Verify downloaded artifacts match build job digests
+        env:
+          VER: ${{ needs.prepare-and-build.outputs.version }}
+          EXPECTED_ARM: ${{ needs.prepare-and-build.outputs.arm_sha256 }}
+          EXPECTED_UNI: ${{ needs.prepare-and-build.outputs.uni_sha256 }}
+        run: |
+          ACTUAL_ARM="$(shasum -a 256 "dist/Oclix-${VER}-arm64.dmg" | awk '{print $1}')"
+          ACTUAL_UNI="$(shasum -a 256 "dist/Oclix-${VER}-universal.dmg" | awk '{print $1}')"
+          if [[ "$ACTUAL_ARM" != "$EXPECTED_ARM" || "$ACTUAL_UNI" != "$EXPECTED_UNI" ]]; then
+            echo "Downloaded artifact digest mismatch between build and signing jobs!" >&2
+            exit 1
+          fi
+
+      - name: Sign final DMGs with Ed25519 publisher key (isolated signing job)
+        env:
+          OCLIX_UPDATE_ED25519_KEY_B64: ${{ secrets.OCLIX_UPDATE_ED25519_KEY_B64 }}
+          VER: ${{ needs.prepare-and-build.outputs.version }}
+        run: |
+          if [[ -z "${OCLIX_UPDATE_ED25519_KEY_B64:-}" ]]; then
+            echo "OCLIX_UPDATE_ED25519_KEY_B64 secret is required to publish signed auto-update releases from CI." >&2
+            exit 1
+          fi
+          swift scripts/sign_release_asset.swift "dist/Oclix-${VER}-arm64.dmg" "$VER"
+          swift scripts/sign_release_asset.swift "dist/Oclix-${VER}-universal.dmg" "$VER"
+
+      - name: Strict 6-asset release gate (SHA-256, Ed25519 v2, DMG slices, codesign & Cask)
+        env:
+          VER: ${{ needs.prepare-and-build.outputs.version }}
+        run: bash scripts/verify_cask_alignment.sh "$VER" dist
+
+      - name: Publish immutable GitHub Release (all 6 verified assets)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare-and-build.outputs.tag }}
+          VER: ${{ needs.prepare-and-build.outputs.version }}
+        run: |
+          gh release create "$TAG" \
+            "dist/Oclix-${VER}-arm64.dmg" \
+            "dist/Oclix-${VER}-arm64.dmg.sha256" \
+            "dist/Oclix-${VER}-arm64.dmg.sig" \
+            "dist/Oclix-${VER}-universal.dmg" \
+            "dist/Oclix-${VER}-universal.dmg.sha256" \
+            "dist/Oclix-${VER}-universal.dmg.sig" \
+            --title "Oclix ${TAG}" \
+            --generate-notes

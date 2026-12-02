@@ -25,9 +25,10 @@ public struct PermissionSnapshot: Sendable {
 @MainActor
 public final class PermissionManager: ObservableObject {
     public static let shared = PermissionManager()
-    nonisolated public static let finderExtensionBundleID = "io.github.6667084.oclix.FinderSync"
+    nonisolated public static let finderExtensionBundleID = OclixIPC.finderExtensionBundleIdentifier
 
     @Published public var snapshot = PermissionSnapshot()
+    @Published public var lastFinderExtensionError: String?
 
     private init() {}
 
@@ -64,31 +65,65 @@ public final class PermissionManager: ObservableObject {
         openSettingsURL("x-apple.systempreferences:com.apple.Localization-Settings.extension")
     }
 
-    public func attemptEnableFinderExtension() async {
-        await Task.detached {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/pluginkit")
-            proc.arguments = ["-e", "use", "-i", PermissionManager.finderExtensionBundleID]
-            try? proc.run()
-            proc.waitUntilExit()
+    @discardableResult
+    public func attemptEnableFinderExtension() async -> (succeeded: Bool, error: String?) {
+        let appexPath = Bundle.main.builtInPlugInsURL?
+            .appendingPathComponent("OclixFinderSync.appex").path
+
+        let result: (Bool, String?) = await Task.detached {
+            var errors: [String] = []
+            if let path = appexPath, FileManager.default.fileExists(atPath: path) {
+                do {
+                    let addRes = try ProcessRunner.run(
+                        executablePath: "/usr/bin/pluginkit",
+                        arguments: ["-a", path],
+                        timeoutSeconds: 10
+                    )
+                    if addRes.terminationStatus != 0 {
+                        errors.append(addRes.stderrString.isEmpty ? "pluginkit -a failed (\(addRes.terminationStatus))" : addRes.stderrString)
+                    }
+                } catch {
+                    errors.append(error.localizedDescription)
+                }
+            }
+
+            do {
+                let enableRes = try ProcessRunner.run(
+                    executablePath: "/usr/bin/pluginkit",
+                    arguments: ["-e", "use", "-i", PermissionManager.finderExtensionBundleID],
+                    timeoutSeconds: 10
+                )
+                if enableRes.terminationStatus != 0 {
+                    errors.append(enableRes.stderrString.isEmpty ? "pluginkit -e failed (\(enableRes.terminationStatus))" : enableRes.stderrString)
+                }
+            } catch {
+                errors.append(error.localizedDescription)
+            }
+
+            return (errors.isEmpty, errors.isEmpty ? nil : errors.joined(separator: "; "))
         }.value
+
         await refreshAll()
+        let finalOK = result.0 && snapshot.finderExtensionEnabled
+        lastFinderExtensionError = finalOK ? nil : (result.1 ?? "FinderSync extension was not enabled by macOS.")
+        return (finalOK, lastFinderExtensionError)
     }
 
-    private func checkFinderExtensionEnabled() async -> Bool {
+    public func checkFinderExtensionEnabled() async -> Bool {
         await Task.detached {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/pluginkit")
-            proc.arguments = ["-m", "-v", "-i", PermissionManager.finderExtensionBundleID]
-            let pipe = Pipe()
-            proc.standardOutput = pipe
-            proc.standardError = Pipe()
             do {
-                try proc.run()
-                proc.waitUntilExit()
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                let output = String(data: data, encoding: .utf8) ?? ""
-                return output.contains("+\t") || output.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("+")
+                let res = try ProcessRunner.run(
+                    executablePath: "/usr/bin/pluginkit",
+                    arguments: ["-m", "-v", "-i", PermissionManager.finderExtensionBundleID],
+                    timeoutSeconds: 10
+                )
+                guard res.terminationStatus == 0 else { return false }
+                return res.stdoutString
+                    .components(separatedBy: .newlines)
+                    .contains { line in
+                        let trimmed = line.trimmingCharacters(in: .whitespaces)
+                        return trimmed.hasPrefix("+") && trimmed.contains(PermissionManager.finderExtensionBundleID)
+                    }
             } catch {
                 return false
             }

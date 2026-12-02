@@ -263,10 +263,7 @@ public enum PresetCatalog {
         .init(id: "tpl-json", nameZh: "JSON 文件 (.json)", nameEn: "JSON File (.json)", fileExtension: "json", defaultContent: "{\n  \n}\n"),
         .init(id: "tpl-docx", nameZh: "Word 文档 (.docx)", nameEn: "Word Document (.docx)", fileExtension: "docx", builtInResourceName: "blank.docx"),
         .init(id: "tpl-xlsx", nameZh: "Excel 表格 (.xlsx)", nameEn: "Excel Spreadsheet (.xlsx)", fileExtension: "xlsx", builtInResourceName: "blank.xlsx"),
-        .init(id: "tpl-pptx", nameZh: "PowerPoint 演示文稿 (.pptx)", nameEn: "PowerPoint Presentation (.pptx)", fileExtension: "pptx", builtInResourceName: "blank.pptx"),
-        .init(id: "tpl-pages", nameZh: "Pages 文稿 (.pages)", nameEn: "Pages Document (.pages)", fileExtension: "pages", builtInResourceName: "blank.pages", isEnabled: false),
-        .init(id: "tpl-numbers", nameZh: "Numbers 表格 (.numbers)", nameEn: "Numbers Spreadsheet (.numbers)", fileExtension: "numbers", builtInResourceName: "blank.numbers", isEnabled: false),
-        .init(id: "tpl-key", nameZh: "Keynote 讲演 (.key)", nameEn: "Keynote Presentation (.key)", fileExtension: "key", builtInResourceName: "blank.key", isEnabled: false)
+        .init(id: "tpl-pptx", nameZh: "PowerPoint 演示文稿 (.pptx)", nameEn: "PowerPoint Presentation (.pptx)", fileExtension: "pptx", builtInResourceName: "blank.pptx")
     ]
 
     public static var defaultQuickFolders: [QuickFolderItem] {
@@ -289,8 +286,8 @@ public enum PresetCatalog {
         ),
         .init(
             id: "sh-http-server",
-            name: "启动本地静态预览 / Serve Folder (HTTP 8000)",
-            script: "cd \"$OCLIX_DIR\" && python3 -m http.server 8000",
+            name: "启动本地静态预览 / Serve Folder (127.0.0.1:8000)",
+            script: "/usr/bin/python3 -I -m http.server 8000 --bind 127.0.0.1 --directory \"$OCLIX_DIR\"",
             runInTerminal: true,
             placement: .submenu,
             isEnabled: false

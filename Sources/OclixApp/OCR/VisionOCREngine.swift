@@ -29,7 +29,8 @@ public final class VisionOCREngine: OCREngine, @unchecked Sendable {
 
     public func recognize(image: CGImage, settings: OCRSettings) async throws -> OCROutput {
         try await Task.detached(priority: .userInitiated) {
-            try Self.performRecognition(image: image, settings: settings)
+            try Task.checkCancellation()
+            return try Self.performRecognition(image: image, settings: settings)
         }.value
     }
 
@@ -45,17 +46,23 @@ public final class VisionOCREngine: OCREngine, @unchecked Sendable {
         return try await recognize(image: cgImage, settings: settings)
     }
 
-    public func recognizePDF(at url: URL, settings: OCRSettings, maxPages: Int = 12) async throws -> OCROutput {
+    /// Recognizes all pages of a PDF document (supports cooperative task cancellation; never silently truncates).
+    public func recognizePDF(at url: URL, settings: OCRSettings) async throws -> OCROutput {
         guard let document = PDFDocument(url: url) else {
             throw OCREngineError.unreadableFile(url.path)
         }
-        let pageCount = min(document.pageCount, maxPages)
+        let pageCount = document.pageCount
         var pageTexts: [String] = []
         var allLines: [OCRObservationLine] = []
         var allBarcodes: [OCRBarcodeResult] = []
+        var skippedPages = 0
 
         for idx in 0..<pageCount {
-            guard let page = document.page(at: idx) else { continue }
+            try Task.checkCancellation()
+            guard let page = document.page(at: idx) else {
+                skippedPages += 1
+                continue
+            }
             let bounds = page.bounds(for: .mediaBox)
             let renderScale: CGFloat = 2.0
             let targetSize = CGSize(
@@ -64,12 +71,20 @@ public final class VisionOCREngine: OCREngine, @unchecked Sendable {
             )
             let thumbnail = page.thumbnail(of: targetSize, for: .mediaBox)
             if let cg = thumbnail.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-                let pageOutput = try await recognize(image: cg, settings: settings)
-                if !pageOutput.rawText.isEmpty {
-                    pageTexts.append(pageOutput.rawText)
+                do {
+                    let pageOutput = try await recognize(image: cg, settings: settings)
+                    if !pageOutput.rawText.isEmpty {
+                        pageTexts.append(pageOutput.rawText)
+                    }
+                    allLines.append(contentsOf: pageOutput.lines)
+                    allBarcodes.append(contentsOf: pageOutput.barcodes)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    skippedPages += 1
                 }
-                allLines.append(contentsOf: pageOutput.lines)
-                allBarcodes.append(contentsOf: pageOutput.barcodes)
+            } else {
+                skippedPages += 1
             }
         }
 
@@ -84,7 +99,8 @@ public final class VisionOCREngine: OCREngine, @unchecked Sendable {
             formattedText: formatted,
             lines: allLines,
             barcodes: allBarcodes,
-            engineName: displayName
+            engineName: displayName,
+            skippedPagesCount: skippedPages
         )
     }
 
@@ -95,6 +111,7 @@ public final class VisionOCREngine: OCREngine, @unchecked Sendable {
         preferredLanguages: [String]
     ) async throws -> HoverTextHit? {
         try await Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
             let request = VNRecognizeTextRequest()
             request.recognitionLevel = .accurate
             request.usesLanguageCorrection = true
@@ -110,7 +127,6 @@ public final class VisionOCREngine: OCREngine, @unchecked Sendable {
                 return nil
             }
 
-            // Find observation containing or closest to cursor
             var bestObservation: VNRecognizedTextObservation?
             var bestDistance = CGFloat.greatestFiniteMagnitude
 
@@ -125,26 +141,27 @@ public final class VisionOCREngine: OCREngine, @unchecked Sendable {
                 }
             }
 
-            // Ignore hits far away from the pointer
             guard let matched = bestObservation, bestDistance < 0.12,
                   let topCandidate = matched.topCandidates(1).first else {
                 return nil
             }
 
-            let sentence = topCandidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Always enumerate ranges against the EXACT original `topCandidate.string` so String.Index values
+            // passed to `topCandidate.boundingBox(for:)` can never mismatch or trap out-of-bounds.
+            let fullString = topCandidate.string
+            let sentence = fullString.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !sentence.isEmpty else { return nil }
 
-            // Refine to the exact word under cursor using Vision character-range bounding boxes
             var bestWord = sentence
             var bestWordBox = matched.boundingBox
             var bestWordDist = CGFloat.greatestFiniteMagnitude
 
-            sentence.enumerateSubstrings(in: sentence.startIndex..<sentence.endIndex, options: .byWords) { sub, range, _, _ in
+            fullString.enumerateSubstrings(in: fullString.startIndex..<fullString.endIndex, options: .byWords) { sub, range, _, _ in
                 guard let sub = sub?.trimmingCharacters(in: .whitespacesAndNewlines), !sub.isEmpty else { return }
                 if let rectObs = try? topCandidate.boundingBox(for: range) {
                     let b = rectObs.boundingBox
                     let dx = max(b.minX - normalizedCursor.x, 0, normalizedCursor.x - b.maxX)
-                    let dy = max(b.minY - normalizedCursor.y, 0, normalizedCursor.y - b.maxY)
+                    let dy = max(b.minY - normalizedCursor.y, 0, normalizedCursor.y - Self.boxYClamp(b.maxY))
                     let d = hypot(dx, dy)
                     if d < bestWordDist {
                         bestWordDist = d
@@ -156,6 +173,10 @@ public final class VisionOCREngine: OCREngine, @unchecked Sendable {
 
             return HoverTextHit(word: bestWord, sentence: sentence, boundingBox: bestWordBox)
         }.value
+    }
+
+    private static func boxYClamp(_ y: CGFloat) -> CGFloat {
+        min(1, max(0, y))
     }
 
     private static func performRecognition(image: CGImage, settings: OCRSettings) throws -> OCROutput {
@@ -179,13 +200,17 @@ public final class VisionOCREngine: OCREngine, @unchecked Sendable {
         let handler = VNImageRequestHandler(cgImage: image, options: [:])
         try handler.perform(requests)
 
-        // Sort top-to-bottom, then left-to-right
-        let sortedObservations = (textRequest.results ?? []).sorted { a, b in
-            if abs(a.boundingBox.midY - b.boundingBox.midY) > 0.015 {
-                return a.boundingBox.midY > b.boundingBox.midY
-            }
-            return a.boundingBox.minX < b.boundingBox.minX
+        // Strict transitive row-clustered sorting (eliminates TimSort crashes and dense-text inversions)
+        let boxItems: [OCRBoxItem<VNRecognizedTextObservation>] = (textRequest.results ?? []).map { obs in
+            OCRBoxItem(
+                minX: Double(obs.boundingBox.minX),
+                maxX: Double(obs.boundingBox.maxX),
+                minY: Double(obs.boundingBox.minY),
+                maxY: Double(obs.boundingBox.maxY),
+                payload: obs
+            )
         }
+        let sortedObservations = OCRObservationSorter.sort(boxItems).map(\.payload)
 
         var lines: [OCRObservationLine] = []
         for obs in sortedObservations {
@@ -203,8 +228,11 @@ public final class VisionOCREngine: OCREngine, @unchecked Sendable {
 
         var barcodes: [OCRBarcodeResult] = []
         if settings.detectBarcodesAndQR, let barcodeObs = barcodeRequest.results {
+            var seenPayloads = Set<String>()
             for b in barcodeObs {
-                if let payload = b.payloadStringValue, !payload.isEmpty {
+                if let payload = b.payloadStringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !payload.isEmpty,
+                   seenPayloads.insert(payload).inserted {
                     barcodes.append(OCRBarcodeResult(payload: payload, symbology: b.symbology.rawValue))
                 }
             }
@@ -212,7 +240,14 @@ public final class VisionOCREngine: OCREngine, @unchecked Sendable {
 
         let rawText: String
         if !lines.isEmpty {
-            rawText = lines.map(\.text).joined(separator: "\n")
+            let lineText = lines.map(\.text).joined(separator: "\n")
+            // Append distinct barcode payloads not already present in recognized text so users never miss QR content
+            let missingBarcodes = barcodes.map(\.payload).filter { !lineText.contains($0) }
+            if missingBarcodes.isEmpty {
+                rawText = lineText
+            } else {
+                rawText = lineText + "\n\n" + missingBarcodes.joined(separator: "\n")
+            }
         } else if !barcodes.isEmpty {
             rawText = barcodes.map(\.payload).joined(separator: "\n")
         } else {

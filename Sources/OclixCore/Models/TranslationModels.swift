@@ -53,28 +53,79 @@ public struct SupportedLanguageOption: Identifiable, Hashable, Sendable {
     ]
 }
 
+/// Online translation endpoint configuration.
+/// API keys are NEVER encoded into `settings.json` or JSON backups; they live in macOS Keychain
+/// bound strictly to the validated endpoint origin (`KeychainSecretStore`).
 public struct OnlineTranslationConfig: Codable, Equatable, Sendable {
     public var openAIEndpoint: String
     public var openAIModel: String
-    public var openAIKey: String
     public var openAISystemPrompt: String
-    public var deepLKey: String
     public var deepLUseFreeAPI: Bool
+
+    /// Transient migration-only holders populated if decoding an older v1.0.0 settings file.
+    /// Never written back by `encode(to:)`.
+    public var legacyMigratedOpenAIKey: String?
+    public var legacyMigratedDeepLKey: String?
 
     public init(
         openAIEndpoint: String = "https://api.openai.com/v1/chat/completions",
         openAIModel: String = "gpt-4o-mini",
-        openAIKey: String = "",
         openAISystemPrompt: String = "You are a concise, accurate translator. Return only the translated text without commentary.",
-        deepLKey: String = "",
         deepLUseFreeAPI: Bool = true
     ) {
         self.openAIEndpoint = openAIEndpoint
         self.openAIModel = openAIModel
-        self.openAIKey = openAIKey
         self.openAISystemPrompt = openAISystemPrompt
-        self.deepLKey = deepLKey
         self.deepLUseFreeAPI = deepLUseFreeAPI
+        self.legacyMigratedOpenAIKey = nil
+        self.legacyMigratedDeepLKey = nil
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case openAIEndpoint
+        case openAIModel
+        case openAISystemPrompt
+        case deepLUseFreeAPI
+        // Legacy v1.0.0 read-only keys for migration to Keychain
+        case openAIKey
+        case deepLKey
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        openAIEndpoint = try c.decodeIfPresent(String.self, forKey: .openAIEndpoint)
+            ?? "https://api.openai.com/v1/chat/completions"
+        openAIModel = try c.decodeIfPresent(String.self, forKey: .openAIModel) ?? "gpt-4o-mini"
+        openAISystemPrompt = try c.decodeIfPresent(String.self, forKey: .openAISystemPrompt)
+            ?? "You are a concise, accurate translator. Return only the translated text without commentary."
+        deepLUseFreeAPI = try c.decodeIfPresent(Bool.self, forKey: .deepLUseFreeAPI) ?? true
+
+        let oldOpenAI = try c.decodeIfPresent(String.self, forKey: .openAIKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let oldDeepL = try c.decodeIfPresent(String.self, forKey: .deepLKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        legacyMigratedOpenAIKey = (oldOpenAI?.isEmpty == false) ? oldOpenAI : nil
+        legacyMigratedDeepLKey = (oldDeepL?.isEmpty == false) ? oldDeepL : nil
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(openAIEndpoint, forKey: .openAIEndpoint)
+        try c.encode(openAIModel, forKey: .openAIModel)
+        try c.encode(openAISystemPrompt, forKey: .openAISystemPrompt)
+        try c.encode(deepLUseFreeAPI, forKey: .deepLUseFreeAPI)
+        // Deliberately NEVER encode openAIKey or deepLKey into JSON files.
+    }
+
+    /// Reads the origin-bound OpenAI API key from macOS Keychain for the current `openAIEndpoint`.
+    public func currentOpenAIKey() -> String {
+        guard let account = KeychainSecretStore.openAIAccount(forEndpoint: openAIEndpoint) else {
+            return ""
+        }
+        return KeychainSecretStore.loadSecret(account: account)
+    }
+
+    /// Reads the DeepL API key from macOS Keychain for the current Free/Pro mode.
+    public func currentDeepLKey() -> String {
+        KeychainSecretStore.loadSecret(account: KeychainSecretStore.deepLAccount(useFreeAPI: deepLUseFreeAPI))
     }
 }
 
@@ -124,6 +175,8 @@ public struct TranslationResult: Codable, Identifiable, Equatable, Sendable {
     public var dictionaryEntry: DictionaryEntry?
     public var isSingleWord: Bool
     public var needsLanguagePackDownload: Bool
+    public var isError: Bool
+    public var errorMessage: String?
     public var timestamp: Date
 
     public init(
@@ -136,6 +189,8 @@ public struct TranslationResult: Codable, Identifiable, Equatable, Sendable {
         dictionaryEntry: DictionaryEntry? = nil,
         isSingleWord: Bool = false,
         needsLanguagePackDownload: Bool = false,
+        isError: Bool = false,
+        errorMessage: String? = nil,
         timestamp: Date = Date()
     ) {
         self.id = id
@@ -147,6 +202,13 @@ public struct TranslationResult: Codable, Identifiable, Equatable, Sendable {
         self.dictionaryEntry = dictionaryEntry
         self.isSingleWord = isSingleWord
         self.needsLanguagePackDownload = needsLanguagePackDownload
+        self.isError = isError
+        self.errorMessage = errorMessage
         self.timestamp = timestamp
+    }
+
+    /// True when the result holds a real translation (or valid dictionary fallback) safe to store in history/vocab.
+    public var isPersistableResult: Bool {
+        !isError && !translatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 }

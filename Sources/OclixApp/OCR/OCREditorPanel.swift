@@ -13,13 +13,15 @@ public final class OCREditorPanelController {
         output: OCROutput,
         initialMode: TextFormattingMode,
         normalizeCJKSpacing: Bool,
+        promptOpenQRLinks: Bool,
+        enableTranslate: Bool,
         language: AppLanguage,
         onTranslate: @escaping (String) -> Void
     ) {
         panel?.orderOut(nil)
 
-        let width: CGFloat = 520
-        let height: CGFloat = 340
+        let width: CGFloat = 540
+        let height: CGFloat = 360
         let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let origin = CGPoint(x: visible.midX - width / 2, y: visible.midY - height / 2)
@@ -35,12 +37,14 @@ public final class OCREditorPanelController {
         p.isFloatingPanel = true
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
+        let detectedURLs: [URL] = promptOpenQRLinks ? output.allURLs : []
         let view = OCREditorView(
             rawText: output.rawText,
             initialFormatted: output.formattedText,
             initialMode: initialMode,
             normalizeCJKSpacing: normalizeCJKSpacing,
-            primaryURL: output.primaryURL,
+            detectedURLs: detectedURLs,
+            enableTranslate: enableTranslate,
             language: language,
             onTranslate: { text in
                 onTranslate(text)
@@ -59,13 +63,15 @@ public final class OCREditorPanelController {
 private struct OCREditorView: View {
     let rawText: String
     let normalizeCJKSpacing: Bool
-    let primaryURL: URL?
+    let detectedURLs: [URL]
+    let enableTranslate: Bool
     let language: AppLanguage
     let onTranslate: (String) -> Void
     let onClose: () -> Void
 
     @State private var text: String
     @State private var formattingMode: TextFormattingMode
+    @State private var lastAutoFormattedText: String
     @State private var copiedFlag = false
 
     init(
@@ -73,18 +79,21 @@ private struct OCREditorView: View {
         initialFormatted: String,
         initialMode: TextFormattingMode,
         normalizeCJKSpacing: Bool,
-        primaryURL: URL?,
+        detectedURLs: [URL],
+        enableTranslate: Bool,
         language: AppLanguage,
         onTranslate: @escaping (String) -> Void,
         onClose: @escaping () -> Void
     ) {
         self.rawText = rawText
         self.normalizeCJKSpacing = normalizeCJKSpacing
-        self.primaryURL = primaryURL
+        self.detectedURLs = detectedURLs
+        self.enableTranslate = enableTranslate
         self.language = language
         self.onTranslate = onTranslate
         self.onClose = onClose
         _text = State(initialValue: initialFormatted)
+        _lastAutoFormattedText = State(initialValue: initialFormatted)
         _formattingMode = State(initialValue: initialMode)
     }
 
@@ -99,7 +108,14 @@ private struct OCREditorView: View {
                 .labelsHidden()
                 .pickerStyle(.segmented)
                 .onChange(of: formattingMode) { _, newValue in
-                    text = TextFormatting.format(rawText, mode: newValue, normalizeCJKSpacing: normalizeCJKSpacing)
+                    // Preserve user manual edits: if edited, reformat the edited text rather than overwriting with rawText
+                    let source = (text == lastAutoFormattedText) ? rawText : text
+                    let reformatted = TextFormatting.format(source, mode: newValue, normalizeCJKSpacing: normalizeCJKSpacing)
+                    text = reformatted
+                    if source == rawText {
+                        lastAutoFormattedText = reformatted
+                    }
+                    copiedFlag = false
                 }
             }
 
@@ -109,19 +125,37 @@ private struct OCREditorView: View {
                 .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.12)))
 
+            if !detectedURLs.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(detectedURLs, id: \.absoluteString) { url in
+                        HStack(spacing: 8) {
+                            Image(systemName: "qrcode")
+                                .foregroundStyle(.blue)
+                            Text(url.absoluteString)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .lineLimit(2)
+                                .help(url.absoluteString)
+                            Spacer()
+                            Button {
+                                NSWorkspace.shared.open(url)
+                            } label: {
+                                Label(L10n.tr("ocr.open_url", language: language), systemImage: "safari")
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7))
+            }
+
             HStack {
-                Text("\(text.count) chars")
+                Text(L10n.tr("ocr.char_count", language: language, text.count))
                     .font(.caption)
                     .foregroundStyle(.secondary)
-
-                if let url = primaryURL {
-                    Button {
-                        NSWorkspace.shared.open(url)
-                    } label: {
-                        Label(L10n.tr("ocr.open_url", language: language), systemImage: "safari")
-                    }
-                    .controlSize(.small)
-                }
 
                 Spacer()
 
@@ -138,15 +172,17 @@ private struct OCREditorView: View {
                 }
                 .buttonStyle(.bordered)
 
-                Button {
-                    onTranslate(text)
-                } label: {
-                    Label(L10n.tr("ocr.send_translate", language: language), systemImage: "translate")
+                if enableTranslate {
+                    Button {
+                        onTranslate(text)
+                    } label: {
+                        Label(L10n.tr("ocr.send_translate", language: language), systemImage: "translate")
+                    }
+                    .buttonStyle(.borderedProminent)
                 }
-                .buttonStyle(.borderedProminent)
             }
         }
         .padding(14)
-        .frame(minWidth: 460, minHeight: 280)
+        .frame(minWidth: 480, minHeight: 300)
     }
 }

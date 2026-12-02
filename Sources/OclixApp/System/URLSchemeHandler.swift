@@ -1,6 +1,6 @@
 import Foundation
 
-public enum OclixURLCommand: Sendable {
+public enum OclixURLCommand: Sendable, Equatable {
     case captureOCR
     case captureTranslate
     case unifiedCapture
@@ -11,6 +11,18 @@ public enum OclixURLCommand: Sendable {
     case openSettings
     case openHistory
     case openPermissions
+    case checkUpdate
+
+    /// Commands that silently read clipboard/selection, mutate settings, or send text to translation engines
+    /// without interactive user screen selection.
+    public var isSensitiveExternalAction: Bool {
+        switch self {
+        case .clipboardOCR, .selectionTranslate, .translateText, .toggleHover:
+            return true
+        case .captureOCR, .captureTranslate, .unifiedCapture, .openSettings, .openHistory, .openPermissions, .checkUpdate:
+            return false
+        }
+    }
 }
 
 public enum URLSchemeHandler {
@@ -43,6 +55,8 @@ public enum URLSchemeHandler {
             return .openHistory
         case "permissions", "doctor":
             return .openPermissions
+        case "update", "check-update":
+            return .checkUpdate
         default:
             return nil
         }

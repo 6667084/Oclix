@@ -50,22 +50,55 @@ public enum DictionaryParser {
         )
     }
 
+    /// Extracts phonetic transcription strictly from the headword header region (first line / leading 120 chars),
+    /// rejecting body-text slashes such as `and/or` or `km/h`.
     public static func extractPhonetic(from text: String) -> String? {
-        // Matches /ˈæpəl/ or |ˈæpəl| or [ˈæpəl]
+        let firstLine = text.components(separatedBy: CharacterSet.newlines).first ?? text
+        let headerRegion = String(firstLine.prefix(120))
+
         let patterns = [
-            #"/[^/\n]{1,42}/"#,
-            #"\|[^\|\n]{1,42}\|"#,
-            #"\[[^\]]{1,42}\]"#
+            #"(?:^|[\s,(])(/[^\s/\n][^/\n]{0,40}/)"#,
+            #"(?:^|[\s,(])(\|[^\|\n]{1,42}\|)"#,
+            #"(?:^|[\s,(])(\[[^\]\n]{1,42}\])"#
         ]
         for pattern in patterns {
-            if let range = text.range(of: pattern, options: .regularExpression) {
-                let candidate = String(text[range]).trimmingCharacters(in: .whitespaces)
-                if candidate.count >= 3 && !candidate.contains("http") {
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+            let ns = headerRegion as NSString
+            let matches = regex.matches(in: headerRegion, range: NSRange(location: 0, length: ns.length))
+            for match in matches where match.numberOfRanges > 1 {
+                let candidate = ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespaces)
+                if isPlausiblePhonetic(candidate) {
                     return candidate
                 }
             }
         }
         return nil
+    }
+
+    private static func isPlausiblePhonetic(_ candidate: String) -> Bool {
+        guard candidate.count >= 3, !candidate.contains("http") else { return false }
+        let inner = candidate.dropFirst().dropLast()
+        guard !inner.isEmpty else { return false }
+        // Must not be purely digits or contain sentence punctuation
+        if inner.allSatisfy({ $0.isNumber || $0 == "." || $0 == "-" }) { return false }
+        if inner.contains("=") || inner.contains(":") { return false }
+
+        // If delimited by '/', require IPA/stress markers or non-ASCII phonetic characters when short
+        // so ordinary prose like "and/or" is never mistaken for pronunciation.
+        if candidate.hasPrefix("/") && candidate.hasSuffix("/") {
+            let hasIPA = inner.unicodeScalars.contains { scalar in
+                let v = scalar.value
+                return (0x0250...0x02AF).contains(v) // IPA Extensions
+                    || (0x02B0...0x02FF).contains(v) // Spacing Modifier Letters (ˈ ˌ ː)
+                    || (0x00E0...0x024F).contains(v) // Latin Extended (æ ð ŋ etc.)
+                    || v == 0x03B8 // θ
+                    || v == 0x014B // ŋ
+            }
+            if hasIPA { return true }
+            // Allow ASCII phonetic transcriptions only if single-token without spaces (e.g. /test/)
+            return !inner.contains(" ") && inner.allSatisfy { $0.isLetter || $0 == "'" || $0 == "-" }
+        }
+        return true
     }
 
     private static func extractSenses(from text: String, word: String) -> [WordSense] {
@@ -75,12 +108,14 @@ public enum DictionaryParser {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
 
-        // Split long single-line Apple Dictionary payloads around POS tokens
+        // Process ALL lines (never drop the 2nd line when lines.count == 2), splitting any long line by POS tokens.
         var segments: [String] = []
-        if lines.count <= 2, let joined = lines.first, joined.count > 80 {
-            segments = splitByPOSMarkers(joined)
-        } else {
-            segments = lines
+        for line in lines {
+            if line.count > 80 {
+                segments.append(contentsOf: splitByPOSMarkers(line))
+            } else {
+                segments.append(line)
+            }
         }
 
         var currentPOS = ""
@@ -99,7 +134,6 @@ public enum DictionaryParser {
             let lowerSeg = seg.lowercased()
             let lowerWord = word.lowercased()
             if lowerSeg == lowerWord { continue }
-            // Skip headword + phonetic header lines (e.g., "ephemeral |ɪˈfɛmərəl|")
             if lowerSeg.hasPrefix(lowerWord) {
                 let tail = seg.dropFirst(word.count).trimmingCharacters(in: .whitespaces)
                 if tail.isEmpty || tail.hasPrefix("/") || tail.hasPrefix("|") || tail.hasPrefix("[") {
@@ -123,7 +157,7 @@ public enum DictionaryParser {
     }
 
     private static func splitByPOSMarkers(_ text: String) -> [String] {
-        let pattern = #"(?=\b(?:noun|verb|adjective|adverb|preposition|conjunction|pronoun|exclamation|vt\.|vi\.|n\.|v\.|adj\.|adv\.|prep\.|conj\.)\b)"#
+        let pattern = #"(?=(?:\b(?:noun|verb|adjective|adverb|preposition|conjunction|pronoun|exclamation|interjection|determiner)\b|\b(?:vt|vi|n|v|adj|adv|prep|conj|pron)\.(?=\s|$)))"#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
             return [text]
         }

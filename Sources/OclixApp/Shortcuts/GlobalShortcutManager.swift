@@ -4,50 +4,117 @@ import Foundation
 import OclixCore
 
 @MainActor
-public final class GlobalShortcutManager {
+public final class GlobalShortcutManager: ObservableObject {
     public static let shared = GlobalShortcutManager()
 
+    private static let hotKeySignature = OSType(0x4F434C58) // 'OCLX'
+
+    private struct ActiveRegistration {
+        let id: UInt32
+        let combo: KeyCombo
+        let ref: EventHotKeyRef
+    }
+
     private var eventHandlerRef: EventHandlerRef?
-    private var hotKeyRefs: [UInt32: EventHotKeyRef] = [:]
+    private var activeRegistrations: [ShortcutAction: ActiveRegistration] = [:]
     private var idToAction: [UInt32: ShortcutAction] = [:]
     private var nextID: UInt32 = 1
 
+    @Published public private(set) var registrationFailures: [ShortcutAction: OSStatus] = [:]
     public var onActionTriggered: ((ShortcutAction) -> Void)?
 
     private init() {
         installHandler()
     }
 
-    public func register(shortcuts: [ShortcutAction: KeyCombo]) {
-        unregisterAll()
-        let signature = OSType(0x4F434C58) // 'OCLX'
+    /// Differentially updates global Carbon hotkeys while preserving previously working registrations
+    /// when a newly edited shortcut conflicts or fails system registration.
+    @discardableResult
+    public func register(shortcuts: [ShortcutAction: KeyCombo]) -> [ShortcutAction: OSStatus] {
+        var failures: [ShortcutAction: OSStatus] = [:]
 
-        for (action, combo) in shortcuts {
-            let id = nextID
-            nextID += 1
-            var hotKeyRef: EventHotKeyRef?
-            let hotKeyID = EventHotKeyID(signature: signature, id: id)
-            let status = RegisterEventHotKey(
-                combo.keyCode,
-                combo.modifiers,
-                hotKeyID,
-                GetApplicationEventTarget(),
-                0,
-                &hotKeyRef
-            )
-            if status == noErr, let ref = hotKeyRef {
-                hotKeyRefs[id] = ref
-                idToAction[id] = action
+        // 1. Unregister actions removed from active map (e.g., disabled module)
+        for action in Array(activeRegistrations.keys) where shortcuts[action] == nil {
+            unregister(action: action)
+        }
+
+        // 2. Detect internal duplicates up front
+        let internalDups = ShortcutConflictDetector.internalConflicts(in: shortcuts)
+
+        // 3. Apply changes per-action: skip unchanged active combos; roll back if a modified combo fails registration
+        for action in ShortcutAction.allCases {
+            guard let desired = shortcuts[action] else { continue }
+
+            if let existing = activeRegistrations[action], existing.combo == desired {
+                if internalDups[action] != nil {
+                    failures[action] = OSStatus(eventHotKeyExistsErr)
+                }
+                continue
+            }
+
+            guard desired.isValidGlobalShortcut else {
+                failures[action] = OSStatus(paramErr)
+                continue
+            }
+
+            if internalDups[action] != nil {
+                failures[action] = OSStatus(eventHotKeyExistsErr)
+                continue
+            }
+
+            // Temporarily hold previous combo so we can restore it if the new combo is already claimed by another app
+            let previousCombo = activeRegistrations[action]?.combo
+            if previousCombo != nil {
+                unregister(action: action)
+            }
+
+            let status = registerSingle(action: action, combo: desired)
+            if status != noErr {
+                failures[action] = status
+                // Restore previous working registration if one existed
+                if let fallback = previousCombo {
+                    _ = registerSingle(action: action, combo: fallback)
+                }
             }
         }
+
+        registrationFailures = failures
+        return failures
     }
 
     public func unregisterAll() {
-        for (_, ref) in hotKeyRefs {
-            UnregisterEventHotKey(ref)
+        for (_, reg) in activeRegistrations {
+            UnregisterEventHotKey(reg.ref)
         }
-        hotKeyRefs.removeAll()
+        activeRegistrations.removeAll()
         idToAction.removeAll()
+        registrationFailures = [:]
+    }
+
+    private func unregister(action: ShortcutAction) {
+        guard let reg = activeRegistrations.removeValue(forKey: action) else { return }
+        idToAction.removeValue(forKey: reg.id)
+        UnregisterEventHotKey(reg.ref)
+    }
+
+    private func registerSingle(action: ShortcutAction, combo: KeyCombo) -> OSStatus {
+        let id = nextID
+        nextID += 1
+        var hotKeyRef: EventHotKeyRef?
+        let hotKeyID = EventHotKeyID(signature: Self.hotKeySignature, id: id)
+        let status = RegisterEventHotKey(
+            combo.keyCode,
+            combo.modifiers,
+            hotKeyID,
+            GetApplicationEventTarget(),
+            0,
+            &hotKeyRef
+        )
+        if status == noErr, let ref = hotKeyRef {
+            activeRegistrations[action] = ActiveRegistration(id: id, combo: combo, ref: ref)
+            idToAction[id] = action
+        }
+        return status
     }
 
     private func installHandler() {
@@ -70,7 +137,7 @@ public final class GlobalShortcutManager {
                     nil,
                     &hotKeyID
                 )
-                if status == noErr {
+                if status == noErr, hotKeyID.signature == GlobalShortcutManager.hotKeySignature {
                     let manager = Unmanaged<GlobalShortcutManager>.fromOpaque(userData).takeUnretainedValue()
                     let id = hotKeyID.id
                     Task { @MainActor in

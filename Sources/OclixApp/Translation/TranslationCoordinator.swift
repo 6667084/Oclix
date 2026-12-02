@@ -10,16 +10,16 @@ public final class TranslationCoordinator {
     public func resolveDirection(
         for text: String,
         settings: TranslationSettings
-    ) -> (source: String, target: String) {
+    ) -> (source: String, target: String, isExplicitSource: Bool) {
         switch settings.directionMode {
         case .fixedPair:
-            return (settings.fixedSourceLanguage, settings.fixedTargetLanguage)
+            return (settings.fixedSourceLanguage, settings.fixedTargetLanguage, true)
         case .autoChineseEnglish:
             let detected = DictionaryService.detectLanguageCode(for: text)
             if detected == "zh-Hans" || detected == "zh-Hant" {
-                return (detected, "en")
+                return (detected, "en", false)
             } else {
-                return (detected, "zh-Hans")
+                return (detected, "zh-Hans", false)
             }
         }
     }
@@ -30,7 +30,7 @@ public final class TranslationCoordinator {
         appLanguage: AppLanguage
     ) async -> TranslationResult {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let (sourceCode, targetCode) = resolveDirection(for: trimmed, settings: settings)
+        let (sourceCode, targetCode, isExplicitSource) = resolveDirection(for: trimmed, settings: settings)
         let isWord = TextFormatting.isLikelySingleWord(trimmed)
 
         let dictEntry: DictionaryEntry? = (isWord && settings.showDictionaryDefinitions)
@@ -39,6 +39,8 @@ public final class TranslationCoordinator {
 
         var translatedText = ""
         var needsDownload = false
+        var isError = false
+        var errorMessage: String? = nil
         var engineLabel = ""
 
         switch settings.engine {
@@ -53,16 +55,23 @@ public final class TranslationCoordinator {
             } catch let err as AppleTranslationError {
                 if case .languagePackNotInstalled = err {
                     needsDownload = true
-                    translatedText = dictEntry?.compactSummary.isEmpty == false
-                        ? (dictEntry?.compactSummary ?? "")
-                        : L10n.tr("trans.lang_pack_missing", language: appLanguage)
+                    if let summary = dictEntry?.compactSummary, !summary.isEmpty {
+                        translatedText = summary
+                    } else {
+                        isError = true
+                        errorMessage = L10n.tr("trans.lang_pack_missing", language: appLanguage)
+                    }
                 } else {
-                    translatedText = dictEntry?.compactSummary.isEmpty == false
-                        ? (dictEntry?.compactSummary ?? "")
-                        : err.localizedDescription
+                    if let summary = dictEntry?.compactSummary, !summary.isEmpty {
+                        translatedText = summary
+                    } else {
+                        isError = true
+                        errorMessage = err.localizedDescription
+                    }
                 }
             } catch {
-                translatedText = error.localizedDescription
+                isError = true
+                errorMessage = error.localizedDescription
             }
 
         case .openAICompatible, .deepL, .googleWeb:
@@ -72,15 +81,18 @@ public final class TranslationCoordinator {
                     text: trimmed,
                     sourceCode: sourceCode,
                     targetCode: targetCode,
+                    explicitSourceLanguage: isExplicitSource,
                     engine: settings.engine,
                     config: settings.onlineConfig
                 )
             } catch {
-                translatedText = "[\(engineLabel)] \(error.localizedDescription)"
+                isError = true
+                errorMessage = "[\(engineLabel)] \(error.localizedDescription)"
             }
         }
 
-        if isWord && settings.autoSpeakWords && !needsDownload {
+        // Only auto-pronounce when task was not cancelled and we have a clean non-error result
+        if !Task.isCancelled && isWord && settings.autoSpeakWords && !needsDownload && !isError {
             SpeechService.shared.speak(trimmed, languageCode: sourceCode, accent: settings.speechAccent)
         }
 
@@ -92,7 +104,9 @@ public final class TranslationCoordinator {
             engineUsed: engineLabel,
             dictionaryEntry: dictEntry,
             isSingleWord: isWord,
-            needsLanguagePackDownload: needsDownload
+            needsLanguagePackDownload: needsDownload,
+            isError: isError,
+            errorMessage: errorMessage
         )
     }
 }

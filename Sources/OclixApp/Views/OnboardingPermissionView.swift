@@ -4,6 +4,8 @@ import SwiftUI
 public struct OnboardingPermissionView: View {
     @ObservedObject public var coordinator: AppCoordinator
     @ObservedObject private var permissions = PermissionManager.shared
+    @State private var isPreparingPack = false
+    @State private var packFeedback: String?
 
     public init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
@@ -62,14 +64,14 @@ public struct OnboardingPermissionView: View {
                 // 3. FinderSync Extension
                 permissionCard(
                     title: L10n.tr("perm.finder_ext", language: lang),
-                    desc: L10n.tr("perm.finder_ext.desc", language: lang),
+                    desc: permissions.lastFinderExtensionError ?? L10n.tr("perm.finder_ext.desc", language: lang),
                     symbol: "cursorarrow.click.2",
                     granted: permissions.snapshot.finderExtensionEnabled,
                     statusLabel: L10n.tr(permissions.snapshot.finderExtensionEnabled ? "perm.status.granted" : "perm.status.missing", language: lang)
                 ) {
                     HStack(spacing: 8) {
                         Button(L10n.tr("perm.enable_finder_ext", language: lang)) {
-                            Task { await permissions.attemptEnableFinderExtension() }
+                            Task { _ = await permissions.attemptEnableFinderExtension() }
                         }
                         .buttonStyle(.bordered)
 
@@ -80,20 +82,48 @@ public struct OnboardingPermissionView: View {
                     }
                 }
 
-                // 4. macOS 15 Translation Language Pack
-                let packInstalled = permissions.snapshot.zhEnTranslationStatus == .installed
+                // 4. macOS 15 Translation Language Pack (accurately distinguishes installed / downloadable / unsupported)
+                let packStatus = permissions.snapshot.zhEnTranslationStatus
+                let packInstalled = packStatus == .installed
+                let packStatusKey: String = {
+                    switch packStatus {
+                    case .installed: return "perm.status.granted"
+                    case .downloadable: return "perm.status.downloadable"
+                    case .unsupported: return "perm.status.unsupported"
+                    }
+                }()
                 permissionCard(
                     title: L10n.tr("perm.lang_pack", language: lang),
-                    desc: L10n.tr("perm.lang_pack.desc", language: lang),
+                    desc: packFeedback ?? L10n.tr("perm.lang_pack.desc", language: lang),
                     symbol: "globe.badge.chevron.backward",
                     granted: packInstalled,
-                    statusLabel: L10n.tr(packInstalled ? "perm.status.granted" : "perm.status.downloadable", language: lang)
+                    statusLabel: L10n.tr(packStatusKey, language: lang)
                 ) {
                     HStack(spacing: 8) {
-                        Button(L10n.tr("trans.popup.download_lang_pack", language: lang)) {
-                            AppleTranslationBridge.shared.requestLanguagePackDownload(sourceCode: "en", targetCode: "zh-Hans")
+                        if packStatus == .downloadable {
+                            Button(L10n.tr("trans.popup.download_lang_pack", language: lang)) {
+                                isPreparingPack = true
+                                packFeedback = L10n.tr("trans.lang_pack_downloading", language: lang)
+                                Task {
+                                    let outcome = await AppleTranslationBridge.shared.prepareLanguagePack(
+                                        sourceCode: "en",
+                                        targetCode: "zh-Hans"
+                                    )
+                                    await permissions.refreshAll()
+                                    isPreparingPack = false
+                                    switch outcome {
+                                    case .ready:
+                                        packFeedback = L10n.tr("trans.lang_pack_ready", language: lang)
+                                    case .unsupported:
+                                        packFeedback = L10n.tr("perm.status.unsupported", language: lang)
+                                    case .failed(let msg):
+                                        packFeedback = L10n.tr("trans.lang_pack_failed", language: lang, msg)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(isPreparingPack)
                         }
-                        .buttonStyle(.borderedProminent)
 
                         Button(L10n.tr("perm.open_settings", language: lang)) {
                             permissions.openTranslationLanguageSettings()

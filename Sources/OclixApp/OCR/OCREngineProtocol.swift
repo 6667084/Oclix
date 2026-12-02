@@ -23,9 +23,10 @@ public struct OCRBarcodeResult: Sendable {
     public init(payload: String, symbology: String) {
         self.payload = payload
         self.symbology = symbology
+        // Restrict QR/barcode auto-open URLs strictly to safe standard schemes (never custom app schemes like oclix://)
         if let candidate = URL(string: payload.trimmingCharacters(in: .whitespacesAndNewlines)),
            let scheme = candidate.scheme?.lowercased(),
-           ["http", "https", "mailto", "tel", "oclix"].contains(scheme) {
+           ["http", "https", "mailto", "tel"].contains(scheme) {
             self.url = candidate
         } else {
             self.url = nil
@@ -39,33 +40,46 @@ public struct OCROutput: Sendable {
     public let lines: [OCRObservationLine]
     public let barcodes: [OCRBarcodeResult]
     public let engineName: String
+    public let skippedPagesCount: Int
 
     public init(
         rawText: String,
         formattedText: String,
         lines: [OCRObservationLine],
         barcodes: [OCRBarcodeResult],
-        engineName: String
+        engineName: String,
+        skippedPagesCount: Int = 0
     ) {
         self.rawText = rawText
         self.formattedText = formattedText
         self.lines = lines
         self.barcodes = barcodes
         self.engineName = engineName
+        self.skippedPagesCount = skippedPagesCount
+    }
+
+    public var allURLs: [URL] {
+        var result: [URL] = []
+        var seen = Set<String>()
+        for url in barcodes.compactMap(\.url) {
+            if seen.insert(url.absoluteString).inserted {
+                result.append(url)
+            }
+        }
+        if result.isEmpty {
+            let trimmed = formattedText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.contains(" "), !trimmed.contains("\n"),
+               let url = URL(string: trimmed),
+               let scheme = url.scheme?.lowercased(),
+               scheme == "http" || scheme == "https" {
+                result.append(url)
+            }
+        }
+        return result
     }
 
     public var primaryURL: URL? {
-        if let barcodeURL = barcodes.compactMap(\.url).first {
-            return barcodeURL
-        }
-        let trimmed = formattedText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.contains(" "), !trimmed.contains("\n"),
-           let url = URL(string: trimmed),
-           let scheme = url.scheme?.lowercased(),
-           scheme == "http" || scheme == "https" {
-            return url
-        }
-        return nil
+        allURLs.first
     }
 }
 

@@ -18,6 +18,9 @@ let package = Package(
             path: "Sources/OclixCore",
             swiftSettings: [
                 .swiftLanguageMode(.v6)
+            ],
+            linkerSettings: [
+                .linkedFramework("Security")
             ]
         ),
         .executableTarget(
@@ -39,7 +42,8 @@ let package = Package(
                 .linkedFramework("PDFKit"),
                 .linkedFramework("CoreServices"),
                 .linkedFramework("UniformTypeIdentifiers"),
-                .linkedFramework("ServiceManagement")
+                .linkedFramework("ServiceManagement"),
+                .linkedFramework("Security")
             ]
         ),
         .executableTarget(

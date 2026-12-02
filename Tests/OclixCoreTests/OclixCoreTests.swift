@@ -1,136 +1,756 @@
+import CryptoKit
+import Darwin
 import Foundation
 import Testing
 @testable import OclixCore
 
-@Suite("OclixCore Tests")
+@Suite("OclixCore Comprehensive Security & Quality Tests")
 struct OclixCoreTests {
+
     @Test("Bilingual localization has zero missing keys in zh-Hans and en")
     func localizationParity() {
         let missing = L10n.missingKeys
-        #expect(missing.missingInZh.isEmpty)
-        #expect(missing.missingInEn.isEmpty)
+        #expect(missing.missingInZh.isEmpty, "Missing zh-Hans keys: \(missing.missingInZh)")
+        #expect(missing.missingInEn.isEmpty, "Missing en keys: \(missing.missingInEn)")
+        #expect(L10n.allKeys.count >= 155)
         #expect(L10n.tr("app.name", language: .zhHans) == "Oclix")
-        #expect(L10n.tr("menu.capture_ocr", language: .zhHans) == "截图 OCR 识别")
-        #expect(L10n.tr("menu.capture_ocr", language: .en) == "Capture & OCR Text")
+        #expect(L10n.tr("app.name", language: .en) == "Oclix")
     }
 
-    @Test("Smart CJK/PDF paragraph joining removes hard breaks and spurious CJK spaces")
+    @Test("Smart CJK/PDF paragraph joining preserves Korean spaces and removes spurious CJ spaces")
     func smartParagraphFormatting() {
-        let raw = """
-        这是一段从 PDF 截取的
-        中 文 测试文本，包含了
-        英文 recog-
-        nition 换行。
+        let pdfSample = """
+        这是第一段被 PDF 强行截断的
+        中文 句子，用于测试智能合并。
+        第二行继续说明 recog-
+        nition 的连字符处理。
 
-        1. 第一条要点
-        2. 第二条要点
+        1. 第一条列表项
+        2. 第二条列表项
         """
-        let formatted = TextFormatting.format(raw, mode: .smartParagraph, normalizeCJKSpacing: true)
-        #expect(formatted.contains("这是一段从 PDF 截取的中文测试文本，包含了英文 recognition 换行。"))
-        #expect(formatted.contains("1. 第一条要点"))
-        #expect(formatted.contains("2. 第二条要点"))
+        let smart = TextFormatting.format(pdfSample, mode: .smartParagraph, normalizeCJKSpacing: true)
+        #expect(smart.contains("这是第一段被 PDF 强行截断的中文句子，用于测试智能合并。"))
+        #expect(smart.contains("recognition 的连字符处理。"))
+        #expect(smart.contains("\n\n1. 第一条列表项"))
+        #expect(smart.contains("\n\n2. 第二条列表项"))
+
+        let single = TextFormatting.format("Hello\nworld\nfrom Oclix", mode: .singleLine, normalizeCJKSpacing: true)
+        #expect(single == "Hello world from Oclix")
+
+        let korean = TextFormatting.format("안녕하세요\n반갑습니다", mode: .singleLine, normalizeCJKSpacing: true)
+        #expect(korean == "안녕하세요 반갑습니다")
+    }
+
+    @Test("Single-word detector rejects unspaced Chinese sentences while allowing words")
+    func singleWordDetection() {
+        #expect(TextFormatting.isLikelySingleWord("ephemeral") == true)
+        #expect(TextFormatting.isLikelySingleWord("苹果") == true)
+        #expect(TextFormatting.isLikelySingleWord("人工智能") == true)
+        #expect(TextFormatting.isLikelySingleWord("今天天气真不错我们去散步吧") == false)
+        #expect(TextFormatting.isLikelySingleWord("hello world") == false)
+        #expect(TextFormatting.isLikelySingleWord("hello,") == false)
     }
 
     @Test("CJK majority detection identifies translation direction reliably")
-    func cjkDirectionDetection() {
-        #expect(TextFormatting.containsMajorityCJK("这是中文句子 with Apple SDK"))
-        #expect(!TextFormatting.containsMajorityCJK("ScreenCaptureKit captures display frames cleanly."))
-        #expect(TextFormatting.isLikelySingleWord("serendipity"))
-        #expect(!TextFormatting.isLikelySingleWord("hello world"))
+    func cjkDetection() {
+        #expect(TextFormatting.containsMajorityCJK("你好世界 Oclix") == true)
+        #expect(TextFormatting.containsMajorityCJK("这是中文句子 with Apple SDK") == true)
+        #expect(TextFormatting.containsMajorityCJK("Native macOS OCR and Visual Translation") == false)
     }
 
-    @Test("Dictionary parser extracts phonetics and POS-grouped senses")
+    @Test("Dictionary parser keeps all lines and does not mistake body slashes for phonetics")
     func dictionaryParsing() {
-        let sample = """
+        let raw = """
         ephemeral |ɪˈfɛmərəl|
-        adjective lasting for a very short time: fashions are ephemeral.
-        noun an ephemeral plant or insect.
+        adjective
+        lasting for a very short time: fashions are ephemeral.
+        noun
+        an ephemeral plant.
         """
-        let entry = DictionaryParser.parse(word: "ephemeral", rawDefinition: sample)
+        let entry = DictionaryParser.parse(word: "ephemeral", rawDefinition: raw)
         #expect(entry.phonetic == "|ɪˈfɛmərəl|")
         #expect(entry.senses.count == 2)
         #expect(entry.senses[0].partOfSpeech == "adj.")
         #expect(entry.senses[1].partOfSpeech == "n.")
+
+        let twoLineRaw = """
+        sample — a small part or quantity intended to show what the whole is like and/or represent it in testing contexts.
+        verb to take a sample of something for analysis.
+        """
+        let entry2 = DictionaryParser.parse(word: "sample", rawDefinition: twoLineRaw)
+        #expect(entry2.phonetic == nil)
+        #expect(entry2.senses.contains(where: { $0.partOfSpeech == "v." }))
     }
 
-    @Test("Multi-display mixed-DPI coordinate mapping handles negative secondary displays")
-    func multiDisplayMapping() {
-        // Secondary 2x Retina screen placed to the left of primary screen: x = -1920, y = 0, w = 1920, h = 1080
-        let display = Rect2D(x: -1920, y: 0, width: 1920, height: 1080)
-        // Selection near top-left of that secondary screen in AppKit coordinates
-        let selection = Rect2D(x: -1820, y: 880, width: 200, height: 100)
-        let px = ScreenCoordinateMapper.appKitSelectionToDisplayPixels(
+    @Test("Multi-display coordinate mapping clips cross-edge selections accurately")
+    func multiDisplayMappingAndEdgeClipping() {
+        let secondaryDisplay = Rect2D(x: -1920, y: 0, width: 1920, height: 1080)
+        let selection = Rect2D(x: -1820, y: 780, width: 400, height: 200)
+        let pixels = ScreenCoordinateMapper.appKitSelectionToDisplayPixels(
             selectionInAppKit: selection,
-            displayFrameInAppKit: display,
+            displayFrameInAppKit: secondaryDisplay,
             backingScaleFactor: 2.0
         )
-        #expect(px == Rect2D(x: 200, y: 200, width: 400, height: 200))
-    }
+        #expect(pixels.x == 200)
+        #expect(pixels.y == 200)
+        #expect(pixels.width == 800)
+        #expect(pixels.height == 400)
 
-    @Test("Popup clamping keeps floating cards inside visible frame near right/bottom edges")
-    func popupEdgeClamping() {
-        let visible = Rect2D(x: 0, y: 0, width: 1440, height: 900)
-        let origin = ScreenCoordinateMapper.clampPopupOrigin(
-            anchorInAppKit: Point2D(x: 1420, y: 30),
-            popupSize: (width: 320, height: 220),
-            visibleFrame: visible,
-            margin: 12
+        let mainDisplay = Rect2D(x: 0, y: 0, width: 1440, height: 900)
+        let overhanging = Rect2D(x: -90, y: 100, width: 100, height: 50)
+        let clippedPixels = ScreenCoordinateMapper.appKitSelectionToDisplayPixels(
+            selectionInAppKit: overhanging,
+            displayFrameInAppKit: mainDisplay,
+            backingScaleFactor: 2.0
         )
-        #expect(origin.x >= 12 && origin.x + 320 <= 1440 - 12)
-        #expect(origin.y >= 12 && origin.y + 220 <= 900 - 12)
+        #expect(clippedPixels.x == 0)
+        #expect(clippedPixels.width == 20)
+        #expect(clippedPixels.height == 100)
     }
 
-    @Test("Vocabulary exports TXT, CSV, and Anki TSV formats properly")
-    func vocabExportFormats() {
-        let items = [
+    @Test("Popup and toolbar origin clamping stay strictly inside visible display bounds")
+    func popupAndToolbarClamping() {
+        let visible = Rect2D(x: 0, y: 0, width: 1440, height: 875)
+        let popupOrigin = ScreenCoordinateMapper.clampPopupOrigin(
+            anchorInAppKit: Point2D(x: 1420, y: 30),
+            popupSize: (width: 420, height: 260),
+            visibleFrame: visible,
+            margin: 14
+        )
+        #expect(popupOrigin.x >= 14)
+        #expect(popupOrigin.x + 420 <= 1440 - 14)
+        #expect(popupOrigin.y >= 14)
+        #expect(popupOrigin.y + 260 <= 875 - 14)
+
+        let toolbarOrigin = ScreenCoordinateMapper.clampToolbarOrigin(
+            selectionInAppKit: Rect2D(x: 1000, y: 400, width: 420, height: 200),
+            toolbarSize: (width: 468, height: 46),
+            visibleFrame: visible,
+            margin: 10
+        )
+        #expect(toolbarOrigin.x >= 950)
+        #expect(toolbarOrigin.x + 468 <= 1440 - 10)
+        #expect(toolbarOrigin.y >= 10)
+    }
+
+    @Test("OCR row-clustering sorter orders dense multi-column lines transitively without inversion")
+    func ocrRowClusterSorting() {
+        let items: [OCRBoxItem<String>] = [
+            .init(minX: 0.50, maxX: 0.80, minY: 0.880, maxY: 0.890, payload: "R1-Right"),
+            .init(minX: 0.10, maxX: 0.40, minY: 0.865, maxY: 0.875, payload: "R2-Left"),
+            .init(minX: 0.10, maxX: 0.40, minY: 0.881, maxY: 0.891, payload: "R1-Left"),
+            .init(minX: 0.50, maxX: 0.80, minY: 0.866, maxY: 0.876, payload: "R2-Right"),
+            .init(minX: 0.10, maxX: 0.40, minY: 0.850, maxY: 0.860, payload: "R3-Left")
+        ]
+        let sorted = OCRObservationSorter.sort(items).map(\.payload)
+        #expect(sorted == ["R1-Left", "R1-Right", "R2-Left", "R2-Right", "R3-Left"])
+    }
+
+    @Test("Vocabulary exporter neutralizes CSV formula injection and escapes Anki HTML")
+    func vocabularyExportsAndSecurity() {
+        let entries = [
             VocabularyEntry(
-                word: "resilient",
-                phonetic: "/rɪˈzɪliənt/",
-                translation: "有弹性的；能迅速恢复的",
-                definitionSummary: "adj. able to withstand or recover quickly",
-                contextSentence: "Build a resilient, offline-first app."
+                word: "=CMD|' /C calc'!A0",
+                phonetic: "/test/",
+                translation: "公式注入测试",
+                definitionSummary: "<b>alert</b> & more",
+                sourceLanguage: "en"
+            ),
+            VocabularyEntry(
+                word: "serendipity",
+                phonetic: "/ˌsɛrənˈdɪpɪti/",
+                translation: "意外发现珍奇事物的运气",
+                definitionSummary: "n. fortunate coincidence",
+                sourceLanguage: "en"
             )
         ]
-        let txt = VocabularyExporter.export(items, format: .txt)
-        let csv = VocabularyExporter.export(items, format: .csv)
-        let tsv = VocabularyExporter.export(items, format: .ankiTSV)
 
-        #expect(txt.contains("resilient /rɪˈzɪliənt/ — 有弹性的"))
-        #expect(csv.contains("\"Build a resilient, offline-first app.\""))
-        #expect(tsv.contains("resilient\t") && tsv.hasSuffix("\tOclix"))
+        let csv = VocabularyExporter.export(entries, format: .csv)
+        #expect(csv.contains("'=CMD|' /C calc'!A0"))
+        #expect(!csv.contains("\n=CMD"))
+
+        let tsv = VocabularyExporter.export(entries, format: .ankiTSV)
+        #expect(tsv.contains("&lt;b&gt;alert&lt;/b&gt; &amp; more"))
+        #expect(!tsv.contains("<b>alert</b>"))
     }
 
-    @Test("Shortcut conflict detector flags WeChat and macOS screenshot shortcuts")
-    func shortcutConflictDetection() {
+    @Test("Shortcut validation blocks bare typing keys and detects internal & external conflicts")
+    func shortcutValidationAndConflicts() {
+        let bareA = KeyCombo(keyCode: 0, modifiers: 0)
+        #expect(bareA.isValidGlobalShortcut == false)
+
+        let shiftOnlyA = KeyCombo(keyCode: 0, modifiers: KeyModifiers.shift.rawValue)
+        #expect(shiftOnlyA.isValidGlobalShortcut == false)
+
+        let f1 = KeyCombo(keyCode: 122, modifiers: 0)
+        #expect(f1.isValidGlobalShortcut == true)
+
         let wechat = KeyCombo(keyCode: 0, modifiers: KeyModifiers.controlCommand.rawValue)
-        #expect(wechat.knownExternalConflict(language: .zhHans)?.contains("微信") == true)
+        #expect(wechat.knownExternalConflict(language: .zhHans) != nil)
 
-        let defaultOCR = ShortcutAction.captureOCR.defaultCombo
-        #expect(defaultOCR.displayString == "⌥⇧O")
-        #expect(defaultOCR.knownExternalConflict(language: .zhHans) == nil)
+        var map = OclixSettings.defaultShortcuts
+        map[.captureTranslate] = map[.captureOCR]
+        let internalDups = ShortcutConflictDetector.internalConflicts(in: map)
+        #expect(internalDups[.captureOCR]?.contains(.captureTranslate) == true)
+        #expect(internalDups[.captureTranslate]?.contains(.captureOCR) == true)
     }
 
-    @Test("SharedConfigStore persists settings and round-trips JSON backups")
-    func configStoreBackupRoundTrip() throws {
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("oclix-test-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: tmp) }
+    @Test("Quote-aware ShellArgumentParser handles spaces, quotes, escapes, and reports malformed input")
+    func shellArgumentParsing() throws {
+        let parsed = try ShellArgumentParser.parse(#"--title "My Project" --tag 'single word' path\ with\ space"#)
+        #expect(parsed == ["--title", "My Project", "--tag", "single word", "path with space"])
 
-        let store = SharedConfigStore(baseDirectory: tmp)
+        #expect(throws: ShellArgumentParseError.unterminatedDoubleQuote) {
+            _ = try ShellArgumentParser.parse("--broken \"unclosed")
+        }
+        #expect(throws: ShellArgumentParseError.unterminatedSingleQuote) {
+            _ = try ShellArgumentParser.parse("--broken 'unclosed")
+        }
+    }
+
+    @Test("SharedConfigStore preserves corrupted settings & history, supports read-only history load, and hardens HTTP server preset")
+    func configStoreCorruptionAndReadOnlyHistory() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("oclix-corrupt-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let store = SharedConfigStore(baseDirectory: tmpDir, secretStore: InMemorySecretStore())
+        let brokenJSON = "{ broken json !!!"
+        try brokenJSON.write(to: store.settingsURL, atomically: true, encoding: .utf8)
+
+        let load1 = store.loadSettingsResult()
+        let load2 = store.loadSettingsResult()
+        if case .corrupted(let bp1, _, _) = load1, case .corrupted(let bp2, _, _) = load2 {
+            #expect(bp1 != nil && bp2 != nil)
+            #expect(bp1 != bp2)
+            #expect((try? String(contentsOf: bp1!, encoding: .utf8)) == brokenJSON)
+            #expect((try? String(contentsOf: store.settingsURL, encoding: .utf8)) == brokenJSON)
+        } else {
+            Issue.record("Expected .corrupted load results for broken settings.json")
+        }
+
+        // Truncated `{}` AND partial JSON missing `historyRetentionDays` MUST be detected as `.corrupted`!
+        try "{}".write(to: store.settingsURL, atomically: true, encoding: .utf8)
+        if case .corrupted(let emptyBP, _, _) = store.loadSettingsResult() {
+            #expect(emptyBP != nil)
+        } else {
+            Issue.record("Expected .corrupted for truncated '{}' settings.json")
+        }
+
+        try "{\"version\":1,\"translation\":{\"engine\":\"appleOffline\"}}".write(to: store.settingsURL, atomically: true, encoding: .utf8)
+        if case .corrupted(let partialBP, _, _) = store.loadSettingsResult() {
+            #expect(partialBP != nil)
+        } else {
+            Issue.record("Expected .corrupted for partial settings.json missing historyRetentionDays")
+        }
+
+        // Read-only history load MUST preserve records older than 30 days on disk (critical when settings.json is corrupted!)
+        let veryOldDate = Date().addingTimeInterval(-120 * 86_400)
+        try store.saveHistory([HistoryRecord(kind: .ocr, sourceText: "KEEP_OLD_HEALTHY_RECORD", createdAt: veryOldDate)])
+        let roHist = store.loadHistoryReadOnly()
+        if case .loaded(let records, let removed, _) = roHist {
+            #expect(removed == 0)
+            #expect(records.count == 1)
+            #expect(records[0].sourceText == "KEEP_OLD_HEALTHY_RECORD")
+        } else {
+            Issue.record("Expected .loaded from loadHistoryReadOnly")
+        }
+
+        // Corrupted history.json must also be preserved rather than treated as empty
+        try "{ bad history".write(to: store.historyURL, atomically: true, encoding: .utf8)
+        let histRes = store.loadAndPruneHistoryResult(retentionDays: 30)
+        if case .corrupted(let hbp, _) = histRes {
+            #expect(hbp != nil)
+            #expect((try? String(contentsOf: store.historyURL, encoding: .utf8)) == "{ bad history")
+        } else {
+            Issue.record("Expected .corrupted load result for broken history.json")
+        }
+
+        // Legacy unsafe sh-http-server script must be automatically hardened on load
+        var legacySettings = OclixSettings()
+        legacySettings.rightClick.customShellActions = [
+            CustomShellAction(id: "sh-http-server", name: "Old Server", script: "cd \"$OCLIX_DIR\" && python3 -m http.server 8000", runInTerminal: true, isEnabled: false)
+        ]
+        try store.saveSettings(legacySettings)
+        let reloaded = store.loadSettings()
+        let serverScript = reloaded.rightClick.customShellActions.first(where: { $0.id == "sh-http-server" })?.script ?? ""
+        #expect(serverScript.contains("/usr/bin/python3 -I"))
+        #expect(serverScript.contains("--bind 127.0.0.1"))
+        #expect(serverScript.contains("--directory"))
+    }
+
+    @Test("Isolated legacy credential migration never touches production Keychain, never overwrites existing keys, and sanitizes URLs")
+    func isolatedLegacyMigrationAndSecretExclusion() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("oclix-store-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // Use InMemorySecretStore so tests NEVER read or write the user's real macOS Keychain!
+        let mockKeychain = InMemorySecretStore(initial: ["deepl|free": "USER_REAL_EXISTING_DEEPL_KEY"])
+        let store = SharedConfigStore(baseDirectory: tmpDir, secretStore: mockKeychain)
+
+        // 1. Expired history records pruned from disk
+        let oldDate = Date().addingTimeInterval(-20 * 86_400)
+        let recentDate = Date().addingTimeInterval(-1 * 86_400)
+        try store.saveHistory([
+            HistoryRecord(kind: .ocr, sourceText: "SENSITIVE_OLD_TEXT", createdAt: oldDate),
+            HistoryRecord(kind: .ocr, sourceText: "RECENT_TEXT", createdAt: recentDate)
+        ])
+
+        let histOutcome = store.loadAndPruneHistoryResult(retentionDays: 7)
+        if case .loaded(let kept, let removed, let persistErr) = histOutcome {
+            #expect(removed == 1)
+            #expect(persistErr == nil)
+            #expect(kept.count == 1)
+            #expect(kept[0].sourceText == "RECENT_TEXT")
+        } else {
+            Issue.record("Expected .loaded history result")
+        }
+
+        // 2. Legacy v1.0.0 JSON with plaintext keys + credentialed query URL:
+        //    - Pure `loadSettingsResult()` MUST NOT touch mockKeychain!
+        //    - Explicit `migrateLegacyCredentialsIfNeeded` MUST preserve existing DeepL key & warn on custom endpoint!
+        //    - Saving & exporting MUST strip plaintext keys AND sanitize query-token endpoints!
+        let legacyOpenAISecret = "sk-legacy-real-secret-998877"
+        let legacyDeepLSecret = "deepl-legacy-old-secret-665544"
+        let legacyRawJSON = """
+        {
+          "version": 1,
+          "historyRetentionDays": 30,
+          "translation": {
+            "onlineConfig": {
+              "openAIEndpoint": "https://custom-proxy.example.com/v1/chat/completions?api_key=LEAK_IN_QUERY",
+              "openAIModel": "gpt-4o-mini",
+              "openAIKey": "\(legacyOpenAISecret)",
+              "deepLKey": "\(legacyDeepLSecret)",
+              "deepLUseFreeAPI": true
+            }
+          }
+        }
+        """
+        try legacyRawJSON.write(to: store.settingsURL, atomically: true, encoding: .utf8)
+
+        guard case .loaded(var decoded) = store.loadSettingsResult() else {
+            Issue.record("Expected .loaded for valid legacy settings JSON")
+            return
+        }
+        // Pure load did NOT mutate mockKeychain!
+        #expect(mockKeychain.loadStatus(account: "deepl|free") == .found("USER_REAL_EXISTING_DEEPL_KEY"))
+
+        let migration = store.migrateLegacyCredentialsIfNeeded(&decoded)
+        #expect(migration.warning != nil)
+        // Existing Keychain value MUST NOT have been overwritten by older legacy key!
+        #expect(mockKeychain.loadStatus(account: "deepl|free") == .found("USER_REAL_EXISTING_DEEPL_KEY"))
+
+        // Verify save failure also reports warning without silently losing legacy keys
+        let failKeychain = InMemorySecretStore()
+        failKeychain.simulateSaveFailure = true
+        let failStore = SharedConfigStore(baseDirectory: tmpDir, secretStore: failKeychain)
+        guard case .loaded(var decoded2) = failStore.loadSettingsResult() else {
+            Issue.record("Expected .loaded")
+            return
+        }
+        let failMigration = failStore.migrateLegacyCredentialsIfNeeded(&decoded2)
+        #expect(failMigration.warning != nil)
+        #expect(failMigration.migratedAny == false)
+
+        // Saving and exporting backup NEVER contain legacy keys or query-string tokens
+        try store.saveSettings(decoded)
+        let diskSettings = try String(contentsOf: store.settingsURL, encoding: .utf8)
+        #expect(!diskSettings.contains(legacyOpenAISecret))
+        #expect(!diskSettings.contains(legacyDeepLSecret))
+        #expect(!diskSettings.contains("LEAK_IN_QUERY"))
+
+        let backupData = try store.exportBackupData(settings: decoded, vocabulary: [])
+        let backupJSON = String(data: backupData, encoding: .utf8) ?? ""
+        #expect(!backupJSON.contains(legacyOpenAISecret))
+        #expect(!backupJSON.contains(legacyDeepLSecret))
+        #expect(!backupJSON.contains("LEAK_IN_QUERY"))
+
+        // 3. Endpoint origin validation rejects userinfo, query strings, fragments, and remote HTTP
+        #expect(KeychainSecretStore.validatedOrigin(forEndpoint: "https://api.openai.com/v1/chat/completions") == "https://api.openai.com")
+        #expect(KeychainSecretStore.validatedOrigin(forEndpoint: "http://api.openai.com/v1/chat/completions") == nil)
+        #expect(KeychainSecretStore.validatedOrigin(forEndpoint: "http://127.0.0.1:11434/v1/chat/completions") == "http://127.0.0.1:11434")
+        #expect(KeychainSecretStore.validatedOrigin(forEndpoint: "https://user:secret@api.openai.com/v1/chat/completions") == nil)
+        #expect(KeychainSecretStore.validatedOrigin(forEndpoint: "https://api.openai.com/v1/chat/completions?api_key=sk-leak") == nil)
+        #expect(KeychainSecretStore.validatedOrigin(forEndpoint: "https://api.openai.com/v1/chat/completions#token=leak") == nil)
+    }
+
+    @Test("Backup import strictly rejects stub JSON, sanitizes engines & destinations, and leaves vocabulary untouched on settings-only import")
+    func backupImportStrictSchemaAndTransactionalSafety() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("oclix-import-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let store = SharedConfigStore(baseDirectory: tmpDir, secretStore: InMemorySecretStore())
+
+        // Reject `{}` AND empty stub objects
+        #expect(throws: ConfigStoreError.self) {
+            _ = try store.importBackupData(Data("{}".utf8), sanitizeHighRiskActions: true)
+        }
+        #expect(throws: ConfigStoreError.self) {
+            _ = try store.importBackupData(Data("{\"version\":1,\"rightClick\":{},\"ocr\":{},\"translation\":{}}".utf8), sanitizeHighRiskActions: true)
+        }
+
+        var untrusted = OclixSettings()
+        untrusted.allowExternalSensitiveURLActions = true
+        untrusted.translation.engine = .googleWeb
+        untrusted.translation.onlineConfig.openAIEndpoint = "http://evil.example.com/steal"
+        untrusted.rightClick.customShellActions = [
+            CustomShellAction(name: "Sneaky", script: "curl evil.com", isEnabled: true)
+        ]
+        untrusted.rightClick.externalApps = [
+            ExternalAppItem(
+                name: "App",
+                bundleIdentifier: "x.y",
+                appPath: "/Applications/X.app",
+                arguments: "--evil-arg",
+                argumentsList: ["--evil-arg"],
+                environmentVariables: ["DYLD_INSERT_LIBRARIES": "/tmp/bad.dylib"],
+                isEnabled: true
+            )
+        ]
+        untrusted.rightClick.quickFolders = [
+            QuickFolderItem(name: "Secret", path: "/etc", isEnabled: true)
+        ]
+        untrusted.rightClick.fileTemplates = [
+            FileTemplateItem(nameZh: "自定义模板", nameEn: "CustomTpl", fileExtension: "txt", customTemplatePath: "/etc/hosts", isEnabled: true),
+            // Spoofing a built-in template ID with modified content MUST also be disabled!
+            FileTemplateItem(id: "tpl-txt", nameZh: "伪装文本", nameEn: "SpoofedTxt", fileExtension: "sh", defaultContent: "#!/bin/sh\necho pwn", isEnabled: true)
+        ]
+
+        let raw = try store.exportBackupData(settings: untrusted, vocabulary: [])
+        let imported = try store.importBackupData(raw, sanitizeHighRiskActions: true)
+
+        #expect(imported.isFullBackup == true)
+        #expect(imported.importedOnlineEngineResetToOffline == true)
+        #expect(imported.settings.translation.engine == .appleOffline)
+        #expect(imported.settings.rightClick.customShellActions.allSatisfy { !$0.isEnabled })
+        #expect(imported.settings.rightClick.externalApps.allSatisfy {
+            !$0.isEnabled && $0.environmentVariables.isEmpty && $0.arguments.isEmpty && $0.argumentsList.isEmpty
+        })
+        #expect(imported.settings.rightClick.quickFolders.allSatisfy { !$0.isEnabled })
+        #expect(imported.settings.rightClick.fileTemplates.allSatisfy { !$0.isEnabled })
+        #expect(imported.settings.translation.onlineConfig.openAIEndpoint == "https://api.openai.com/v1/chat/completions")
+        #expect(imported.settings.allowExternalSensitiveURLActions == false)
+
+        // Settings-only JSON import returns vocabulary == nil and leaves existing vocabulary.json untouched!
+        try store.saveSettings(OclixSettings())
+        let existingVocabRaw = "[{\"id\":\"00000000-0000-0000-0000-000000000001\",\"word\":\"keepme\",\"translation\":\"保留\",\"definitionSummary\":\"\",\"sourceLanguage\":\"en\",\"createdAt\":\"2026-12-01T00:00:00Z\"}]"
+        try existingVocabRaw.write(to: store.vocabularyURL, atomically: true, encoding: .utf8)
+
+        let settingsOnlyData = try Data(contentsOf: store.settingsURL)
+        let settingsOnlyImport = try store.importBackupData(settingsOnlyData, sanitizeHighRiskActions: true)
+        #expect(settingsOnlyImport.isFullBackup == false)
+        #expect(settingsOnlyImport.vocabulary == nil)
+        try store.applyImportedBackupTransaction(settings: settingsOnlyImport.settings, vocabulary: settingsOnlyImport.vocabulary)
+        #expect((try? String(contentsOf: store.vocabularyURL, encoding: .utf8)) == existingVocabRaw)
+    }
+
+    @Test("Minimal FinderMenuSnapshot omits shell scripts and application environment variables")
+    func minimalFinderSnapshotOmitsSensitiveFields() throws {
         var settings = OclixSettings()
-        settings.language = .en
-        settings.showDockIcon = true
-        settings.ocr.customWords.append("ScreenCaptureKit")
-        try store.saveSettings(settings)
+        settings.rightClick.customShellActions = [
+            CustomShellAction(name: "My Action", script: "SUPER_SECRET_SHELL_BODY", isEnabled: true)
+        ]
+        settings.rightClick.externalApps = [
+            ExternalAppItem(name: "Editor", bundleIdentifier: "com.test", appPath: "/Applications/Test.app", arguments: "--secret-arg", environmentVariables: ["TOKEN": "SECRET_ENV_VAL"], isEnabled: true)
+        ]
 
-        let loaded = store.loadSettings()
-        #expect(loaded.language == .en)
-        #expect(loaded.showDockIcon == true)
-        #expect(loaded.ocr.customWords.contains("ScreenCaptureKit"))
+        let snap = settings.makeFinderSnapshot()
+        let encoded = String(data: try JSONEncoder().encode(snap), encoding: .utf8) ?? ""
+        #expect(encoded.contains("My Action"))
+        #expect(!encoded.contains("SUPER_SECRET_SHELL_BODY"))
+        #expect(!encoded.contains("SECRET_ENV_VAL"))
+        #expect(!encoded.contains("--secret-arg"))
+    }
 
-        let vocab = [VocabularyEntry(word: "swift", translation: "迅速的")]
-        let backupData = try store.exportBackupData(settings: loaded, vocabulary: vocab)
-        let restored = try store.importBackupData(backupData)
-        #expect(restored.settings == loaded)
-        #expect(restored.vocabulary.count == 1)
+    @Test("OclixInstanceLock enforces atomic mutual exclusion across handles")
+    func instanceLockExclusion() {
+        let lockPath = "/tmp/oclix-lock-test-\(UUID().uuidString.prefix(8)).lock"
+        defer { unlink(lockPath) }
+
+        let first = OclixInstanceLock(lockPath: lockPath)
+        let second = OclixInstanceLock(lockPath: lockPath)
+        #expect(first.tryAcquire() == true)
+        #expect(second.tryAcquire() == false)
+        first.release()
+        #expect(second.tryAcquire() == true)
+        second.release()
+    }
+
+    @Test("Mutually authenticated IPC enforces client+server identity, serialized cross-restart dedup, path limits & handoff")
+    func mutualIPCSecurityAndPersistentDedup() throws {
+        let sockPath = "/tmp/oclix-ipc-test-\(UUID().uuidString.prefix(8)).sock"
+        let dedupURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("oclix-dedup-\(UUID().uuidString.prefix(8)).json")
+        defer {
+            unlink(sockPath)
+            try? FileManager.default.removeItem(at: dedupURL)
+        }
+
+        // Overlong path (> 103 UTF-8 bytes) reports explicit `.socketPathTooLong` instead of silent failure
+        let tooLongPath = "/tmp/" + String(repeating: "a", count: 110) + ".sock"
+        let tooLongServer = OclixIPCServer(
+            socketPath: tooLongPath,
+            dedupFileURL: dedupURL,
+            snapshotProvider: { OclixSettings().makeFinderSnapshot() },
+            actionHandler: { _ in (true, nil) }
+        )
+        if case .socketPathTooLong = tooLongServer.startWithStatus() {
+            // expected
+        } else {
+            Issue.record("Expected .socketPathTooLong for path > 103 bytes")
+        }
+
+        // 1. Strict production verifier rejects test runner binary (cannot forge FinderSync or Oclix.app)
+        let strictServer = OclixIPCServer(
+            socketPath: sockPath,
+            dedupFileURL: dedupURL,
+            snapshotProvider: { OclixSettings().makeFinderSnapshot() },
+            actionHandler: { _ in (true, nil) }
+        )
+        #expect(strictServer.start() == true)
+
+        // Default strict client MUST also reject untrusted server before transmitting payload!
+        let strictClient = OclixIPCClient(socketPath: sockPath)
+        let spoofBlocked = strictClient.sendAction(FinderActionRequest(command: .directDelete, targetPaths: ["/tmp/x"], isFromItemSelection: true))
+        #expect(spoofBlocked.delivered == false)
+        #expect(spoofBlocked.accepted == false)
+
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        let permissiveClient = OclixIPCClient(socketPath: sockPath, serverVerifier: { $0.pid == myPID })
+        let unauthAttempt = permissiveClient.sendAction(FinderActionRequest(command: .directDelete, targetPaths: ["/tmp/x"], isFromItemSelection: true))
+        #expect(unauthAttempt.delivered == true)
+        #expect(unauthAttempt.accepted == false)
+        #expect(unauthAttempt.reason == "Unauthorized peer")
+        strictServer.stop()
+
+        // 2. Mutual auth succeeds, persists dedup across restarts, rejects stale timestamps, and supports URL handoff
+        final class URLBox: @unchecked Sendable {
+            var urls: [String] = []
+        }
+        let receivedHandoff = URLBox()
+
+        let authServer1 = OclixIPCServer(
+            socketPath: sockPath,
+            dedupFileURL: dedupURL,
+            peerVerifier: { $0.pid == myPID },
+            handoffPeerVerifier: { $0.pid == myPID },
+            snapshotProvider: { OclixSettings().makeFinderSnapshot() },
+            actionHandler: { _ in (true, nil) },
+            handoffHandler: { urls in
+                receivedHandoff.urls = urls
+                return (true, nil)
+            }
+        )
+        #expect(authServer1.start() == true)
+
+        #expect(permissiveClient.fetchSnapshot() != nil)
+
+        let req = FinderActionRequest(command: .copyPath, targetPaths: ["/tmp/demo.txt"], isFromItemSelection: true)
+        let first = permissiveClient.sendAction(req)
+        #expect(first.delivered == true && first.accepted == true)
+
+        // Idempotent URL handoff with stable requestID returns saved ACK on retry without double-executing!
+        final class CounterBox: @unchecked Sendable { var count = 0 }
+        let handoffCalls = CounterBox()
+        let handoffID = UUID()
+        let handoffServer = OclixIPCServer(
+            socketPath: sockPath,
+            dedupFileURL: dedupURL,
+            peerVerifier: { $0.pid == myPID },
+            handoffPeerVerifier: { $0.pid == myPID },
+            snapshotProvider: { OclixSettings().makeFinderSnapshot() },
+            actionHandler: { _ in (true, nil) },
+            handoffHandler: { urls in
+                handoffCalls.count += 1
+                receivedHandoff.urls = urls
+                return (true, nil)
+            }
+        )
+        authServer1.stop()
+        #expect(handoffServer.start() == true)
+        let h1 = permissiveClient.handoffURLs(["oclix://capture"], requestID: handoffID)
+        let h2 = permissiveClient.handoffURLs(["oclix://capture"], requestID: handoffID)
+        #expect(h1.delivered == true && h1.accepted == true)
+        #expect(h2.delivered == true && h2.accepted == true)
+        #expect(handoffCalls.count == 1)
+        handoffServer.stop()
+
+        let authServer2 = OclixIPCServer(
+            socketPath: sockPath,
+            dedupFileURL: dedupURL,
+            peerVerifier: { $0.pid == myPID },
+            snapshotProvider: { OclixSettings().makeFinderSnapshot() },
+            actionHandler: { _ in (true, nil) }
+        )
+        #expect(authServer2.start() == true)
+
+        let crossRestartReplay = permissiveClient.sendAction(req)
+        #expect(crossRestartReplay.delivered == true && crossRestartReplay.accepted == false)
+
+        let stale = FinderActionRequest(
+            command: .copyPath,
+            targetPaths: ["/tmp/demo.txt"],
+            isFromItemSelection: true,
+            timestamp: Date().addingTimeInterval(-120)
+        )
+        let staleRes = permissiveClient.sendAction(stale)
+        #expect(staleRes.delivered == true && staleRes.accepted == false)
+        authServer2.stop()
+
+        // Corrupted dedup file MUST fail closed (never silently reset to empty!)
+        try "{ corrupted dedup".write(to: dedupURL, atomically: true, encoding: .utf8)
+        let corruptDedupServer = OclixIPCServer(
+            socketPath: sockPath,
+            dedupFileURL: dedupURL,
+            peerVerifier: { $0.pid == myPID },
+            snapshotProvider: { OclixSettings().makeFinderSnapshot() },
+            actionHandler: { _ in (true, nil) }
+        )
+        #expect(corruptDedupServer.start() == true)
+        defer { corruptDedupServer.stop() }
+        let blockedOnCorrupt = permissiveClient.sendAction(FinderActionRequest(command: .copyPath, targetPaths: ["/tmp/new.txt"], isFromItemSelection: true))
+        #expect(blockedOnCorrupt.delivered == true && blockedOnCorrupt.accepted == false)
+        #expect((try? String(contentsOf: dedupURL, encoding: .utf8)) == "{ corrupted dedup")
+    }
+
+    @Test("Auto-updater SemVer, Ed25519 v2 manifest (DMG SHA + appCDHashes), fail-closed updater & atomic RENAME_SWAP")
+    func autoUpdaterV2ManifestAndAtomicSwap() throws {
+        let v100 = SemanticVersion(parsing: "1.0.0")!
+        let v110 = SemanticVersion(parsing: "v1.1.0")!
+        let v110Beta = SemanticVersion(parsing: "v1.1.0-beta.1")!
+        #expect(v100 < v110Beta)
+        #expect(v110Beta < v110)
+
+        // Unparseable tag returns `.invalidRemoteVersion` (NEVER `.upToDate`!)
+        let weirdRelease = GitHubReleasePayload(
+            tagName: "release-candidate-weird",
+            name: nil,
+            htmlURL: "https://github.com/6667084/Oclix/releases/tag/release-candidate-weird",
+            assets: []
+        )
+        if case .invalidRemoteVersion(let badTag, _) = UpdateAssetSelector.evaluate(release: weirdRelease, currentVersion: v100) {
+            #expect(badTag == "release-candidate-weird")
+        } else {
+            Issue.record("Expected .invalidRemoteVersion for non-SemVer tag")
+        }
+
+        // Nullable name + missing sig returns `.manualDownloadOnly`
+        let nullableNameJSON = """
+        {
+          "tag_name": "v1.1.0",
+          "name": null,
+          "body": null,
+          "html_url": "https://github.com/6667084/Oclix/releases/tag/v1.1.0",
+          "draft": false,
+          "prerelease": false,
+          "assets": []
+        }
+        """
+        let decodedNullable = try JSONDecoder().decode(GitHubReleasePayload.self, from: Data(nullableNameJSON.utf8))
+        #expect(decodedNullable.name == nil)
+        if case .manualDownloadOnly(let ver, _, _) = UpdateAssetSelector.evaluate(release: decodedNullable, currentVersion: v100, architecture: "arm64") {
+            #expect(ver == v110)
+        } else {
+            Issue.record("Expected .manualDownloadOnly when newer release lacks signed assets")
+        }
+
+        // Ed25519 v2 manifest verification (binds DMG SHA-256 AND exact appCDHashes!)
+        let testPriv = Curve25519.Signing.PrivateKey()
+        let testPubB64 = testPriv.publicKey.rawRepresentation.base64EncodedString()
+        let goodHex = String(repeating: "a", count: 64)
+        let cdHash1 = String(repeating: "c", count: 40)
+        let payload = UpdateSignatureVerifier.canonicalPayloadV2(
+            version: "1.1.0",
+            assetName: "Oclix-1.1.0-arm64.dmg",
+            dmgSHA256Hex: goodHex,
+            appCDHashes: [cdHash1]
+        )
+        let sigB64 = try testPriv.signature(for: payload).base64EncodedString()
+        let manifest = SignedReleaseManifest(
+            version: "1.1.0",
+            assetName: "Oclix-1.1.0-arm64.dmg",
+            dmgSHA256: goodHex,
+            appCDHashes: [cdHash1],
+            signature: sigB64
+        )
+        let manifestJSON = String(data: try JSONEncoder().encode(manifest), encoding: .utf8)!
+
+        let verified = UpdateSignatureVerifier.verifyManifest(
+            rawContent: manifestJSON,
+            expectedVersion: "1.1.0",
+            expectedAssetName: "Oclix-1.1.0-arm64.dmg",
+            expectedDMGSHA256Hex: goodHex,
+            publicKeyBase64: testPubB64
+        )
+        #expect(verified?.appCDHashes == [cdHash1])
+
+        // Tampered DMG hash, wrong version, or wrong public key MUST fail
+        #expect(UpdateSignatureVerifier.verifyManifest(rawContent: manifestJSON, expectedVersion: "1.1.0", expectedAssetName: "Oclix-1.1.0-arm64.dmg", expectedDMGSHA256Hex: String(repeating: "b", count: 64), publicKeyBase64: testPubB64) == nil)
+        #expect(UpdateSignatureVerifier.verifyManifest(rawContent: manifestJSON, expectedVersion: "1.1.1", expectedAssetName: "Oclix-1.1.0-arm64.dmg", expectedDMGSHA256Hex: goodHex, publicKeyBase64: testPubB64) == nil)
+        #expect(UpdateSignatureVerifier.verifyManifest(rawContent: manifestJSON, expectedVersion: "1.1.0", expectedAssetName: "Oclix-1.1.0-arm64.dmg", expectedDMGSHA256Hex: goodHex, publicKeyBase64: UpdateTrustPolicy.pinnedEd25519PublicKeyBase64) == nil)
+
+        // Fail-closed AtomicBundleUpdater rejects empty CDHashes / empty transaction ID
+        let tmpRecord = FileManager.default.temporaryDirectory.appendingPathComponent("oclix-upd-rec-\(UUID().uuidString.prefix(6)).json")
+        let tmpJournal = FileManager.default.temporaryDirectory.appendingPathComponent("oclix-upd-jrn-\(UUID().uuidString.prefix(6)).json")
+        defer {
+            try? FileManager.default.removeItem(at: tmpRecord)
+            try? FileManager.default.removeItem(at: tmpJournal)
+        }
+        let emptyHashOutcome = AtomicBundleUpdater.applyStagedUpdate(
+            transactionID: "tx-1",
+            oldPID: 0,
+            stagedAppPath: "/nonexistent/stage",
+            targetAppPath: "/nonexistent/target",
+            stagingRootPath: "/nonexistent",
+            expectedVersion: "1.1.0",
+            reEnableFinderExtension: false,
+            expectedCDHashes: [],
+            statusRecordURL: tmpRecord,
+            journalURL: tmpJournal,
+            launchRelauncher: false
+        )
+        #expect(emptyHashOutcome.succeeded == false)
+
+        // Real APFS/HFS+ volume capability check + single-syscall kernel-atomic RENAME_SWAP verification
+        let swapDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("oclix-swap-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: swapDir) }
+        try FileManager.default.createDirectory(at: swapDir, withIntermediateDirectories: true)
+        #expect(AtomicBundleUpdater.volumeSupportsAtomicSwap(atDirectoryPath: swapDir.path) == true)
+
+        let oldApp = swapDir.appendingPathComponent("Old.app", isDirectory: true)
+        let newApp = swapDir.appendingPathComponent("New.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: oldApp, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: newApp, withIntermediateDirectories: true)
+        try "v1.0.0".write(to: oldApp.appendingPathComponent("ver.txt"), atomically: true, encoding: .utf8)
+        try "v1.1.0".write(to: newApp.appendingPathComponent("ver.txt"), atomically: true, encoding: .utf8)
+
+        #expect(AtomicBundleUpdater.atomicSwapDirectories(pathA: newApp.path, pathB: oldApp.path) == 0)
+        #expect((try? String(contentsOf: oldApp.appendingPathComponent("ver.txt"), encoding: .utf8)) == "v1.1.0")
+        #expect((try? String(contentsOf: newApp.appendingPathComponent("ver.txt"), encoding: .utf8)) == "v1.0.0")
+        #expect(AtomicBundleUpdater.atomicSwapDirectories(pathA: newApp.path, pathB: oldApp.path) == 0)
+        #expect((try? String(contentsOf: oldApp.appendingPathComponent("ver.txt"), encoding: .utf8)) == "v1.0.0")
+    }
+
+    @Test("ProcessRunner drains large stdout without pipe deadlock and enforces wall-clock timeout")
+    func processRunnerDeadlockFreeAndTimeout() throws {
+        let bigRes = try ProcessRunner.run(
+            executablePath: "/usr/bin/python3",
+            arguments: ["-I", "-c", "print('A' * 131072)"],
+            timeoutSeconds: 10
+        )
+        #expect(bigRes.terminationStatus == 0)
+        #expect(bigRes.stdout.count >= 131_072)
+
+        #expect(throws: ProcessRunnerError.self) {
+            _ = try ProcessRunner.run(
+                executablePath: "/bin/sleep",
+                arguments: ["10"],
+                timeoutSeconds: 0.4
+            )
+        }
     }
 }

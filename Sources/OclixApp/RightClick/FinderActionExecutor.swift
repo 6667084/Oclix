@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Darwin
 import Foundation
 import OclixCore
 
@@ -12,7 +13,13 @@ public final class FinderActionExecutor {
 
     public init() {}
 
-    public func execute(_ request: FinderActionRequest, settings: OclixSettings) {
+    /// Executes an authenticated FinderSync action request after re-verifying all module and action policies on the host.
+    @discardableResult
+    public func execute(_ request: FinderActionRequest, settings: OclixSettings) -> (accepted: Bool, reason: String?) {
+        guard settings.enableRightClickModule else {
+            return (false, "Right-click module is disabled")
+        }
+
         let urls = request.targetPaths.map { URL(fileURLWithPath: $0) }
         let directoryURL = request.directoryPath.map { URL(fileURLWithPath: $0) }
             ?? urls.first.map { isDirectory($0) ? $0 : $0.deletingLastPathComponent() }
@@ -20,57 +27,124 @@ public final class FinderActionExecutor {
         switch request.command {
         case .openWithApp:
             guard let appID = request.itemId,
-                  let app = settings.rightClick.externalApps.first(where: { $0.id == appID }) else { return }
+                  let app = settings.rightClick.externalApps.first(where: { $0.id == appID && $0.isEnabled }) else {
+                return (false, "App action disabled or not found")
+            }
             open(targets: urls, directory: directoryURL, with: app)
+            return (true, nil)
 
         case .createNewFile:
             guard let tplID = request.itemId,
-                  let template = settings.rightClick.fileTemplates.first(where: { $0.id == tplID }),
-                  let dir = directoryURL else { return }
+                  let template = settings.rightClick.fileTemplates.first(where: { $0.id == tplID && $0.isEnabled }),
+                  let dir = directoryURL else {
+                return (false, "Template disabled or directory missing")
+            }
             createNewFile(template: template, in: dir, language: settings.language)
+            return (true, nil)
 
         case .copyPath:
+            guard isBuiltInEnabled(.copyPath, in: settings) else { return (false, "Action disabled") }
             copyPaths(urls, fileNameOnly: false, language: settings.language)
+            return (true, nil)
 
         case .copyFileName:
+            guard isBuiltInEnabled(.copyFileName, in: settings), request.isFromItemSelection else {
+                return (false, "Action disabled or no items selected")
+            }
             copyPaths(urls, fileNameOnly: true, language: settings.language)
+            return (true, nil)
 
         case .directDelete:
-            directDelete(urls, skipConfirmation: request.skipConfirmation, language: settings.language)
+            guard isBuiltInEnabled(.directDelete, in: settings), request.isFromItemSelection, !urls.isEmpty else {
+                return (false, "Delete action disabled or missing explicit item selection")
+            }
+            if let blocked = urls.first(where: { Self.isProtectedSystemPath($0) }) {
+                onToastMessage?(L10n.tr("rc.delete_protected", language: settings.language, blocked.path))
+                return (false, "Protected system or volume root path blocked")
+            }
+            // Dispatch modal confirmation on next main runloop turn so synchronous IPC ACK never blocks waiting for user click
+            let lang = settings.language
+            Task { @MainActor [weak self] in
+                self?.directDelete(urls, language: lang)
+            }
+            return (true, nil)
 
         case .toggleHidden:
-            toggleHidden(urls)
+            guard isBuiltInEnabled(.toggleHidden, in: settings), request.isFromItemSelection, !urls.isEmpty else {
+                return (false, "Toggle hidden disabled or missing explicit item selection")
+            }
+            toggleHidden(urls, language: settings.language)
+            return (true, nil)
 
         case .openQuickFolder:
             guard let folderID = request.itemId,
-                  let folder = settings.rightClick.quickFolders.first(where: { $0.id == folderID }) else { return }
-            NSWorkspace.shared.open(URL(fileURLWithPath: folder.path))
+                  let folder = settings.rightClick.quickFolders.first(where: { $0.id == folderID && $0.isEnabled }) else {
+                return (false, "Quick folder disabled or not found")
+            }
+            let targetURL = URL(fileURLWithPath: folder.path)
+            guard FileManager.default.fileExists(atPath: targetURL.path), isDirectory(targetURL) else {
+                onToastMessage?(L10n.tr("rc.folder_not_directory", language: settings.language, folder.path))
+                return (false, "Quick folder target does not exist or is not a directory")
+            }
+            NSWorkspace.shared.open(targetURL)
+            return (true, nil)
 
         case .airDrop:
-            guard !urls.isEmpty else { return }
+            guard isBuiltInEnabled(.airDrop, in: settings), request.isFromItemSelection, !urls.isEmpty else {
+                return (false, "AirDrop disabled or no items selected")
+            }
             if let service = NSSharingService(named: .sendViaAirDrop), service.canPerform(withItems: urls) {
                 service.perform(withItems: urls)
             }
+            return (true, nil)
 
         case .runCustomShell:
             guard let shellID = request.itemId,
-                  let action = settings.rightClick.customShellActions.first(where: { $0.id == shellID }) else { return }
+                  let action = settings.rightClick.customShellActions.first(where: { $0.id == shellID && $0.isEnabled }) else {
+                return (false, "Shell action disabled or not found")
+            }
             runShellAction(action, targets: urls, directory: directoryURL)
+            return (true, nil)
 
         case .ocrFiles:
+            guard settings.enableOCRModule, isBuiltInEnabled(.ocrImage, in: settings), !urls.isEmpty else {
+                return (false, "OCR bridge disabled")
+            }
             onOCRFileURLs?(urls)
+            return (true, nil)
 
         case .translateFiles:
+            guard settings.enableTranslationModule, isBuiltInEnabled(.translateImage, in: settings), !urls.isEmpty else {
+                return (false, "Translate bridge disabled")
+            }
             onTranslateFileURLs?(urls)
+            return (true, nil)
 
         case .openSettings:
             onOpenSettings?()
+            return (true, nil)
         }
     }
 
+    private func isBuiltInEnabled(_ kind: BuiltInActionKind, in settings: OclixSettings) -> Bool {
+        settings.rightClick.builtInActions.first(where: { $0.kind == kind })?.isEnabled ?? false
+    }
+
+    // MARK: - Open With External App
+
     private func open(targets: [URL], directory: URL?, with app: ExternalAppItem) {
         let appURL = URL(fileURLWithPath: app.appPath)
-        guard FileManager.default.fileExists(atPath: appURL.path) else { return }
+        guard FileManager.default.fileExists(atPath: appURL.path) else {
+            onToastMessage?("App not found: \(app.name)")
+            return
+        }
+        // Verify target application bundle identity when bundleIdentifier is known
+        if !app.bundleIdentifier.isEmpty,
+           let actualBundleID = Bundle(url: appURL)?.bundleIdentifier,
+           actualBundleID != app.bundleIdentifier {
+            onToastMessage?("App identity mismatch for \(app.name) (expected \(app.bundleIdentifier), got \(actualBundleID))")
+            return
+        }
 
         var resolvedTargets = targets
         let shouldOpenParent: Bool
@@ -94,8 +168,14 @@ public final class FinderActionExecutor {
         }
 
         let config = NSWorkspace.OpenConfiguration()
-        if !app.arguments.trimmingCharacters(in: .whitespaces).isEmpty {
-            config.arguments = parseShellArguments(app.arguments)
+        do {
+            let parsedArgs = try app.resolvedArguments()
+            if !parsedArgs.isEmpty {
+                config.arguments = parsedArgs
+            }
+        } catch {
+            onToastMessage?(error.localizedDescription)
+            return
         }
         if !app.environmentVariables.isEmpty {
             config.environment = app.environmentVariables
@@ -105,37 +185,98 @@ public final class FinderActionExecutor {
         NSWorkspace.shared.open(resolvedTargets, withApplicationAt: appURL, configuration: config)
     }
 
+    // MARK: - Exclusive New File Creation (No Overwrite Race)
+
     private func createNewFile(template: FileTemplateItem, in directory: URL, language: AppLanguage) {
         let fm = FileManager.default
         let baseName = L10n.tr("rc.new_file.default_name", language: language)
         let ext = template.fileExtension.trimmingCharacters(in: CharacterSet(charactersIn: "."))
 
-        var candidate = directory.appendingPathComponent("\(baseName).\(ext)")
-        var suffix = 2
-        while fm.fileExists(atPath: candidate.path) {
-            candidate = directory.appendingPathComponent("\(baseName) \(suffix).\(ext)")
-            suffix += 1
+        // Resolve template source before touching destination directory
+        enum SourceMode {
+            case copyFile(URL)
+            case textContent(Data)
         }
 
-        do {
-            if let custom = template.customTemplatePath, !custom.isEmpty, fm.fileExists(atPath: custom) {
-                try fm.copyItem(at: URL(fileURLWithPath: custom), to: candidate)
-            } else if let resourceName = template.builtInResourceName,
-                      let bundled = Bundle.main.url(forResource: resourceName, withExtension: nil, subdirectory: "Templates") {
-                try fm.copyItem(at: bundled, to: candidate)
-            } else {
-                try template.defaultContent.write(to: candidate, atomically: true, encoding: .utf8)
+        let sourceMode: SourceMode
+        if let custom = template.customTemplatePath, !custom.isEmpty {
+            guard fm.fileExists(atPath: custom) else {
+                onToastMessage?(L10n.tr("rc.template_missing", language: language, custom))
+                return
             }
+            sourceMode = .copyFile(URL(fileURLWithPath: custom))
+        } else if let resourceName = template.builtInResourceName, !resourceName.isEmpty {
+            guard let bundled = Bundle.main.url(forResource: resourceName, withExtension: nil, subdirectory: "Templates") else {
+                onToastMessage?(L10n.tr("rc.template_missing", language: language, resourceName))
+                return
+            }
+            sourceMode = .copyFile(bundled)
+        } else {
+            sourceMode = .textContent(Data(template.defaultContent.utf8))
+        }
 
-            NSWorkspace.shared.activateFileViewerSelecting([candidate])
-            if template.autoRename && AXIsProcessTrusted() {
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(280))
-                    self.triggerFinderRenameKeystroke()
+        var createdURL: URL?
+        for attempt in 1...500 {
+            let fileName = attempt == 1 ? "\(baseName).\(ext)" : "\(baseName) \(attempt).\(ext)"
+            let candidate = directory.appendingPathComponent(fileName)
+
+            switch sourceMode {
+            case .textContent(let data):
+                // Exclusive atomic creation via O_CREAT | O_EXCL prevents concurrent overwrites
+                let fd = Darwin.open(candidate.path, O_CREAT | O_EXCL | O_WRONLY, 0o644)
+                if fd >= 0 {
+                    defer { Darwin.close(fd) }
+                    let written: Bool = data.withUnsafeBytes { raw in
+                        guard !data.isEmpty, let ptr = raw.baseAddress else { return true }
+                        var total = 0
+                        while total < data.count {
+                            let n = Darwin.write(fd, ptr.advanced(by: total), data.count - total)
+                            if n < 0 { return false }
+                            total += n
+                        }
+                        return true
+                    }
+                    if written {
+                        createdURL = candidate
+                        break
+                    } else {
+                        try? fm.removeItem(at: candidate)
+                        onToastMessage?(L10n.tr("common.save_failed", language: language, String(cString: strerror(errno))))
+                        return
+                    }
+                } else if errno == EEXIST {
+                    continue
+                } else {
+                    onToastMessage?(L10n.tr("common.save_failed", language: language, String(cString: strerror(errno))))
+                    return
+                }
+
+            case .copyFile(let srcURL):
+                do {
+                    try fm.copyItem(at: srcURL, to: candidate)
+                    createdURL = candidate
+                    break
+                } catch let nsErr as NSError where nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSFileWriteFileExistsError {
+                    continue
+                } catch {
+                    onToastMessage?(L10n.tr("common.save_failed", language: language, error.localizedDescription))
+                    return
                 }
             }
-        } catch {
-            onToastMessage?(error.localizedDescription)
+            if createdURL != nil { break }
+        }
+
+        guard let finalURL = createdURL else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([finalURL])
+        if template.autoRename && AXIsProcessTrusted() {
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(300))
+                // Verify Finder is actually frontmost before posting Return keystroke
+                guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder" else {
+                    return
+                }
+                self.triggerFinderRenameKeystroke()
+            }
         }
     }
 
@@ -148,48 +289,292 @@ public final class FinderActionExecutor {
         }
     }
 
+    // MARK: - Copy Paths (Plain Text Only)
+
     private func copyPaths(_ urls: [URL], fileNameOnly: Bool, language: AppLanguage) {
         guard !urls.isEmpty else { return }
         let text = urls.map { fileNameOnly ? $0.lastPathComponent : $0.path }.joined(separator: "\n")
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(text, forType: .string)
-        if !fileNameOnly {
-            pb.writeObjects(urls as [NSURL])
-        }
         onToastMessage?(L10n.tr("ocr.copied_badge", language: language, text.count))
     }
 
-    private func directDelete(_ urls: [URL], skipConfirmation: Bool, language: AppLanguage) {
-        guard !urls.isEmpty else { return }
+    // MARK: - Protected Permanent Delete (Always Confirmed on Host)
 
-        let performDelete = {
-            let fm = FileManager.default
-            for url in urls {
-                try? fm.removeItem(at: url)
+    public static func isProtectedSystemPath(_ url: URL) -> Bool {
+        let standardized = url.standardizedFileURL.path
+        let resolved = url.resolvingSymlinksInPath().standardizedFileURL.path
+        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+
+        let forbidden: Set<String> = [
+            "/", "/System", "/Applications", "/Library", "/Users", "/Volumes",
+            "/bin", "/sbin", "/usr", "/etc", "/var", "/private", "/private/var", "/private/etc",
+            home,
+            "\(home)/Desktop", "\(home)/Documents", "\(home)/Downloads", "\(home)/Library"
+        ]
+        if forbidden.contains(standardized) || forbidden.contains(resolved) {
+            return true
+        }
+        // Protect mounted volume root directories (/Volumes/<Name>)
+        if let mounted = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: []) {
+            for vol in mounted {
+                let volPath = vol.standardizedFileURL.path
+                if standardized == volPath || resolved == volPath {
+                    return true
+                }
             }
         }
+        return false
+    }
 
-        if skipConfirmation {
-            performDelete()
+    private struct FileIdentitySnapshot {
+        let url: URL
+        let dev: dev_t
+        let ino: ino_t
+        let isSymlink: Bool
+        let parentDev: dev_t
+        let parentIno: ino_t
+    }
+
+    private static func captureFileIdentity(for url: URL) -> FileIdentitySnapshot? {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return nil }
+        var parentSt = stat()
+        let parentPath = url.deletingLastPathComponent().path
+        guard lstat(parentPath, &parentSt) == 0 else { return nil }
+        let isSym = (st.st_mode & S_IFMT) == S_IFLNK
+        return FileIdentitySnapshot(
+            url: url,
+            dev: st.st_dev,
+            ino: st.st_ino,
+            isSymlink: isSym,
+            parentDev: parentSt.st_dev,
+            parentIno: parentSt.st_ino
+        )
+    }
+
+    private func directDelete(_ urls: [URL], language: AppLanguage) {
+        guard !urls.isEmpty else { return }
+
+        // Block any protected system/home/volume-root path before showing dialog
+        if let blocked = urls.first(where: { Self.isProtectedSystemPath($0) }) {
+            onToastMessage?(L10n.tr("rc.delete_protected", language: language, blocked.path))
             return
+        }
+
+        // Capture exact filesystem identity (device, inode, symlink bit, parent inode) BEFORE asking confirmation
+        var snapshots: [FileIdentitySnapshot] = []
+        for url in urls {
+            guard let snap = Self.captureFileIdentity(for: url) else {
+                onToastMessage?(L10n.tr("rc.delete_partial_failed", language: language, 1, url.lastPathComponent))
+                return
+            }
+            snapshots.append(snap)
         }
 
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-        alert.alertStyle = .warning
+        alert.alertStyle = .critical
         alert.messageText = L10n.tr("rc.delete_confirm.title", language: language)
-        let preview = urls.prefix(5).map(\.lastPathComponent).joined(separator: "\n")
-        let extra = urls.count > 5 ? "\n…" : ""
-        alert.informativeText = L10n.tr("rc.delete_confirm.message", language: language, urls.count, preview + extra)
-        alert.addButton(withTitle: L10n.tr("rc.delete_confirm.ok", language: language))
+
+        if urls.count <= 6 {
+            let preview = urls.map(\.path).joined(separator: "\n")
+            alert.informativeText = L10n.tr("rc.delete_confirm.message", language: language, urls.count, preview)
+        } else {
+            alert.informativeText = L10n.tr("rc.delete_all_targets_label", language: language, urls.count)
+            let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 420, height: 150))
+            scroll.hasVerticalScroller = true
+            scroll.borderType = .bezelBorder
+            let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 150))
+            textView.isEditable = false
+            textView.isSelectable = true
+            textView.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+            textView.string = urls.map(\.path).joined(separator: "\n")
+            scroll.documentView = textView
+            alert.accessoryView = scroll
+        }
+
+        // Make Cancel the first (default Return) button so accidental Enter never deletes files
         alert.addButton(withTitle: L10n.tr("rc.delete_confirm.cancel", language: language))
-        if alert.runModal() == .alertFirstButtonReturn {
-            performDelete()
+        let deleteBtn = alert.addButton(withTitle: L10n.tr("rc.delete_confirm.ok", language: language))
+        deleteBtn.hasDestructiveAction = true
+
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+
+        var failedItems: [String] = []
+        var changedItems: [String] = []
+
+        for snap in snapshots {
+            switch Self.quarantineAndRemoveVerified(snapshot: snap) {
+            case .deleted:
+                break
+            case .identityChanged:
+                changedItems.append(snap.url.lastPathComponent)
+            case .failed(let errMsg):
+                failedItems.append("\(snap.url.lastPathComponent) (\(errMsg))")
+            }
+        }
+
+        if !changedItems.isEmpty {
+            onToastMessage?(L10n.tr("rc.delete_target_changed", language: language, changedItems.prefix(3).joined(separator: ", ")))
+        } else if !failedItems.isEmpty {
+            onToastMessage?(L10n.tr("rc.delete_partial_failed", language: language, failedItems.count, failedItems.prefix(3).joined(separator: "; ")))
         }
     }
 
-    private func toggleHidden(_ urls: [URL]) {
+    private enum VerifiedDeleteOutcome {
+        case deleted
+        case identityChanged
+        case failed(String)
+    }
+
+    /// Eliminates path-level TOCTOU between final `lstat` and deletion by pinning the parent directory descriptor,
+    /// atomically `renameat`-ing the target into a private `0700` same-volume quarantine directory, re-verifying
+    /// `(st_dev, st_ino, isSymlink)` on the isolated object via `fstatat`, restoring untouched if replaced, and
+    /// unlinking only the verified object inside quarantine.
+    private static func quarantineAndRemoveVerified(snapshot snap: FileIdentitySnapshot) -> VerifiedDeleteOutcome {
+        guard !isProtectedSystemPath(snap.url) else {
+            return .identityChanged
+        }
+
+        let parentURL = snap.url.deletingLastPathComponent()
+        let childName = snap.url.lastPathComponent
+        guard !childName.isEmpty, childName != ".", childName != ".." else {
+            return .identityChanged
+        }
+
+        let parentFD = Darwin.open(parentURL.path, O_RDONLY | O_DIRECTORY)
+        guard parentFD >= 0 else {
+            return .failed(String(cString: strerror(errno)))
+        }
+        defer { Darwin.close(parentFD) }
+
+        var parentSt = stat()
+        guard fstat(parentFD, &parentSt) == 0,
+              parentSt.st_dev == snap.parentDev,
+              parentSt.st_ino == snap.parentIno else {
+            return .identityChanged
+        }
+
+        // Pre-check identity via pinned parentFD before isolating
+        var preSt = stat()
+        guard fstatat(parentFD, childName, &preSt, AT_SYMLINK_NOFOLLOW) == 0,
+              preSt.st_dev == snap.dev,
+              preSt.st_ino == snap.ino,
+              ((preSt.st_mode & S_IFMT) == S_IFLNK) == snap.isSymlink else {
+            return .identityChanged
+        }
+
+        // Create private 0700 quarantine dir inside the pinned parent dir on the exact same volume
+        let quarantineName = ".oclix-del-\(UUID().uuidString.prefix(12))"
+        guard mkdirat(parentFD, quarantineName, 0o700) == 0 else {
+            return .failed(String(cString: strerror(errno)))
+        }
+        defer {
+            _ = unlinkat(parentFD, quarantineName, AT_REMOVEDIR)
+        }
+
+        let qFD = openat(parentFD, quarantineName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard qFD >= 0 else {
+            return .failed(String(cString: strerror(errno)))
+        }
+        defer { Darwin.close(qFD) }
+
+        // Verify newly opened quarantine directory is owned by us, strictly 0700, on the same volume
+        var qSt = stat()
+        guard fstat(qFD, &qSt) == 0,
+              qSt.st_dev == parentSt.st_dev,
+              qSt.st_uid == getuid(),
+              (qSt.st_mode & 0o777) == 0o700 else {
+            return .failed("Quarantine directory verification failed")
+        }
+
+        let isolatedName = "target"
+        // Use RENAME_EXCL so quarantine move can NEVER overwrite an existing entry inside qFD
+        guard renameatx_np(parentFD, childName, qFD, isolatedName, UInt32(RENAME_EXCL)) == 0 else {
+            return .failed(String(cString: strerror(errno)))
+        }
+
+        // Post-isolation identity check inside private 0700 quarantine directory!
+        var postSt = stat()
+        guard fstatat(qFD, isolatedName, &postSt, AT_SYMLINK_NOFOLLOW) == 0,
+              postSt.st_dev == snap.dev,
+              postSt.st_ino == snap.ino,
+              ((postSt.st_mode & S_IFMT) == S_IFLNK) == snap.isSymlink else {
+            // Non-overwriting restore (`RENAME_EXCL`): never clobber a newer entry occupying `childName`!
+            if renameatx_np(qFD, isolatedName, parentFD, childName, UInt32(RENAME_EXCL)) != 0 {
+                // Leave quarantined object intact and report exact quarantine folder path
+                return .failed("Object changed during confirmation and name was reused; preserved at \(parentURL.appendingPathComponent(quarantineName).path)")
+            }
+            return .identityChanged
+        }
+
+        let isDir = (postSt.st_mode & S_IFMT) == S_IFDIR
+        if !isDir {
+            guard unlinkat(qFD, isolatedName, 0) == 0 else {
+                let err = String(cString: strerror(errno))
+                _ = renameatx_np(qFD, isolatedName, parentFD, childName, UInt32(RENAME_EXCL))
+                return .failed(err)
+            }
+            return .deleted
+        } else {
+            // Pure descriptor-relative recursive removal (ZERO path re-resolution after quarantine!)
+            if let errMsg = removeDirectoryRecursively(parentFD: qFD, name: isolatedName) {
+                return .failed("\(errMsg) (remaining contents preserved in \(parentURL.appendingPathComponent(quarantineName).path))")
+            }
+            return .deleted
+        }
+    }
+
+    /// Descriptor-pinned recursive directory remover using `openat(O_NOFOLLOW)` + `fdopendir` + `unlinkat`.
+    private static func removeDirectoryRecursively(parentFD: Int32, name: String) -> String? {
+        let dirFD = openat(parentFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard dirFD >= 0 else {
+            return String(cString: strerror(errno))
+        }
+        guard let dirStream = fdopendir(dirFD) else {
+            let err = String(cString: strerror(errno))
+            Darwin.close(dirFD)
+            return err
+        }
+        defer { closedir(dirStream) } // closes dirFD as well
+
+        var childNames: [String] = []
+        while let entryPtr = readdir(dirStream) {
+            let childName = withUnsafePointer(to: &entryPtr.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
+                    String(cString: $0)
+                }
+            }
+            if childName == "." || childName == ".." { continue }
+            childNames.append(childName)
+        }
+
+        for child in childNames {
+            var st = stat()
+            guard fstatat(dirFD, child, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
+                return String(cString: strerror(errno))
+            }
+            if (st.st_mode & S_IFMT) == S_IFDIR {
+                if let subErr = removeDirectoryRecursively(parentFD: dirFD, name: child) {
+                    return subErr
+                }
+            } else {
+                if unlinkat(dirFD, child, 0) != 0 {
+                    return String(cString: strerror(errno))
+                }
+            }
+        }
+
+        if unlinkat(parentFD, name, AT_REMOVEDIR) != 0 {
+            return String(cString: strerror(errno))
+        }
+        return nil
+    }
+
+    private func toggleHidden(_ urls: [URL], language: AppLanguage) {
+        var failures: [String] = []
         for var url in urls {
             do {
                 let values = try url.resourceValues(forKeys: [.isHiddenKey])
@@ -198,9 +583,27 @@ public final class FinderActionExecutor {
                 newValues.isHidden = !currentlyHidden
                 try url.setResourceValues(newValues)
             } catch {
-                continue
+                failures.append(url.lastPathComponent)
             }
         }
+        if !failures.isEmpty {
+            onToastMessage?(L10n.tr("common.save_failed", language: language, failures.joined(separator: ", ")))
+        }
+    }
+
+    // MARK: - Injection-Safe Custom Shell Execution
+
+    /// Encodes `OCLIX_DIR`, `OCLIX_TARGETS`, and the user's script using base64 inside a single-line POSIX command
+    /// so arbitrary quotes, backslashes, or literal newlines in file/directory names can NEVER escape AppleScript or split Terminal lines.
+    public static func buildSafeTerminalPayload(script: String, dirPath: String, targetPaths: [String]) -> String {
+        let dirB64 = Data(dirPath.utf8).base64EncodedString()
+        let targetsB64 = Data(targetPaths.joined(separator: "\n").utf8).base64EncodedString()
+        let scriptB64 = Data(script.utf8).base64EncodedString()
+        return """
+        OCLIX_DIR="$(printf %s '\(dirB64)' | /usr/bin/base64 -D)" \
+        OCLIX_TARGETS="$(printf %s '\(targetsB64)' | /usr/bin/base64 -D)" \
+        /bin/zsh -lc "$(printf %s '\(scriptB64)' | /usr/bin/base64 -D)"
+        """
     }
 
     private func runShellAction(_ action: CustomShellAction, targets: [URL], directory: URL?) {
@@ -208,45 +611,66 @@ public final class FinderActionExecutor {
         let targetPaths = targets.map(\.path)
 
         if action.runInTerminal {
-            let escapedScript = action.script
-                .replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "\"", with: "\\\"")
-            let envPrefix = "export OCLIX_DIR=\(shellQuote(dirPath)); export OCLIX_TARGETS=\(shellQuote(targetPaths.joined(separator: "\n"))); "
-            let appleScript = """
-            tell application "Terminal"
-                activate
-                do script "\(envPrefix)\(escapedScript)"
-            end tell
+            // Fixed AppleScript source taking payload strictly via `on run argv` — zero string interpolation into AppleScript!
+            let safeCommand = Self.buildSafeTerminalPayload(script: action.script, dirPath: dirPath, targetPaths: targetPaths)
+            let fixedAppleScript = """
+            on run argv
+                tell application "Terminal"
+                    activate
+                    do script (item 1 of argv)
+                end tell
+            end run
             """
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            proc.arguments = ["-e", appleScript]
-            try? proc.run()
+            Task.detached { [weak self] in
+                do {
+                    let res = try ProcessRunner.run(
+                        executablePath: "/usr/bin/osascript",
+                        arguments: ["-e", fixedAppleScript, "--", safeCommand],
+                        timeoutSeconds: 20
+                    )
+                    if res.terminationStatus != 0 {
+                        let msg = res.stderrString.isEmpty ? "Terminal launch failed" : res.stderrString
+                        await MainActor.run { [weak self] in
+                            self?.onToastMessage?(msg)
+                        }
+                    }
+                } catch {
+                    let msg = error.localizedDescription
+                    await MainActor.run { [weak self] in
+                        self?.onToastMessage?(msg)
+                    }
+                }
+            }
         } else {
-            Task.detached {
-                let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
-                proc.arguments = ["-lc", action.script]
+            Task.detached { [weak self] in
                 var env = ProcessInfo.processInfo.environment
                 env["OCLIX_DIR"] = dirPath
                 env["OCLIX_TARGETS"] = targetPaths.joined(separator: "\n")
-                proc.environment = env
-                proc.currentDirectoryURL = URL(fileURLWithPath: dirPath)
-                try? proc.run()
-                proc.waitUntilExit()
+                do {
+                    let res = try ProcessRunner.run(
+                        executablePath: "/bin/zsh",
+                        arguments: ["-lc", action.script],
+                        environment: env,
+                        currentDirectoryURL: URL(fileURLWithPath: dirPath),
+                        timeoutSeconds: 60
+                    )
+                    if res.terminationStatus != 0 {
+                        let msg = res.stderrString.isEmpty ? "Shell exit code \(res.terminationStatus)" : res.stderrString
+                        await MainActor.run { [weak self] in
+                            self?.onToastMessage?(msg)
+                        }
+                    }
+                } catch {
+                    let msg = error.localizedDescription
+                    await MainActor.run { [weak self] in
+                        self?.onToastMessage?(msg)
+                    }
+                }
             }
         }
     }
 
     private func isDirectory(_ url: URL) -> Bool {
         (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-    }
-
-    private func parseShellArguments(_ raw: String) -> [String] {
-        raw.split(separator: " ").map(String.init)
-    }
-
-    private func shellQuote(_ str: String) -> String {
-        "'\(str.replacingOccurrences(of: "'", with: "'\\''"))'"
     }
 }

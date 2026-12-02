@@ -1,9 +1,10 @@
 import Foundation
 import OclixCore
 
-public enum OnlineTranslationError: LocalizedError {
+public enum OnlineTranslationError: LocalizedError, Sendable {
     case missingAPIKey(String)
-    case invalidEndpoint
+    case invalidEndpoint(String)
+    case unsupportedLanguagePair(String)
     case httpError(Int, String)
     case malformedResponse
 
@@ -11,10 +12,13 @@ public enum OnlineTranslationError: LocalizedError {
         switch self {
         case .missingAPIKey(let engine):
             return "API Key is not configured for \(engine)."
-        case .invalidEndpoint:
-            return "Invalid translation API endpoint URL."
+        case .invalidEndpoint(let detail):
+            return detail
+        case .unsupportedLanguagePair(let detail):
+            return detail
         case .httpError(let code, let body):
-            return "HTTP \(code): \(body.prefix(160))"
+            let sanitized = body.replacingOccurrences(of: "\n", with: " ").prefix(120)
+            return "HTTP \(code): \(sanitized)"
         case .malformedResponse:
             return "Unexpected response payload from translation service."
         }
@@ -26,6 +30,7 @@ public enum OnlineTranslationProvider {
         text: String,
         sourceCode: String,
         targetCode: String,
+        explicitSourceLanguage: Bool,
         engine: TranslationEngineKind,
         config: OnlineTranslationConfig
     ) async throws -> String {
@@ -33,32 +38,144 @@ public enum OnlineTranslationProvider {
         case .appleOffline:
             return text
         case .openAICompatible:
-            return try await translateOpenAI(text: text, targetCode: targetCode, config: config)
+            return try await translateChunked(text: text, maxUTF8Bytes: 6000) { chunk in
+                try await translateOpenAI(
+                    text: chunk,
+                    sourceCode: sourceCode,
+                    targetCode: targetCode,
+                    explicitSource: explicitSourceLanguage,
+                    config: config
+                )
+            }
         case .deepL:
-            return try await translateDeepL(text: text, targetCode: targetCode, config: config)
+            return try await translateChunked(text: text, maxUTF8Bytes: 24_000) { chunk in
+                try await translateDeepL(
+                    text: chunk,
+                    sourceCode: sourceCode,
+                    targetCode: targetCode,
+                    explicitSource: explicitSourceLanguage,
+                    config: config
+                )
+            }
         case .googleWeb:
-            return try await translateGoogleWeb(text: text, sourceCode: sourceCode, targetCode: targetCode)
+            return try await translateChunked(text: text, maxUTF8Bytes: 1200) { chunk in
+                try await translateGoogleWeb(
+                    text: chunk,
+                    sourceCode: sourceCode,
+                    targetCode: targetCode
+                )
+            }
         }
+    }
+
+    public struct TextChunk: Equatable, Sendable {
+        public let text: String
+        public let trailingSeparator: String
+    }
+
+    /// Splits long documents along paragraph boundaries while preserving exact separators
+    /// so hard-split oversized paragraphs do not acquire artificial blank lines upon reassembly.
+    public static func chunkTextWithBoundaries(_ text: String, maxUTF8Bytes: Int) -> [TextChunk] {
+        guard text.utf8.count > maxUTF8Bytes else {
+            return [TextChunk(text: text, trailingSeparator: "")]
+        }
+        let paragraphs = text.components(separatedBy: "\n\n")
+        var chunks: [TextChunk] = []
+        var buffer = ""
+
+        func flushBuffer(trailing: String) {
+            if !buffer.isEmpty {
+                chunks.append(TextChunk(text: buffer, trailingSeparator: trailing))
+                buffer = ""
+            }
+        }
+
+        for (pIdx, para) in paragraphs.enumerated() {
+            let isLastPara = (pIdx == paragraphs.count - 1)
+            let paraTrailing = isLastPara ? "" : "\n\n"
+
+            let candidate = buffer.isEmpty ? para : "\(buffer)\n\n\(para)"
+            if candidate.utf8.count <= maxUTF8Bytes {
+                buffer = candidate
+                continue
+            }
+            flushBuffer(trailing: "\n\n")
+
+            if para.utf8.count <= maxUTF8Bytes {
+                buffer = para
+                continue
+            }
+
+            // Oversized single paragraph: split without introducing synthetic `\n\n` breaks
+            var piece = ""
+            for ch in para {
+                let next = piece + String(ch)
+                if next.utf8.count > maxUTF8Bytes && !piece.isEmpty {
+                    chunks.append(TextChunk(text: piece, trailingSeparator: ""))
+                    piece = String(ch)
+                } else {
+                    piece = next
+                }
+            }
+            if !piece.isEmpty {
+                chunks.append(TextChunk(text: piece, trailingSeparator: paraTrailing))
+            }
+        }
+        flushBuffer(trailing: "")
+        return chunks
+    }
+
+    public static func chunkText(_ text: String, maxUTF8Bytes: Int) -> [String] {
+        chunkTextWithBoundaries(text, maxUTF8Bytes: maxUTF8Bytes).map(\.text)
+    }
+
+    private static func translateChunked(
+        text: String,
+        maxUTF8Bytes: Int,
+        worker: (String) async throws -> String
+    ) async throws -> String {
+        let chunks = chunkTextWithBoundaries(text, maxUTF8Bytes: maxUTF8Bytes)
+        var combined = ""
+        for (idx, chunk) in chunks.enumerated() {
+            try Task.checkCancellation()
+            let translated = try await worker(chunk.text)
+            combined += translated
+            if idx < chunks.count - 1 {
+                combined += chunk.trailingSeparator
+            }
+        }
+        return combined
     }
 
     private static func translateOpenAI(
         text: String,
+        sourceCode: String,
         targetCode: String,
+        explicitSource: Bool,
         config: OnlineTranslationConfig
     ) async throws -> String {
-        guard let url = URL(string: config.openAIEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-            throw OnlineTranslationError.invalidEndpoint
+        let trimmedEndpoint = config.openAIEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard KeychainSecretStore.validatedOrigin(forEndpoint: trimmedEndpoint) != nil,
+              let url = URL(string: trimmedEndpoint),
+              let host = url.host else {
+            throw OnlineTranslationError.invalidEndpoint(
+                "Invalid endpoint URL. Remote endpoints must use HTTPS; HTTP is only allowed on localhost/127.0.0.1."
+            )
         }
-        let isLocalhost = (url.host == "127.0.0.1" || url.host == "localhost")
-        let key = config.openAIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let isLocalhost = KeychainSecretStore.isLoopbackHost(host)
+        // Always fetch credential strictly bound to this exact origin from macOS Keychain
+        let key = config.currentOpenAIKey().trimmingCharacters(in: .whitespacesAndNewlines)
         if key.isEmpty && !isLocalhost {
-            throw OnlineTranslationError.missingAPIKey("OpenAI-Compatible API")
+            throw OnlineTranslationError.missingAPIKey("OpenAI-Compatible API (\(host))")
         }
 
         let targetName = SupportedLanguageOption.all.first(where: { $0.code == targetCode })?.nameEn ?? targetCode
+        let sourceName = SupportedLanguageOption.all.first(where: { $0.code == sourceCode })?.nameEn ?? sourceCode
+        let sourceClause = explicitSource ? "Source language: \(sourceName). " : ""
         let systemPrompt = config.openAISystemPrompt.isEmpty
-            ? "You are a precise translator. Translate the user text into \(targetName). Output only the translation."
-            : "\(config.openAISystemPrompt)\nTarget language: \(targetName)."
+            ? "You are a precise translator. \(sourceClause)Translate the user text into \(targetName). Output only the translation."
+            : "\(config.openAISystemPrompt)\n\(sourceClause)Target language: \(targetName)."
 
         let body: [String: Any] = [
             "model": config.openAIModel.isEmpty ? "gpt-4o-mini" : config.openAIModel,
@@ -78,7 +195,7 @@ public enum OnlineTranslationProvider {
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await SameOriginSession.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw OnlineTranslationError.malformedResponse }
         guard (200...299).contains(http.statusCode) else {
             throw OnlineTranslationError.httpError(http.statusCode, String(data: data, encoding: .utf8) ?? "")
@@ -96,22 +213,34 @@ public enum OnlineTranslationProvider {
 
     private static func translateDeepL(
         text: String,
+        sourceCode: String,
         targetCode: String,
+        explicitSource: Bool,
         config: OnlineTranslationConfig
     ) async throws -> String {
-        let key = config.deepLKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = config.currentDeepLKey().trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else {
             throw OnlineTranslationError.missingAPIKey("DeepL")
         }
 
         let host = config.deepLUseFreeAPI ? "https://api-free.deepl.com/v2/translate" : "https://api.deepl.com/v2/translate"
-        guard let url = URL(string: host) else { throw OnlineTranslationError.invalidEndpoint }
+        guard let url = URL(string: host) else {
+            throw OnlineTranslationError.invalidEndpoint("Invalid DeepL endpoint URL.")
+        }
 
-        let deepLTarget = mapToDeepLCode(targetCode)
-        let payload: [String: Any] = [
+        guard let deepLTarget = mapToDeepLTargetCode(targetCode) else {
+            throw OnlineTranslationError.unsupportedLanguagePair("DeepL does not support target language '\(targetCode)'.")
+        }
+        var payload: [String: Any] = [
             "text": [text],
             "target_lang": deepLTarget
         ]
+        if explicitSource {
+            guard let deepLSource = mapToDeepLSourceCode(sourceCode) else {
+                throw OnlineTranslationError.unsupportedLanguagePair("DeepL does not support fixed source language '\(sourceCode)'.")
+            }
+            payload["source_lang"] = deepLSource
+        }
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -120,7 +249,7 @@ public enum OnlineTranslationProvider {
         request.setValue("DeepL-Auth-Key \(key)", forHTTPHeaderField: "Authorization")
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await SameOriginSession.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw OnlineTranslationError.malformedResponse }
         guard (200...299).contains(http.statusCode) else {
             throw OnlineTranslationError.httpError(http.statusCode, String(data: data, encoding: .utf8) ?? "")
@@ -144,14 +273,24 @@ public enum OnlineTranslationProvider {
             URLQueryItem(name: "client", value: "gtx"),
             URLQueryItem(name: "sl", value: sourceCode.isEmpty ? "auto" : mapToGoogleCode(sourceCode)),
             URLQueryItem(name: "tl", value: mapToGoogleCode(targetCode)),
-            URLQueryItem(name: "dt", value: "t"),
-            URLQueryItem(name: "q", value: text)
+            URLQueryItem(name: "dt", value: "t")
         ]
-        guard let url = components?.url else { throw OnlineTranslationError.invalidEndpoint }
+        guard let url = components?.url else {
+            throw OnlineTranslationError.invalidEndpoint("Invalid Google Translate URL.")
+        }
+
+        // Send text in POST form body rather than GET query string to avoid URL length rejection
+        var form = URLComponents()
+        form.queryItems = [URLQueryItem(name: "q", value: text)]
+        let formBody = form.percentEncodedQuery ?? ""
 
         var request = URLRequest(url: url)
+        request.httpMethod = "POST"
         request.timeoutInterval = 15
-        let (data, response) = try await URLSession.shared.data(for: request)
+        request.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data(formBody.utf8)
+
+        let (data, response) = try await SameOriginSession.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw OnlineTranslationError.malformedResponse }
         guard (200...299).contains(http.statusCode) else {
             throw OnlineTranslationError.httpError(http.statusCode, String(data: data, encoding: .utf8) ?? "")
@@ -168,12 +307,38 @@ public enum OnlineTranslationProvider {
         return translated.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func mapToDeepLCode(_ code: String) -> String {
+    private static func mapToDeepLTargetCode(_ code: String) -> String? {
         switch code {
         case "zh-Hans": return "ZH-HANS"
         case "zh-Hant": return "ZH-HANT"
         case "en": return "EN-US"
-        default: return code.prefix(2).uppercased()
+        case "ja": return "JA"
+        case "ko": return "KO"
+        case "fr": return "FR"
+        case "de": return "DE"
+        case "es": return "ES"
+        case "it": return "IT"
+        case "pt": return "PT-BR"
+        case "ru": return "RU"
+        case "ar": return "AR"
+        default: return nil
+        }
+    }
+
+    private static func mapToDeepLSourceCode(_ code: String) -> String? {
+        switch code {
+        case "zh-Hans", "zh-Hant": return "ZH"
+        case "en": return "EN"
+        case "ja": return "JA"
+        case "ko": return "KO"
+        case "fr": return "FR"
+        case "de": return "DE"
+        case "es": return "ES"
+        case "it": return "IT"
+        case "pt": return "PT"
+        case "ru": return "RU"
+        case "ar": return "AR"
+        default: return nil
         }
     }
 
@@ -182,6 +347,64 @@ public enum OnlineTranslationProvider {
         case "zh-Hans": return "zh-CN"
         case "zh-Hant": return "zh-TW"
         default: return code
+        }
+    }
+}
+
+/// Blocks cross-origin HTTP redirects (e.g. 307/302) so Authorization headers and user text
+/// are NEVER forwarded to a different host than the user's configured origin.
+private final class SameOriginSession: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let allowedOrigin: String
+
+    private init(allowedOrigin: String) {
+        self.allowedOrigin = allowedOrigin
+    }
+
+    static func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        guard let url = request.url,
+              let origin = normalizedOriginAllowingQuery(url) else {
+            throw OnlineTranslationError.invalidEndpoint("Invalid translation request URL.")
+        }
+        let delegate = SameOriginSession(allowedOrigin: origin)
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = request.timeoutInterval
+        let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        return try await session.data(for: request)
+    }
+
+    private static func normalizedOriginAllowingQuery(_ url: URL) -> String? {
+        guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = comps.scheme?.lowercased(),
+              let host = comps.host?.lowercased(),
+              !host.isEmpty,
+              comps.user == nil, comps.password == nil else {
+            return nil
+        }
+        guard scheme == "https" || (scheme == "http" && KeychainSecretStore.isLoopbackHost(host)) else {
+            return nil
+        }
+        if let port = comps.port {
+            let def = (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
+            return def ? "\(scheme)://\(host)" : "\(scheme)://\(host):\(port)"
+        }
+        return "\(scheme)://\(host)"
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        if let nextURL = request.url,
+           let nextOrigin = Self.normalizedOriginAllowingQuery(nextURL),
+           nextOrigin == allowedOrigin {
+            completionHandler(request)
+        } else {
+            completionHandler(nil)
+            task.cancel()
         }
     }
 }

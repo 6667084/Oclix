@@ -47,7 +47,7 @@ public struct RightClickSettingsView: View {
                             }
                             Spacer()
                             Button(L10n.tr("rc.sync_finder", language: lang)) {
-                                coordinator.broadcastFinderSnapshot()
+                                coordinator.pingFinderSnapshotChanged()
                             }
                             .buttonStyle(.borderedProminent)
                         }
@@ -55,15 +55,24 @@ public struct RightClickSettingsView: View {
                     .padding(6)
                 }
 
-                // External Apps
+                // External Apps (ID-based ForEach prevents Index-Out-Of-Range crashes on delete)
                 GroupBox(L10n.tr("rc.open_with", language: lang)) {
                     VStack(spacing: 8) {
-                        ForEach(coordinator.settings.rightClick.externalApps.indices, id: \.self) { idx in
-                            let app = coordinator.settings.rightClick.externalApps[idx]
+                        let apps = coordinator.settings.rightClick.externalApps
+                        ForEach(apps) { app in
                             HStack(spacing: 10) {
                                 Toggle("", isOn: Binding(
-                                    get: { coordinator.settings.rightClick.externalApps[idx].isEnabled },
-                                    set: { val in coordinator.updateSettings { $0.rightClick.externalApps[idx].isEnabled = val } }
+                                    get: {
+                                        coordinator.settings.rightClick.externalApps
+                                            .first(where: { $0.id == app.id })?.isEnabled ?? app.isEnabled
+                                    },
+                                    set: { val in
+                                        coordinator.updateSettings { s in
+                                            if let i = s.rightClick.externalApps.firstIndex(where: { $0.id == app.id }) {
+                                                s.rightClick.externalApps[i].isEnabled = val
+                                            }
+                                        }
+                                    }
                                 ))
                                 .labelsHidden()
 
@@ -79,8 +88,17 @@ public struct RightClickSettingsView: View {
                                 Spacer()
 
                                 Picker("", selection: Binding(
-                                    get: { coordinator.settings.rightClick.externalApps[idx].placement },
-                                    set: { val in coordinator.updateSettings { $0.rightClick.externalApps[idx].placement = val } }
+                                    get: {
+                                        coordinator.settings.rightClick.externalApps
+                                            .first(where: { $0.id == app.id })?.placement ?? app.placement
+                                    },
+                                    set: { val in
+                                        coordinator.updateSettings { s in
+                                            if let i = s.rightClick.externalApps.firstIndex(where: { $0.id == app.id }) {
+                                                s.rightClick.externalApps[i].placement = val
+                                            }
+                                        }
+                                    }
                                 )) {
                                     Text(L10n.tr("rc.placement.top", language: lang)).tag(MenuPlacement.topLevel)
                                     Text(L10n.tr("rc.placement.submenu", language: lang)).tag(MenuPlacement.submenu)
@@ -89,13 +107,15 @@ public struct RightClickSettingsView: View {
                                 .frame(width: 140)
 
                                 Button(role: .destructive) {
-                                    coordinator.updateSettings { $0.rightClick.externalApps.remove(at: idx) }
+                                    coordinator.updateSettings { s in
+                                        s.rightClick.externalApps.removeAll { $0.id == app.id }
+                                    }
                                 } label: {
                                     Image(systemName: "trash")
                                 }
                                 .buttonStyle(.borderless)
                             }
-                            if idx < coordinator.settings.rightClick.externalApps.count - 1 {
+                            if app.id != apps.last?.id {
                                 Divider()
                             }
                         }
@@ -106,12 +126,21 @@ public struct RightClickSettingsView: View {
                 // Built-in Actions (including Finder -> OCR / Translate bridge)
                 GroupBox(L10n.tr("settings.rightclick", language: lang)) {
                     VStack(spacing: 8) {
-                        ForEach(coordinator.settings.rightClick.builtInActions.indices, id: \.self) { idx in
-                            let item = coordinator.settings.rightClick.builtInActions[idx]
+                        let actions = coordinator.settings.rightClick.builtInActions
+                        ForEach(actions) { item in
                             HStack {
                                 Toggle("", isOn: Binding(
-                                    get: { coordinator.settings.rightClick.builtInActions[idx].isEnabled },
-                                    set: { val in coordinator.updateSettings { $0.rightClick.builtInActions[idx].isEnabled = val } }
+                                    get: {
+                                        coordinator.settings.rightClick.builtInActions
+                                            .first(where: { $0.kind == item.kind })?.isEnabled ?? item.isEnabled
+                                    },
+                                    set: { val in
+                                        coordinator.updateSettings { s in
+                                            if let i = s.rightClick.builtInActions.firstIndex(where: { $0.kind == item.kind }) {
+                                                s.rightClick.builtInActions[i].isEnabled = val
+                                            }
+                                        }
+                                    }
                                 ))
                                 .labelsHidden()
 
@@ -125,8 +154,17 @@ public struct RightClickSettingsView: View {
                                 Spacer()
 
                                 Picker("", selection: Binding(
-                                    get: { coordinator.settings.rightClick.builtInActions[idx].placement },
-                                    set: { val in coordinator.updateSettings { $0.rightClick.builtInActions[idx].placement = val } }
+                                    get: {
+                                        coordinator.settings.rightClick.builtInActions
+                                            .first(where: { $0.kind == item.kind })?.placement ?? item.placement
+                                    },
+                                    set: { val in
+                                        coordinator.updateSettings { s in
+                                            if let i = s.rightClick.builtInActions.firstIndex(where: { $0.kind == item.kind }) {
+                                                s.rightClick.builtInActions[i].placement = val
+                                            }
+                                        }
+                                    }
                                 )) {
                                     Text(L10n.tr("rc.placement.top", language: lang)).tag(MenuPlacement.topLevel)
                                     Text(L10n.tr("rc.placement.submenu", language: lang)).tag(MenuPlacement.submenu)
@@ -134,7 +172,7 @@ public struct RightClickSettingsView: View {
                                 .labelsHidden()
                                 .frame(width: 140)
                             }
-                            if idx < coordinator.settings.rightClick.builtInActions.count - 1 {
+                            if item.id != actions.last?.id {
                                 Divider()
                             }
                         }
@@ -165,12 +203,33 @@ public struct RightClickSettingsView: View {
                         }
 
                         LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                            ForEach(coordinator.settings.rightClick.fileTemplates.indices, id: \.self) { idx in
-                                let tpl = coordinator.settings.rightClick.fileTemplates[idx]
-                                Toggle(tpl.localizedName(language: lang), isOn: Binding(
-                                    get: { coordinator.settings.rightClick.fileTemplates[idx].isEnabled },
-                                    set: { val in coordinator.updateSettings { $0.rightClick.fileTemplates[idx].isEnabled = val } }
-                                ))
+                            ForEach(coordinator.settings.rightClick.fileTemplates) { tpl in
+                                HStack {
+                                    Toggle(tpl.localizedName(language: lang), isOn: Binding(
+                                        get: {
+                                            coordinator.settings.rightClick.fileTemplates
+                                                .first(where: { $0.id == tpl.id })?.isEnabled ?? tpl.isEnabled
+                                        },
+                                        set: { val in
+                                            coordinator.updateSettings { s in
+                                                if let i = s.rightClick.fileTemplates.firstIndex(where: { $0.id == tpl.id }) {
+                                                    s.rightClick.fileTemplates[i].isEnabled = val
+                                                }
+                                            }
+                                        }
+                                    ))
+                                    Spacer()
+                                    if tpl.customTemplatePath != nil {
+                                        Button(role: .destructive) {
+                                            coordinator.updateSettings { s in
+                                                s.rightClick.fileTemplates.removeAll { $0.id == tpl.id }
+                                            }
+                                        } label: {
+                                            Image(systemName: "trash")
+                                        }
+                                        .buttonStyle(.borderless)
+                                    }
+                                }
                             }
                         }
                     }
@@ -183,18 +242,36 @@ public struct RightClickSettingsView: View {
                         HStack {
                             Text(L10n.tr("rc.quick_folders", language: lang)).font(.headline)
                             Spacer()
+                            Picker("", selection: Binding(
+                                get: { coordinator.settings.rightClick.quickFoldersPlacement },
+                                set: { val in coordinator.updateSettings { $0.rightClick.quickFoldersPlacement = val } }
+                            )) {
+                                Text(L10n.tr("rc.placement.top", language: lang)).tag(MenuPlacement.topLevel)
+                                Text(L10n.tr("rc.placement.submenu", language: lang)).tag(MenuPlacement.submenu)
+                            }
+                            .labelsHidden()
+                            .frame(width: 140)
+
                             Button(L10n.tr("rc.add_folder", language: lang)) {
                                 pickQuickFolder()
                             }
                             .controlSize(.small)
                         }
 
-                        ForEach(coordinator.settings.rightClick.quickFolders.indices, id: \.self) { idx in
-                            let folder = coordinator.settings.rightClick.quickFolders[idx]
+                        ForEach(coordinator.settings.rightClick.quickFolders) { folder in
                             HStack {
                                 Toggle("", isOn: Binding(
-                                    get: { coordinator.settings.rightClick.quickFolders[idx].isEnabled },
-                                    set: { val in coordinator.updateSettings { $0.rightClick.quickFolders[idx].isEnabled = val } }
+                                    get: {
+                                        coordinator.settings.rightClick.quickFolders
+                                            .first(where: { $0.id == folder.id })?.isEnabled ?? folder.isEnabled
+                                    },
+                                    set: { val in
+                                        coordinator.updateSettings { s in
+                                            if let i = s.rightClick.quickFolders.firstIndex(where: { $0.id == folder.id }) {
+                                                s.rightClick.quickFolders[i].isEnabled = val
+                                            }
+                                        }
+                                    }
                                 ))
                                 .labelsHidden()
                                 Image(systemName: "folder.fill").foregroundStyle(.blue)
@@ -204,7 +281,9 @@ public struct RightClickSettingsView: View {
                                 }
                                 Spacer()
                                 Button(role: .destructive) {
-                                    coordinator.updateSettings { $0.rightClick.quickFolders.remove(at: idx) }
+                                    coordinator.updateSettings { s in
+                                        s.rightClick.quickFolders.removeAll { $0.id == folder.id }
+                                    }
                                 } label: {
                                     Image(systemName: "trash")
                                 }
@@ -221,6 +300,16 @@ public struct RightClickSettingsView: View {
                         HStack {
                             Text(L10n.tr("rc.custom_shell", language: lang)).font(.headline)
                             Spacer()
+                            Picker("", selection: Binding(
+                                get: { coordinator.settings.rightClick.customShellPlacement },
+                                set: { val in coordinator.updateSettings { $0.rightClick.customShellPlacement = val } }
+                            )) {
+                                Text(L10n.tr("rc.placement.top", language: lang)).tag(MenuPlacement.topLevel)
+                                Text(L10n.tr("rc.placement.submenu", language: lang)).tag(MenuPlacement.submenu)
+                            }
+                            .labelsHidden()
+                            .frame(width: 140)
+
                             Button(L10n.tr("rc.add_shell", language: lang)) {
                                 showingAddShell.toggle()
                             }
@@ -229,16 +318,20 @@ public struct RightClickSettingsView: View {
 
                         if showingAddShell {
                             VStack(alignment: .leading, spacing: 8) {
-                                TextField("Name", text: $newShellName).textFieldStyle(.roundedBorder)
-                                TextField("Shell command (vars: $OCLIX_DIR, $OCLIX_TARGETS)", text: $newShellScript).textFieldStyle(.roundedBorder)
+                                TextField(L10n.tr("rc.shell.name_placeholder", language: lang), text: $newShellName)
+                                    .textFieldStyle(.roundedBorder)
+                                TextField(L10n.tr("rc.shell.script_placeholder", language: lang), text: $newShellScript)
+                                    .textFieldStyle(.roundedBorder)
                                 HStack {
-                                    Toggle("Run in Terminal", isOn: $newShellInTerminal)
+                                    Toggle(L10n.tr("rc.shell.run_in_terminal", language: lang), isOn: $newShellInTerminal)
                                     Spacer()
                                     Button(L10n.tr("common.ok", language: lang)) {
-                                        guard !newShellName.isEmpty, !newShellScript.isEmpty else { return }
+                                        let trimmedName = newShellName.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        let trimmedScript = newShellScript.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        guard !trimmedName.isEmpty, !trimmedScript.isEmpty else { return }
                                         let item = CustomShellAction(
-                                            name: newShellName,
-                                            script: newShellScript,
+                                            name: trimmedName,
+                                            script: trimmedScript,
                                             runInTerminal: newShellInTerminal
                                         )
                                         coordinator.updateSettings { $0.rightClick.customShellActions.append(item) }
@@ -254,12 +347,20 @@ public struct RightClickSettingsView: View {
                             .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
                         }
 
-                        ForEach(coordinator.settings.rightClick.customShellActions.indices, id: \.self) { idx in
-                            let sh = coordinator.settings.rightClick.customShellActions[idx]
+                        ForEach(coordinator.settings.rightClick.customShellActions) { sh in
                             HStack {
                                 Toggle("", isOn: Binding(
-                                    get: { coordinator.settings.rightClick.customShellActions[idx].isEnabled },
-                                    set: { val in coordinator.updateSettings { $0.rightClick.customShellActions[idx].isEnabled = val } }
+                                    get: {
+                                        coordinator.settings.rightClick.customShellActions
+                                            .first(where: { $0.id == sh.id })?.isEnabled ?? sh.isEnabled
+                                    },
+                                    set: { val in
+                                        coordinator.updateSettings { s in
+                                            if let i = s.rightClick.customShellActions.firstIndex(where: { $0.id == sh.id }) {
+                                                s.rightClick.customShellActions[i].isEnabled = val
+                                            }
+                                        }
+                                    }
                                 ))
                                 .labelsHidden()
                                 VStack(alignment: .leading) {
@@ -268,7 +369,9 @@ public struct RightClickSettingsView: View {
                                 }
                                 Spacer()
                                 Button(role: .destructive) {
-                                    coordinator.updateSettings { $0.rightClick.customShellActions.remove(at: idx) }
+                                    coordinator.updateSettings { s in
+                                        s.rightClick.customShellActions.removeAll { $0.id == sh.id }
+                                    }
                                 } label: {
                                     Image(systemName: "trash")
                                 }
@@ -284,6 +387,7 @@ public struct RightClickSettingsView: View {
     }
 
     private func pickExternalApp() {
+        NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.application]
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
@@ -299,6 +403,7 @@ public struct RightClickSettingsView: View {
     }
 
     private func pickQuickFolder() {
+        NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -309,6 +414,7 @@ public struct RightClickSettingsView: View {
     }
 
     private func pickCustomTemplate() {
+        NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false

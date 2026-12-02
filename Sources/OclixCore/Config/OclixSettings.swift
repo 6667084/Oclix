@@ -56,6 +56,26 @@ public struct OCRSettings: Codable, Equatable, Sendable {
         self.customWords = customWords
         self.playCaptureSound = playCaptureSound
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case feedbackMode, formattingMode, normalizeCJKSpacing, freezeScreenOnCapture
+        case detectBarcodesAndQR, promptOpenQRLinks, preferredLanguages, customWords, playCaptureSound
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        feedbackMode = try c.decodeIfPresent(OCRFeedbackMode.self, forKey: .feedbackMode) ?? .toastPreview
+        formattingMode = try c.decodeIfPresent(TextFormattingMode.self, forKey: .formattingMode) ?? .smartParagraph
+        normalizeCJKSpacing = try c.decodeIfPresent(Bool.self, forKey: .normalizeCJKSpacing) ?? true
+        freezeScreenOnCapture = try c.decodeIfPresent(Bool.self, forKey: .freezeScreenOnCapture) ?? true
+        detectBarcodesAndQR = try c.decodeIfPresent(Bool.self, forKey: .detectBarcodesAndQR) ?? true
+        promptOpenQRLinks = try c.decodeIfPresent(Bool.self, forKey: .promptOpenQRLinks) ?? true
+        preferredLanguages = try c.decodeIfPresent([String].self, forKey: .preferredLanguages)
+            ?? ["zh-Hans", "en-US", "zh-Hant", "ja-JP", "ko-KR"]
+        customWords = try c.decodeIfPresent([String].self, forKey: .customWords)
+            ?? ["Oclix", "SwiftUI", "macOS", "FinderSync", "GitHub"]
+        playCaptureSound = try c.decodeIfPresent(Bool.self, forKey: .playCaptureSound) ?? false
+    }
 }
 
 public struct TranslationSettings: Codable, Equatable, Sendable {
@@ -70,7 +90,6 @@ public struct TranslationSettings: Codable, Equatable, Sendable {
     public var showDictionaryDefinitions: Bool
     public var autoSpeakWords: Bool
     public var speechAccent: SpeechAccent
-    public var showDebugOCRBox: Bool
     public var onlineConfig: OnlineTranslationConfig
 
     public init(
@@ -85,7 +104,6 @@ public struct TranslationSettings: Codable, Equatable, Sendable {
         showDictionaryDefinitions: Bool = true,
         autoSpeakWords: Bool = false,
         speechAccent: SpeechAccent = .american,
-        showDebugOCRBox: Bool = false,
         onlineConfig: OnlineTranslationConfig = OnlineTranslationConfig()
     ) {
         self.engine = engine
@@ -99,13 +117,34 @@ public struct TranslationSettings: Codable, Equatable, Sendable {
         self.showDictionaryDefinitions = showDictionaryDefinitions
         self.autoSpeakWords = autoSpeakWords
         self.speechAccent = speechAccent
-        self.showDebugOCRBox = showDebugOCRBox
         self.onlineConfig = onlineConfig
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case engine, directionMode, fixedSourceLanguage, fixedTargetLanguage
+        case hoverEnabled, hoverTriggerKey, hoverTriggerMode, selectionTranslateEnabled
+        case showDictionaryDefinitions, autoSpeakWords, speechAccent, onlineConfig
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        engine = try c.decodeIfPresent(TranslationEngineKind.self, forKey: .engine) ?? .appleOffline
+        directionMode = try c.decodeIfPresent(TranslationDirectionMode.self, forKey: .directionMode) ?? .autoChineseEnglish
+        fixedSourceLanguage = try c.decodeIfPresent(String.self, forKey: .fixedSourceLanguage) ?? "en"
+        fixedTargetLanguage = try c.decodeIfPresent(String.self, forKey: .fixedTargetLanguage) ?? "zh-Hans"
+        hoverEnabled = try c.decodeIfPresent(Bool.self, forKey: .hoverEnabled) ?? true
+        hoverTriggerKey = try c.decodeIfPresent(HoverTriggerKey.self, forKey: .hoverTriggerKey) ?? .option
+        hoverTriggerMode = try c.decodeIfPresent(HoverTriggerMode.self, forKey: .hoverTriggerMode) ?? .holdContinuous
+        selectionTranslateEnabled = try c.decodeIfPresent(Bool.self, forKey: .selectionTranslateEnabled) ?? true
+        showDictionaryDefinitions = try c.decodeIfPresent(Bool.self, forKey: .showDictionaryDefinitions) ?? true
+        autoSpeakWords = try c.decodeIfPresent(Bool.self, forKey: .autoSpeakWords) ?? false
+        speechAccent = try c.decodeIfPresent(SpeechAccent.self, forKey: .speechAccent) ?? .american
+        onlineConfig = try c.decodeIfPresent(OnlineTranslationConfig.self, forKey: .onlineConfig) ?? OnlineTranslationConfig()
     }
 }
 
 public struct OclixSettings: Codable, Equatable, Sendable {
-    public static let schemaVersion = 1
+    public static let schemaVersion = 2
 
     public var version: Int
     public var language: AppLanguage
@@ -113,6 +152,10 @@ public struct OclixSettings: Codable, Equatable, Sendable {
     public var showDockIcon: Bool
     public var launchAtLogin: Bool
     public var hasCompletedOnboarding: Bool
+
+    // Auto-updates & External Automation Safety
+    public var autoCheckUpdates: Bool
+    public var allowExternalSensitiveURLActions: Bool
 
     // Independent module toggles
     public var enableRightClickModule: Bool
@@ -138,6 +181,8 @@ public struct OclixSettings: Codable, Equatable, Sendable {
         showDockIcon: Bool = false,
         launchAtLogin: Bool = false,
         hasCompletedOnboarding: Bool = false,
+        autoCheckUpdates: Bool = true,
+        allowExternalSensitiveURLActions: Bool = false,
         enableRightClickModule: Bool = true,
         enableOCRModule: Bool = true,
         enableTranslationModule: Bool = true,
@@ -154,6 +199,8 @@ public struct OclixSettings: Codable, Equatable, Sendable {
         self.showDockIcon = showDockIcon
         self.launchAtLogin = launchAtLogin
         self.hasCompletedOnboarding = hasCompletedOnboarding
+        self.autoCheckUpdates = autoCheckUpdates
+        self.allowExternalSensitiveURLActions = allowExternalSensitiveURLActions
         self.enableRightClickModule = enableRightClickModule
         self.enableOCRModule = enableOCRModule
         self.enableTranslationModule = enableTranslationModule
@@ -165,6 +212,34 @@ public struct OclixSettings: Codable, Equatable, Sendable {
         self.translation = translation
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case version, language, appearance, showDockIcon, launchAtLogin, hasCompletedOnboarding
+        case autoCheckUpdates, allowExternalSensitiveURLActions
+        case enableRightClickModule, enableOCRModule, enableTranslationModule
+        case saveHistory, historyRetentionDays, shortcuts, rightClick, ocr, translation
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? OclixSettings.schemaVersion
+        language = try c.decodeIfPresent(AppLanguage.self, forKey: .language) ?? .system
+        appearance = try c.decodeIfPresent(AppAppearance.self, forKey: .appearance) ?? .system
+        showDockIcon = try c.decodeIfPresent(Bool.self, forKey: .showDockIcon) ?? false
+        launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
+        hasCompletedOnboarding = try c.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding) ?? false
+        autoCheckUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
+        allowExternalSensitiveURLActions = try c.decodeIfPresent(Bool.self, forKey: .allowExternalSensitiveURLActions) ?? false
+        enableRightClickModule = try c.decodeIfPresent(Bool.self, forKey: .enableRightClickModule) ?? true
+        enableOCRModule = try c.decodeIfPresent(Bool.self, forKey: .enableOCRModule) ?? true
+        enableTranslationModule = try c.decodeIfPresent(Bool.self, forKey: .enableTranslationModule) ?? true
+        saveHistory = try c.decodeIfPresent(Bool.self, forKey: .saveHistory) ?? true
+        historyRetentionDays = try c.decodeIfPresent(Int.self, forKey: .historyRetentionDays) ?? 30
+        shortcuts = try c.decodeIfPresent([ShortcutAction: KeyCombo].self, forKey: .shortcuts) ?? OclixSettings.defaultShortcuts
+        rightClick = try c.decodeIfPresent(RightClickSettings.self, forKey: .rightClick) ?? RightClickSettings()
+        ocr = try c.decodeIfPresent(OCRSettings.self, forKey: .ocr) ?? OCRSettings()
+        translation = try c.decodeIfPresent(TranslationSettings.self, forKey: .translation) ?? TranslationSettings()
+    }
+
     public static var defaultShortcuts: [ShortcutAction: KeyCombo] {
         var map: [ShortcutAction: KeyCombo] = [:]
         for action in ShortcutAction.allCases {
@@ -173,13 +248,45 @@ public struct OclixSettings: Codable, Equatable, Sendable {
         return map
     }
 
+    /// Produces a minimized menu snapshot for `OclixFinderSync.appex`.
+    /// Omits scripts, environment variables, app launch arguments, and credentials.
     public func makeFinderSnapshot() -> FinderMenuSnapshot {
         FinderMenuSnapshot(
             isEnabled: enableRightClickModule,
             enableOCRBridge: enableOCRModule,
             enableTranslateBridge: enableTranslationModule,
             language: language,
-            rightClick: rightClick
+            iconStyle: rightClick.iconStyle,
+            newFilePlacement: rightClick.newFilePlacement,
+            quickFoldersPlacement: rightClick.quickFoldersPlacement,
+            customShellPlacement: rightClick.customShellPlacement,
+            externalApps: rightClick.externalApps
+                .filter(\.isEnabled)
+                .map {
+                    FinderMenuAppDescriptor(
+                        id: $0.id,
+                        name: $0.name,
+                        appPath: $0.appPath,
+                        symbolName: $0.symbolName,
+                        placement: $0.placement
+                    )
+                },
+            fileTemplates: rightClick.fileTemplates
+                .filter(\.isEnabled)
+                .map {
+                    FinderMenuSimpleDescriptor(id: $0.id, title: $0.localizedName(language: language))
+                },
+            quickFolders: rightClick.quickFolders
+                .filter(\.isEnabled)
+                .map {
+                    FinderMenuSimpleDescriptor(id: $0.id, title: $0.name)
+                },
+            customShellActions: rightClick.customShellActions
+                .filter(\.isEnabled)
+                .map {
+                    FinderMenuSimpleDescriptor(id: $0.id, title: $0.name)
+                },
+            builtInActions: rightClick.builtInActions
         )
     }
 }

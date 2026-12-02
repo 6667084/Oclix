@@ -1,14 +1,14 @@
 cask "oclix" do
-  version "1.0.0"
+  version "1.1.0"
 
   on_arm do
     url "https://github.com/6667084/Oclix/releases/download/v#{version}/Oclix-#{version}-arm64.dmg"
-    sha256 "a8fc59ea54e41e0e2ad195f4890c0b2d7020d89aed08d9868ff22feed44ff440"
+    sha256 "5bf736520bb20e33e3ece5d7dd3c2518e1e40d9e9c2e441235e322b0c330fff9"
   end
 
   on_intel do
     url "https://github.com/6667084/Oclix/releases/download/v#{version}/Oclix-#{version}-universal.dmg"
-    sha256 "1017874c5d6da3cc5f192ed0cac4627ead1ac1638300aedefccf6e87753f2fc8"
+    sha256 "4bd16d23fc96baa530a00505580e06ba043c6573c91ab715ab594a4e419ed29d"
   end
 
   name "Oclix"
@@ -24,5 +24,6 @@ cask "oclix" do
     "~/Library/Application Support/Oclix",
     "~/Library/Preferences/io.github.6667084.oclix.plist",
     "~/Library/Preferences/io.github.6667084.oclix.FinderSync.plist",
+    "~/Library/Containers/io.github.6667084.oclix.FinderSync",
   ]
 end

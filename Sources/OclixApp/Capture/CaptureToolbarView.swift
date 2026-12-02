@@ -3,6 +3,8 @@ import SwiftUI
 
 public struct CaptureToolbarView: View {
     public let language: AppLanguage
+    public let enableOCR: Bool
+    public let enableTranslate: Bool
     @Binding public var activeTool: AnnotationTool
     public let canUndo: Bool
     public let onOCR: () -> Void
@@ -15,6 +17,8 @@ public struct CaptureToolbarView: View {
 
     public init(
         language: AppLanguage,
+        enableOCR: Bool = true,
+        enableTranslate: Bool = true,
         activeTool: Binding<AnnotationTool>,
         canUndo: Bool,
         onOCR: @escaping () -> Void,
@@ -26,6 +30,8 @@ public struct CaptureToolbarView: View {
         onCancel: @escaping () -> Void
     ) {
         self.language = language
+        self.enableOCR = enableOCR
+        self.enableTranslate = enableTranslate
         self._activeTool = activeTool
         self.canUndo = canUndo
         self.onOCR = onOCR
@@ -39,20 +45,26 @@ public struct CaptureToolbarView: View {
 
     public var body: some View {
         HStack(spacing: 6) {
-            primaryActionButton(
-                title: L10n.tr("capture.ocr", language: language),
-                symbol: "text.viewfinder",
-                tint: .blue,
-                action: onOCR
-            )
-            primaryActionButton(
-                title: L10n.tr("capture.translate", language: language),
-                symbol: "translate",
-                tint: .green,
-                action: onTranslate
-            )
+            if enableOCR {
+                primaryActionButton(
+                    title: L10n.tr("capture.ocr", language: language),
+                    symbol: "text.viewfinder",
+                    tint: .blue,
+                    action: onOCR
+                )
+            }
+            if enableTranslate {
+                primaryActionButton(
+                    title: L10n.tr("capture.translate", language: language),
+                    symbol: "translate",
+                    tint: .green,
+                    action: onTranslate
+                )
+            }
 
-            Divider().frame(height: 20)
+            if enableOCR || enableTranslate {
+                Divider().frame(height: 20)
+            }
 
             toolButton(
                 tool: .rectangle,

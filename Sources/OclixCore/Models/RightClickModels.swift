@@ -37,6 +37,7 @@ public struct ExternalAppItem: Codable, Identifiable, Equatable, Sendable {
     public var bundleIdentifier: String
     public var appPath: String
     public var arguments: String
+    public var argumentsList: [String]
     public var environmentVariables: [String: String]
     public var category: AppCategory
     public var isTerminal: Bool
@@ -51,6 +52,7 @@ public struct ExternalAppItem: Codable, Identifiable, Equatable, Sendable {
         bundleIdentifier: String,
         appPath: String,
         arguments: String = "",
+        argumentsList: [String] = [],
         environmentVariables: [String: String] = [:],
         category: AppCategory = .custom,
         isTerminal: Bool = false,
@@ -64,6 +66,7 @@ public struct ExternalAppItem: Codable, Identifiable, Equatable, Sendable {
         self.bundleIdentifier = bundleIdentifier
         self.appPath = appPath
         self.arguments = arguments
+        self.argumentsList = argumentsList
         self.environmentVariables = environmentVariables
         self.category = category
         self.isTerminal = isTerminal
@@ -71,6 +74,39 @@ public struct ExternalAppItem: Codable, Identifiable, Equatable, Sendable {
         self.placement = placement
         self.isEnabled = isEnabled
         self.symbolName = symbolName
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, bundleIdentifier, appPath, arguments, argumentsList
+        case environmentVariables, category, isTerminal, terminalOpenMode
+        case placement, isEnabled, symbolName
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        name = try c.decode(String.self, forKey: .name)
+        bundleIdentifier = try c.decodeIfPresent(String.self, forKey: .bundleIdentifier) ?? ""
+        appPath = try c.decode(String.self, forKey: .appPath)
+        arguments = try c.decodeIfPresent(String.self, forKey: .arguments) ?? ""
+        argumentsList = try c.decodeIfPresent([String].self, forKey: .argumentsList) ?? []
+        environmentVariables = try c.decodeIfPresent([String: String].self, forKey: .environmentVariables) ?? [:]
+        category = try c.decodeIfPresent(AppCategory.self, forKey: .category) ?? .custom
+        isTerminal = try c.decodeIfPresent(Bool.self, forKey: .isTerminal) ?? false
+        terminalOpenMode = try c.decodeIfPresent(TerminalOpenMode.self, forKey: .terminalOpenMode) ?? .automatic
+        placement = try c.decodeIfPresent(MenuPlacement.self, forKey: .placement) ?? .topLevel
+        isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        symbolName = try c.decodeIfPresent(String.self, forKey: .symbolName) ?? "app.dashed"
+    }
+
+    /// Resolves structured argument list, migrating legacy string arguments via quote-aware parser.
+    public func resolvedArguments() throws -> [String] {
+        if !argumentsList.isEmpty {
+            return argumentsList
+        }
+        let trimmed = arguments.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        return try ShellArgumentParser.parse(trimmed)
     }
 }
 
@@ -213,6 +249,7 @@ public struct RightClickSettings: Codable, Equatable, Sendable {
     public var newFilePlacement: MenuPlacement
     public var quickFoldersPlacement: MenuPlacement
     public var customShellPlacement: MenuPlacement
+    public var hasScannedInitialApps: Bool
     public var externalApps: [ExternalAppItem]
     public var fileTemplates: [FileTemplateItem]
     public var quickFolders: [QuickFolderItem]
@@ -224,6 +261,7 @@ public struct RightClickSettings: Codable, Equatable, Sendable {
         newFilePlacement: MenuPlacement = .topLevel,
         quickFoldersPlacement: MenuPlacement = .submenu,
         customShellPlacement: MenuPlacement = .submenu,
+        hasScannedInitialApps: Bool = false,
         externalApps: [ExternalAppItem] = [],
         fileTemplates: [FileTemplateItem] = PresetCatalog.defaultFileTemplates,
         quickFolders: [QuickFolderItem] = PresetCatalog.defaultQuickFolders,
@@ -234,21 +272,79 @@ public struct RightClickSettings: Codable, Equatable, Sendable {
         self.newFilePlacement = newFilePlacement
         self.quickFoldersPlacement = quickFoldersPlacement
         self.customShellPlacement = customShellPlacement
+        self.hasScannedInitialApps = hasScannedInitialApps
         self.externalApps = externalApps
         self.fileTemplates = fileTemplates
         self.quickFolders = quickFolders
         self.customShellActions = customShellActions
         self.builtInActions = builtInActions
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case iconStyle, newFilePlacement, quickFoldersPlacement, customShellPlacement
+        case hasScannedInitialApps, externalApps, fileTemplates, quickFolders
+        case customShellActions, builtInActions
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        iconStyle = try c.decodeIfPresent(MenuIconStyle.self, forKey: .iconStyle) ?? .original
+        newFilePlacement = try c.decodeIfPresent(MenuPlacement.self, forKey: .newFilePlacement) ?? .topLevel
+        quickFoldersPlacement = try c.decodeIfPresent(MenuPlacement.self, forKey: .quickFoldersPlacement) ?? .submenu
+        customShellPlacement = try c.decodeIfPresent(MenuPlacement.self, forKey: .customShellPlacement) ?? .submenu
+        externalApps = try c.decodeIfPresent([ExternalAppItem].self, forKey: .externalApps) ?? []
+        hasScannedInitialApps = try c.decodeIfPresent(Bool.self, forKey: .hasScannedInitialApps) ?? !externalApps.isEmpty
+        fileTemplates = try c.decodeIfPresent([FileTemplateItem].self, forKey: .fileTemplates) ?? PresetCatalog.defaultFileTemplates
+        quickFolders = try c.decodeIfPresent([QuickFolderItem].self, forKey: .quickFolders) ?? PresetCatalog.defaultQuickFolders
+        customShellActions = try c.decodeIfPresent([CustomShellAction].self, forKey: .customShellActions) ?? PresetCatalog.defaultShellActions
+        builtInActions = try c.decodeIfPresent([BuiltInActionConfig].self, forKey: .builtInActions) ?? PresetCatalog.defaultBuiltInActions
+    }
 }
 
-/// Lightweight configuration snapshot mirrored to OclixFinderSync.appex over IPC.
+// MARK: - Minimal IPC Snapshot (Exposes ONLY menu-rendering metadata to FinderSync; zero scripts/env vars/secrets)
+
+public struct FinderMenuAppDescriptor: Codable, Equatable, Sendable, Identifiable {
+    public var id: String
+    public var name: String
+    public var appPath: String
+    public var symbolName: String
+    public var placement: MenuPlacement
+
+    public init(id: String, name: String, appPath: String, symbolName: String, placement: MenuPlacement) {
+        self.id = id
+        self.name = name
+        self.appPath = appPath
+        self.symbolName = symbolName
+        self.placement = placement
+    }
+}
+
+public struct FinderMenuSimpleDescriptor: Codable, Equatable, Sendable, Identifiable {
+    public var id: String
+    public var title: String
+
+    public init(id: String, title: String) {
+        self.id = id
+        self.title = title
+    }
+}
+
+/// Minimal configuration snapshot sent to `OclixFinderSync.appex` over authenticated IPC.
+/// Deliberately omits shell scripts, application arguments, environment variables, and credentials.
 public struct FinderMenuSnapshot: Codable, Equatable, Sendable {
     public var isEnabled: Bool
     public var enableOCRBridge: Bool
     public var enableTranslateBridge: Bool
     public var language: AppLanguage
-    public var rightClick: RightClickSettings
+    public var iconStyle: MenuIconStyle
+    public var newFilePlacement: MenuPlacement
+    public var quickFoldersPlacement: MenuPlacement
+    public var customShellPlacement: MenuPlacement
+    public var externalApps: [FinderMenuAppDescriptor]
+    public var fileTemplates: [FinderMenuSimpleDescriptor]
+    public var quickFolders: [FinderMenuSimpleDescriptor]
+    public var customShellActions: [FinderMenuSimpleDescriptor]
+    public var builtInActions: [BuiltInActionConfig]
     public var updatedAt: Date
 
     public init(
@@ -256,14 +352,50 @@ public struct FinderMenuSnapshot: Codable, Equatable, Sendable {
         enableOCRBridge: Bool,
         enableTranslateBridge: Bool,
         language: AppLanguage,
-        rightClick: RightClickSettings,
+        iconStyle: MenuIconStyle,
+        newFilePlacement: MenuPlacement,
+        quickFoldersPlacement: MenuPlacement,
+        customShellPlacement: MenuPlacement,
+        externalApps: [FinderMenuAppDescriptor],
+        fileTemplates: [FinderMenuSimpleDescriptor],
+        quickFolders: [FinderMenuSimpleDescriptor],
+        customShellActions: [FinderMenuSimpleDescriptor],
+        builtInActions: [BuiltInActionConfig],
         updatedAt: Date = Date()
     ) {
         self.isEnabled = isEnabled
         self.enableOCRBridge = enableOCRBridge
         self.enableTranslateBridge = enableTranslateBridge
         self.language = language
-        self.rightClick = rightClick
+        self.iconStyle = iconStyle
+        self.newFilePlacement = newFilePlacement
+        self.quickFoldersPlacement = quickFoldersPlacement
+        self.customShellPlacement = customShellPlacement
+        self.externalApps = externalApps
+        self.fileTemplates = fileTemplates
+        self.quickFolders = quickFolders
+        self.customShellActions = customShellActions
+        self.builtInActions = builtInActions
         self.updatedAt = updatedAt
+    }
+
+    /// Fail-closed minimal default snapshot used ONLY before the extension receives an authenticated
+    /// snapshot from the host app: disables destructive/script actions by default.
+    public static func failClosedDefault() -> FinderMenuSnapshot {
+        FinderMenuSnapshot(
+            isEnabled: false,
+            enableOCRBridge: false,
+            enableTranslateBridge: false,
+            language: .system,
+            iconStyle: .monochrome,
+            newFilePlacement: .submenu,
+            quickFoldersPlacement: .submenu,
+            customShellPlacement: .submenu,
+            externalApps: [],
+            fileTemplates: [],
+            quickFolders: [],
+            customShellActions: [],
+            builtInActions: []
+        )
     }
 }

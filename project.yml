@@ -10,8 +10,8 @@ settings:
   base:
     SWIFT_VERSION: "6.0"
     MACOSX_DEPLOYMENT_TARGET: "15.0"
-    MARKETING_VERSION: "1.0.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "1.1.0"
+    CURRENT_PROJECT_VERSION: "10100"
     ARCHS: "arm64 x86_64"
     ONLY_ACTIVE_ARCH: NO
     CODE_SIGN_IDENTITY: "-"
@@ -23,6 +23,8 @@ targets:
     platform: macOS
     sources:
       - path: Sources/OclixCore
+    dependencies:
+      - sdk: Security.framework
     settings:
       base:
         APPLICATION_EXTENSION_API_ONLY: YES
@@ -32,17 +34,17 @@ targets:
     platform: macOS
     sources:
       - path: Sources/OclixFinderSync
-    info:
-      path: Resources/FinderSync-Info.plist
-    entitlements:
-      path: Resources/FinderSync.entitlements
     dependencies:
       - target: OclixCore
       - sdk: FinderSync.framework
       - sdk: AppKit.framework
+      - sdk: Security.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.6667084.oclix.FinderSync
+        INFOPLIST_FILE: Resources/FinderSync-Info.plist
+        CODE_SIGN_ENTITLEMENTS: Resources/FinderSync.entitlements
+        GENERATE_INFOPLIST_FILE: NO
         APPLICATION_EXTENSION_API_ONLY: YES
 
   OclixCLI:
@@ -69,10 +71,6 @@ targets:
       - path: Resources/Templates
         type: folder
         buildPhase: resources
-    info:
-      path: Resources/Info.plist
-    entitlements:
-      path: Resources/Oclix.entitlements
     dependencies:
       - target: OclixCore
       - target: OclixFinderSync
@@ -90,8 +88,24 @@ targets:
       - sdk: PDFKit.framework
       - sdk: CoreServices.framework
       - sdk: ServiceManagement.framework
+      - sdk: Security.framework
+    postBuildScripts:
+      - name: Embed and Sign Oclix CLI
+        script: |
+          set -euo pipefail
+          CLI_SRC="${BUILT_PRODUCTS_DIR}/oclix-cli"
+          CLI_DST="${BUILT_PRODUCTS_DIR}/${CONTENTS_FOLDER_PATH}/MacOS/cli/oclix"
+          if [[ -f "$CLI_SRC" ]]; then
+            mkdir -p "$(dirname "$CLI_DST")"
+            cp -f "$CLI_SRC" "$CLI_DST"
+            chmod +x "$CLI_DST"
+            codesign --force --sign "${EXPANDED_CODE_SIGN_IDENTITY:-${CODE_SIGN_IDENTITY:--}}" "$CLI_DST"
+          fi
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.6667084.oclix
         PRODUCT_NAME: Oclix
+        INFOPLIST_FILE: Resources/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Resources/Oclix.entitlements
+        GENERATE_INFOPLIST_FILE: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

@@ -6,33 +6,48 @@ import OclixCore
 @objc(OclixFinderSync)
 final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
     private let configStore = SharedConfigStore()
+    private let ipcClient: OclixIPCClient
+    private let ipcQueue = DispatchQueue(label: "io.github.6667084.oclix.findersync.ipc", qos: .userInitiated)
+    private let stateLock = NSLock()
+
     private var snapshot: FinderMenuSnapshot
+    private var hasAuthenticatedSnapshot: Bool
     private var iconCache: [String: NSImage] = [:]
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var dncObservers: [NSObjectProtocol] = []
 
     private static let visualExtensions: Set<String> = [
         "png", "jpg", "jpeg", "webp", "heic", "heif", "tiff", "tif", "bmp", "gif", "pdf"
     ]
 
     override init() {
-        self.snapshot = configStore.loadFinderSnapshot()
+        // Inside App Sandbox, NSHomeDirectory() points directly to this extension's own container Data dir.
+        let containerSocket = (NSHomeDirectory() as NSString).appendingPathComponent("s")
+        self.ipcClient = OclixIPCClient(socketPath: containerSocket)
+        if let cached = configStore.loadCachedFinderSnapshot() {
+            self.snapshot = cached
+            self.hasAuthenticatedSnapshot = true
+        } else {
+            self.snapshot = FinderMenuSnapshot.failClosedDefault()
+            self.hasAuthenticatedSnapshot = false
+        }
         super.init()
 
         refreshMonitoredDirectories()
         observeVolumeMounts()
-        observeSnapshotUpdates()
-
-        // Notify main app that Finder extension is live so it pushes the latest menu snapshot
-        DistributedNotificationCenter.default().postNotificationName(
-            OclixIPC.finderHelloNotification,
-            object: nil,
-            userInfo: nil,
-            deliverImmediately: true
-        )
+        observeSnapshotPings()
+        pullSnapshotAsync()
     }
 
     deinit {
-        DistributedNotificationCenter.default().removeObserver(self)
-        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        let wsNC = NSWorkspace.shared.notificationCenter
+        for token in workspaceObservers {
+            wsNC.removeObserver(token)
+        }
+        let dnc = DistributedNotificationCenter.default()
+        for token in dncObservers {
+            dnc.removeObserver(token)
+        }
     }
 
     // MARK: - Directory Observation (Covers root, iCloud Drive & external mounted volumes safely)
@@ -52,55 +67,104 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
 
     private func observeVolumeMounts() {
         let nc = NSWorkspace.shared.notificationCenter
-        nc.addObserver(
+        let mountToken = nc.addObserver(
             forName: NSWorkspace.didMountNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             self?.refreshMonitoredDirectories()
         }
-        nc.addObserver(
+        let unmountToken = nc.addObserver(
             forName: NSWorkspace.didUnmountNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             self?.refreshMonitoredDirectories()
         }
+        workspaceObservers = [mountToken, unmountToken]
     }
 
-    private func observeSnapshotUpdates() {
-        DistributedNotificationCenter.default().addObserver(
-            forName: OclixIPC.snapshotSyncNotification,
+    /// Listens only to payload-less wake pings from the host app and fetches the minimal menu snapshot
+    /// directly over the kernel-authenticated Unix socket.
+    private func observeSnapshotPings() {
+        let dnc = DistributedNotificationCenter.default()
+        let token = dnc.addObserver(
+            forName: OclixIPC.snapshotChangedPingNotification,
             object: nil,
             queue: .main
-        ) { [weak self] notification in
-            guard let self,
-                  let json = notification.userInfo?[OclixIPC.payloadKey] as? String,
-                  let decoded = self.configStore.decodeFinderSnapshot(from: json) else {
-                return
-            }
-            self.snapshot = decoded
-            self.configStore.cacheFinderSnapshotInDefaults(decoded)
-            self.iconCache.removeAll()
+        ) { [weak self] _ in
+            self?.pullSnapshotAsync()
         }
+        dncObservers = [token]
+    }
+
+    private func pullSnapshotAsync() {
+        ipcQueue.async { [weak self] in
+            guard let self, let fresh = self.ipcClient.fetchSnapshot() else { return }
+            self.configStore.cacheFinderSnapshotInDefaults(fresh)
+            self.stateLock.lock()
+            self.snapshot = fresh
+            self.hasAuthenticatedSnapshot = true
+            self.iconCache.removeAll()
+            self.stateLock.unlock()
+        }
+    }
+
+    private func currentSnapshotState() -> (snapshot: FinderMenuSnapshot, hasAuthenticated: Bool) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return (snapshot, hasAuthenticatedSnapshot)
     }
 
     // MARK: - Context Menu Rendering
 
     override func menu(for menuKind: FIMenuKind) -> NSMenu? {
-        guard snapshot.isEnabled else { return nil }
+        // Trigger background refresh opportunistically so menu stays up to date after host restarts
+        pullSnapshotAsync()
+
+        let (snap, hasAuth) = currentSnapshotState()
+        if !hasAuth {
+            // Cold-start safe entry: before the first authenticated snapshot arrives, expose ONLY a single safe
+            // "Launch Oclix" menu item so the user can wake Oclix directly from Finder without destructive actions.
+            let menu = NSMenu(title: "Oclix")
+            menu.addItem(makeActionItem(
+                title: L10n.tr("rc.launch_oclix", language: .system),
+                symbol: "eye.circle",
+                command: .openSettings,
+                targetPaths: [],
+                directoryPath: nil,
+                isFromItemSelection: false,
+                iconStyle: .monochrome
+            ))
+            return menu
+        }
+        guard snap.isEnabled else { return nil }
+
+        let isItemMenu: Bool
         switch menuKind {
-        case .contextualMenuForItems, .contextualMenuForContainer, .contextualMenuForSidebar, .toolbarItemMenu:
-            break
+        case .contextualMenuForItems:
+            isItemMenu = true
+        case .contextualMenuForContainer, .contextualMenuForSidebar, .toolbarItemMenu:
+            isItemMenu = false
         @unknown default:
             return nil
         }
 
-        let lang = snapshot.language
-        let rc = snapshot.rightClick
-        let targets = resolvedTargetURLs()
-        let hasVisualTargets = targets.contains { Self.visualExtensions.contains($0.pathExtension.lowercased()) }
-        let optionPressed = NSEvent.modifierFlags.contains(.option)
+        let controller = FIFinderSyncController.default()
+        let selectedURLs = controller.selectedItemURLs() ?? []
+        let targetedURL = controller.targetedURL()
+
+        // Item-destructive and item-specific actions ONLY operate on explicitly selected items in an item context menu,
+        // NEVER falling back to the containing directory when right-clicking empty folder space.
+        let explicitItems: [URL] = isItemMenu ? selectedURLs : []
+        let hasExplicitItems = !explicitItems.isEmpty
+        let containerTargets: [URL] = !selectedURLs.isEmpty ? selectedURLs : (targetedURL.map { [$0] } ?? [])
+        let directoryPath = targetedURL?.path
+
+        let lang = snap.language
+        let hasVisualTargets = hasExplicitItems && explicitItems.contains {
+            Self.visualExtensions.contains($0.pathExtension.lowercased())
+        }
 
         let topMenu = NSMenu(title: "Oclix")
         let subMenu = NSMenu(title: L10n.tr("rc.submenu_title", language: lang))
@@ -113,105 +177,143 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
             }
         }
 
-        // 1. Visual OCR & Translate bridge items when images/PDFs are selected
+        // 1. Visual OCR & Translate bridge items (explicitly selected images/PDFs only)
         if hasVisualTargets {
-            if snapshot.enableOCRBridge,
-               let cfg = rc.builtInActions.first(where: { $0.kind == .ocrImage }), cfg.isEnabled {
-                let item = makeActionItem(
+            let visualPaths = explicitItems
+                .filter { Self.visualExtensions.contains($0.pathExtension.lowercased()) }
+                .map(\.path)
+
+            if snap.enableOCRBridge,
+               let cfg = snap.builtInActions.first(where: { $0.kind == .ocrImage }), cfg.isEnabled {
+                addItem(makeActionItem(
                     title: L10n.tr("rc.action.ocr_image", language: lang),
                     symbol: "text.viewfinder",
-                    command: .ocrFiles
-                )
-                addItem(item, placement: cfg.placement)
+                    command: .ocrFiles,
+                    targetPaths: visualPaths,
+                    directoryPath: directoryPath,
+                    isFromItemSelection: true,
+                    iconStyle: snap.iconStyle
+                ), placement: cfg.placement)
             }
-            if snapshot.enableTranslateBridge,
-               let cfg = rc.builtInActions.first(where: { $0.kind == .translateImage }), cfg.isEnabled {
-                let item = makeActionItem(
+            if snap.enableTranslateBridge,
+               let cfg = snap.builtInActions.first(where: { $0.kind == .translateImage }), cfg.isEnabled {
+                addItem(makeActionItem(
                     title: L10n.tr("rc.action.translate_image", language: lang),
                     symbol: "translate",
-                    command: .translateFiles
-                )
-                addItem(item, placement: cfg.placement)
+                    command: .translateFiles,
+                    targetPaths: visualPaths,
+                    directoryPath: directoryPath,
+                    isFromItemSelection: true,
+                    iconStyle: snap.iconStyle
+                ), placement: cfg.placement)
             }
         }
 
         // 2. External Apps (Open With)
-        for app in rc.externalApps where app.isEnabled {
-            let item = makeActionItem(
-                title: "\(app.name)",
+        let openTargetPaths = containerTargets.map(\.path)
+        for app in snap.externalApps {
+            addItem(makeActionItem(
+                title: app.name,
                 symbol: app.symbolName,
                 appIconPath: app.appPath,
                 command: .openWithApp,
-                itemId: app.id
-            )
-            addItem(item, placement: app.placement)
+                itemId: app.id,
+                targetPaths: openTargetPaths,
+                directoryPath: directoryPath,
+                isFromItemSelection: hasExplicitItems,
+                iconStyle: snap.iconStyle
+            ), placement: app.placement)
         }
 
-        // 3. New File Templates submenu
-        let enabledTemplates = rc.fileTemplates.filter(\.isEnabled)
-        if !enabledTemplates.isEmpty {
+        // 3. New File Templates submenu (container / folder context)
+        if !snap.fileTemplates.isEmpty && directoryPath != nil {
             let newFileParent = NSMenuItem(title: L10n.tr("rc.new_file", language: lang), action: nil, keyEquivalent: "")
-            applyIcon(to: newFileParent, symbol: "doc.badge.plus", appPath: nil)
+            applyIcon(to: newFileParent, symbol: "doc.badge.plus", appPath: nil, style: snap.iconStyle)
             let tplMenu = NSMenu()
-            for tpl in enabledTemplates {
-                let tplItem = makeActionItem(
-                    title: tpl.localizedName(language: lang),
+            for tpl in snap.fileTemplates {
+                tplMenu.addItem(makeActionItem(
+                    title: tpl.title,
                     symbol: "doc",
                     command: .createNewFile,
-                    itemId: tpl.id
-                )
-                tplMenu.addItem(tplItem)
+                    itemId: tpl.id,
+                    targetPaths: [],
+                    directoryPath: directoryPath,
+                    isFromItemSelection: false,
+                    iconStyle: snap.iconStyle
+                ))
             }
             newFileParent.submenu = tplMenu
-            addItem(newFileParent, placement: rc.newFilePlacement)
+            addItem(newFileParent, placement: snap.newFilePlacement)
         }
 
-        // 4. Built-in file actions (Copy Path, Copy Name, Toggle Hidden, AirDrop, Direct Delete)
-        for cfg in rc.builtInActions where cfg.isEnabled {
+        // 4. Built-in file actions
+        let explicitPaths = explicitItems.map(\.path)
+        for cfg in snap.builtInActions where cfg.isEnabled {
             if cfg.kind == .ocrImage || cfg.kind == .translateImage { continue }
             switch cfg.kind {
             case .copyPath:
-                addItem(makeActionItem(
-                    title: L10n.tr("rc.action.copy_path", language: lang),
-                    symbol: cfg.kind.symbolName,
-                    command: .copyPath
-                ), placement: cfg.placement)
+                if !openTargetPaths.isEmpty {
+                    addItem(makeActionItem(
+                        title: L10n.tr("rc.action.copy_path", language: lang),
+                        symbol: cfg.kind.symbolName,
+                        command: .copyPath,
+                        targetPaths: openTargetPaths,
+                        directoryPath: directoryPath,
+                        isFromItemSelection: hasExplicitItems,
+                        iconStyle: snap.iconStyle
+                    ), placement: cfg.placement)
+                }
 
             case .copyFileName:
-                if !targets.isEmpty {
+                if hasExplicitItems {
                     addItem(makeActionItem(
                         title: L10n.tr("rc.action.copy_filename", language: lang),
                         symbol: cfg.kind.symbolName,
-                        command: .copyFileName
+                        command: .copyFileName,
+                        targetPaths: explicitPaths,
+                        directoryPath: directoryPath,
+                        isFromItemSelection: true,
+                        iconStyle: snap.iconStyle
                     ), placement: cfg.placement)
                 }
 
             case .toggleHidden:
-                if !targets.isEmpty {
+                if hasExplicitItems {
                     addItem(makeActionItem(
                         title: L10n.tr("rc.action.toggle_hidden", language: lang),
                         symbol: cfg.kind.symbolName,
-                        command: .toggleHidden
+                        command: .toggleHidden,
+                        targetPaths: explicitPaths,
+                        directoryPath: directoryPath,
+                        isFromItemSelection: true,
+                        iconStyle: snap.iconStyle
                     ), placement: cfg.placement)
                 }
 
             case .airDrop:
-                if !targets.isEmpty {
+                if hasExplicitItems {
                     addItem(makeActionItem(
                         title: L10n.tr("rc.action.airdrop", language: lang),
                         symbol: cfg.kind.symbolName,
-                        command: .airDrop
+                        command: .airDrop,
+                        targetPaths: explicitPaths,
+                        directoryPath: directoryPath,
+                        isFromItemSelection: true,
+                        iconStyle: snap.iconStyle
                     ), placement: cfg.placement)
                 }
 
             case .directDelete:
-                if !targets.isEmpty {
-                    let titleKey = optionPressed ? "rc.action.direct_delete_immediate" : "rc.action.direct_delete"
+                // Strictly shown ONLY on explicitly selected items in an item menu; confirmation is always enforced by host.
+                if hasExplicitItems {
                     addItem(makeActionItem(
-                        title: L10n.tr(titleKey, language: lang),
+                        title: L10n.tr("rc.action.direct_delete", language: lang),
                         symbol: cfg.kind.symbolName,
                         command: .directDelete,
-                        skipConfirmation: optionPressed
+                        targetPaths: explicitPaths,
+                        directoryPath: directoryPath,
+                        isFromItemSelection: true,
+                        iconStyle: snap.iconStyle
                     ), placement: cfg.placement)
                 }
 
@@ -221,44 +323,50 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
         }
 
         // 5. Quick Access Folders
-        let enabledFolders = rc.quickFolders.filter(\.isEnabled)
-        if !enabledFolders.isEmpty {
+        if !snap.quickFolders.isEmpty {
             let folderParent = NSMenuItem(title: L10n.tr("rc.quick_folders", language: lang), action: nil, keyEquivalent: "")
-            applyIcon(to: folderParent, symbol: "folder.badge.gearshape", appPath: nil)
+            applyIcon(to: folderParent, symbol: "folder.badge.gearshape", appPath: nil, style: snap.iconStyle)
             let fMenu = NSMenu()
-            for folder in enabledFolders {
+            for folder in snap.quickFolders {
                 fMenu.addItem(makeActionItem(
-                    title: folder.name,
+                    title: folder.title,
                     symbol: "folder",
                     command: .openQuickFolder,
-                    itemId: folder.id
+                    itemId: folder.id,
+                    targetPaths: [],
+                    directoryPath: directoryPath,
+                    isFromItemSelection: false,
+                    iconStyle: snap.iconStyle
                 ))
             }
             folderParent.submenu = fMenu
-            addItem(folderParent, placement: rc.quickFoldersPlacement)
+            addItem(folderParent, placement: snap.quickFoldersPlacement)
         }
 
         // 6. Custom Shell Actions
-        let enabledShells = rc.customShellActions.filter(\.isEnabled)
-        if !enabledShells.isEmpty {
+        if !snap.customShellActions.isEmpty {
             let shellParent = NSMenuItem(title: L10n.tr("rc.custom_shell", language: lang), action: nil, keyEquivalent: "")
-            applyIcon(to: shellParent, symbol: "terminal", appPath: nil)
+            applyIcon(to: shellParent, symbol: "terminal", appPath: nil, style: snap.iconStyle)
             let sMenu = NSMenu()
-            for sh in enabledShells {
+            for sh in snap.customShellActions {
                 sMenu.addItem(makeActionItem(
-                    title: sh.name,
+                    title: sh.title,
                     symbol: "chevron.right.square",
                     command: .runCustomShell,
-                    itemId: sh.id
+                    itemId: sh.id,
+                    targetPaths: openTargetPaths,
+                    directoryPath: directoryPath,
+                    isFromItemSelection: hasExplicitItems,
+                    iconStyle: snap.iconStyle
                 ))
             }
             shellParent.submenu = sMenu
-            addItem(shellParent, placement: rc.customShellPlacement)
+            addItem(shellParent, placement: snap.customShellPlacement)
         }
 
         if !subMenu.items.isEmpty {
             let parent = NSMenuItem(title: L10n.tr("rc.submenu_title", language: lang), action: nil, keyEquivalent: "")
-            applyIcon(to: parent, symbol: "eye.circle", appPath: nil)
+            applyIcon(to: parent, symbol: "eye.circle", appPath: nil, style: snap.iconStyle)
             parent.submenu = subMenu
             topMenu.addItem(parent)
         }
@@ -266,7 +374,7 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
         return topMenu.items.isEmpty ? nil : topMenu
     }
 
-    // MARK: - Action Dispatch
+    // MARK: - Action Dispatch (Authenticated Socket with Cold-Start Launch & Retry)
 
     private func makeActionItem(
         title: String,
@@ -274,21 +382,26 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
         appIconPath: String? = nil,
         command: FinderActionCommand,
         itemId: String? = nil,
-        skipConfirmation: Bool = false
+        targetPaths: [String],
+        directoryPath: String?,
+        isFromItemSelection: Bool,
+        iconStyle: MenuIconStyle
     ) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: #selector(handleMenuAction(_:)), keyEquivalent: "")
         item.target = self
         item.representedObject = MenuActionPayload(
             command: command,
             itemId: itemId,
-            skipConfirmation: skipConfirmation
+            targetPaths: targetPaths,
+            directoryPath: directoryPath,
+            isFromItemSelection: isFromItemSelection
         )
-        applyIcon(to: item, symbol: symbol, appPath: appIconPath)
+        applyIcon(to: item, symbol: symbol, appPath: appIconPath, style: iconStyle)
         return item
     }
 
-    private func applyIcon(to item: NSMenuItem, symbol: String, appPath: String?) {
-        switch snapshot.rightClick.iconStyle {
+    private func applyIcon(to item: NSMenuItem, symbol: String, appPath: String?, style: MenuIconStyle) {
+        switch style {
         case .none:
             return
         case .monochrome:
@@ -298,12 +411,17 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
             }
         case .original:
             if let path = appPath {
-                if let cached = iconCache[path] {
+                stateLock.lock()
+                let cached = iconCache[path]
+                stateLock.unlock()
+                if let cached {
                     item.image = cached
                 } else {
                     let img = NSWorkspace.shared.icon(forFile: path)
                     img.size = NSSize(width: 16, height: 16)
+                    stateLock.lock()
                     iconCache[path] = img
+                    stateLock.unlock()
                     item.image = img
                 }
             } else if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
@@ -315,43 +433,56 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
 
     @objc private func handleMenuAction(_ sender: NSMenuItem) {
         guard let payload = sender.representedObject as? MenuActionPayload else { return }
-        let targets = resolvedTargetURLs().map(\.path)
-        let dirPath = FIFinderSyncController.default().targetedURL()?.path
 
+        // Frozen target paths captured when the context menu was constructed (never mutated if selection shifts)
         let request = FinderActionRequest(
+            requestID: UUID(),
             command: payload.command,
-            targetPaths: targets,
-            directoryPath: dirPath,
+            targetPaths: payload.targetPaths,
+            directoryPath: payload.directoryPath,
             itemId: payload.itemId,
-            skipConfirmation: payload.skipConfirmation
+            isFromItemSelection: payload.isFromItemSelection,
+            timestamp: Date()
         )
 
-        guard let json = request.toJSONString() else { return }
+        ipcQueue.async { [weak self] in
+            guard let self else { return }
+            let firstAttempt = self.ipcClient.sendAction(request)
+            if firstAttempt.delivered {
+                if !firstAttempt.accepted {
+                    DispatchQueue.main.async { NSSound.beep() }
+                }
+                return
+            }
 
-        // Ensure host Oclix.app is running if needed
-        launchHostAppIfNotRunning()
-
-        DistributedNotificationCenter.default().postNotificationName(
-            OclixIPC.finderActionNotification,
-            object: nil,
-            userInfo: [OclixIPC.payloadKey: json],
-            deliverImmediately: true
-        )
-    }
-
-    private func resolvedTargetURLs() -> [URL] {
-        let controller = FIFinderSyncController.default()
-        if let selected = controller.selectedItemURLs(), !selected.isEmpty {
-            return selected
+            // Host app not running yet: cold-launch Oclix.app and retry delivery with identical requestID
+            self.launchHostAppIfNotRunning()
+            for _ in 0..<25 {
+                Thread.sleep(forTimeInterval: 0.18)
+                let attempt = self.ipcClient.sendAction(request)
+                if attempt.delivered {
+                    // Refresh snapshot once host is up
+                    if let fresh = self.ipcClient.fetchSnapshot() {
+                        self.configStore.cacheFinderSnapshotInDefaults(fresh)
+                        self.stateLock.lock()
+                        self.snapshot = fresh
+                        self.hasAuthenticatedSnapshot = true
+                        self.iconCache.removeAll()
+                        self.stateLock.unlock()
+                    }
+                    if !attempt.accepted {
+                        DispatchQueue.main.async { NSSound.beep() }
+                    }
+                    return
+                }
+            }
+            // Retries exhausted without delivery: give audible error feedback instead of failing silently
+            DispatchQueue.main.async { NSSound.beep() }
         }
-        if let target = controller.targetedURL() {
-            return [target]
-        }
-        return []
     }
 
     private func launchHostAppIfNotRunning() {
-        let hostBundleID = "io.github.6667084.oclix"
+        let hostBundleID = OclixIPC.hostBundleIdentifier
         let running = NSRunningApplication.runningApplications(withBundleIdentifier: hostBundleID)
         if running.isEmpty,
            let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: hostBundleID) {
@@ -365,11 +496,21 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
 private final class MenuActionPayload: NSObject {
     let command: FinderActionCommand
     let itemId: String?
-    let skipConfirmation: Bool
+    let targetPaths: [String]
+    let directoryPath: String?
+    let isFromItemSelection: Bool
 
-    init(command: FinderActionCommand, itemId: String?, skipConfirmation: Bool) {
+    init(
+        command: FinderActionCommand,
+        itemId: String?,
+        targetPaths: [String],
+        directoryPath: String?,
+        isFromItemSelection: Bool
+    ) {
         self.command = command
         self.itemId = itemId
-        self.skipConfirmation = skipConfirmation
+        self.targetPaths = targetPaths
+        self.directoryPath = directoryPath
+        self.isFromItemSelection = isFromItemSelection
     }
 }

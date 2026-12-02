@@ -13,6 +13,8 @@ public final class OCRResultToastController {
     public func show(
         output: OCROutput,
         language: AppLanguage,
+        promptOpenQRLinks: Bool,
+        enableTranslate: Bool,
         onEdit: @escaping () -> Void,
         onTranslate: @escaping () -> Void,
         onOpenURL: @escaping (URL) -> Void
@@ -21,8 +23,10 @@ public final class OCRResultToastController {
 
         let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let width: CGFloat = 390
-        let height: CGFloat = 94
+        let detectedURLs: [URL] = promptOpenQRLinks ? output.allURLs : []
+        let detectedURL: URL? = detectedURLs.first
+        let width: CGFloat = 430
+        let height: CGFloat = detectedURL != nil ? 130 : 96
         let origin = CGPoint(x: visible.maxX - width - 18, y: visible.maxY - height - 18)
 
         let p = NSPanel(
@@ -39,6 +43,8 @@ public final class OCRResultToastController {
 
         let view = OCRToastView(
             output: output,
+            detectedURLs: detectedURLs,
+            enableTranslate: enableTranslate,
             language: language,
             onHoverChange: { [weak self] hovering in
                 if hovering {
@@ -70,12 +76,12 @@ public final class OCRResultToastController {
         scheduleDismiss()
     }
 
-    public func showMessage(_ message: String) {
+    public func showMessage(_ message: String, isError: Bool = false) {
         dismiss()
         let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let width: CGFloat = 320
-        let height: CGFloat = 52
+        let width: CGFloat = 360
+        let height: CGFloat = 56
         let origin = CGPoint(x: visible.maxX - width - 18, y: visible.maxY - height - 18)
 
         let p = NSPanel(
@@ -91,8 +97,11 @@ public final class OCRResultToastController {
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         p.contentView = NSHostingView(rootView:
             HStack(spacing: 8) {
-                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                Text(message).font(.system(size: 13, weight: .medium)).lineLimit(1)
+                Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                    .foregroundStyle(isError ? .orange : .green)
+                Text(message)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .lineLimit(2)
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 14)
@@ -102,7 +111,7 @@ public final class OCRResultToastController {
         )
         p.orderFrontRegardless()
         self.panel = p
-        scheduleDismiss(seconds: 2.5)
+        scheduleDismiss(seconds: isError ? 4.2 : 2.6)
     }
 
     public func dismiss() {
@@ -124,6 +133,8 @@ public final class OCRResultToastController {
 
 private struct OCRToastView: View {
     let output: OCROutput
+    let detectedURLs: [URL]
+    let enableTranslate: Bool
     let language: AppLanguage
     let onHoverChange: (Bool) -> Void
     let onEdit: () -> Void
@@ -131,8 +142,10 @@ private struct OCRToastView: View {
     let onOpenURL: (URL) -> Void
     let onClose: () -> Void
 
+    private var detectedURL: URL? { detectedURLs.first }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 8) {
                 Image(systemName: output.barcodes.isEmpty ? "text.viewfinder" : "qrcode.viewfinder")
                     .foregroundStyle(.blue)
@@ -154,6 +167,23 @@ private struct OCRToastView: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
 
+            if let url = detectedURL {
+                // Explicitly reveal the full target URL (wrapping up to 2 lines + tooltip) and multi-QR count
+                VStack(alignment: .leading, spacing: 2) {
+                    if detectedURLs.count > 1 {
+                        Text(L10n.tr("ocr.qr_count_badge", language: language, detectedURLs.count))
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(L10n.tr("ocr.qr_detected", language: language, url.absoluteString))
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.blue)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                        .help(detectedURLs.map(\.absoluteString).joined(separator: "\n"))
+                }
+            }
+
             HStack(spacing: 8) {
                 Button(action: onEdit) {
                     Label(L10n.tr("ocr.open_editor", language: language), systemImage: "square.and.pencil")
@@ -162,14 +192,16 @@ private struct OCRToastView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
 
-                Button(action: onTranslate) {
-                    Label(L10n.tr("ocr.send_translate", language: language), systemImage: "translate")
-                        .font(.system(size: 11.5, weight: .medium))
+                if enableTranslate {
+                    Button(action: onTranslate) {
+                        Label(L10n.tr("ocr.send_translate", language: language), systemImage: "translate")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
 
-                if let url = output.primaryURL {
+                if let url = detectedURL {
                     Button {
                         onOpenURL(url)
                     } label: {
@@ -178,6 +210,7 @@ private struct OCRToastView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .help(url.absoluteString)
                 }
                 Spacer()
             }

@@ -1,21 +1,42 @@
 import Foundation
 import ServiceManagement
 
+public enum LaunchAtLoginState: Equatable, Sendable {
+    case enabled
+    case requiresApproval
+    case disabled
+}
+
 @MainActor
 public enum LaunchAtLoginManager {
-    public static var isEnabled: Bool {
-        SMAppService.mainApp.status == .enabled
+    public static var status: LaunchAtLoginState {
+        switch SMAppService.mainApp.status {
+        case .enabled:
+            return .enabled
+        case .requiresApproval:
+            return .requiresApproval
+        case .notRegistered, .notFound:
+            return .disabled
+        @unknown default:
+            return .disabled
+        }
     }
 
-    public static func setEnabled(_ enabled: Bool) {
+    public static var isEnabled: Bool {
+        status == .enabled
+    }
+
+    @discardableResult
+    public static func setEnabled(_ enabled: Bool) -> Result<LaunchAtLoginState, Error> {
         do {
             if enabled {
                 try SMAppService.mainApp.register()
             } else {
                 try SMAppService.mainApp.unregister()
             }
+            return .success(status)
         } catch {
-            // Non-fatal when launched from an unsigned build folder outside /Applications
+            return .failure(error)
         }
     }
 }

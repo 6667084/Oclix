@@ -1724,14 +1724,28 @@ async function copyMarkdown() {
     await navigator.clipboard.writeText(md);
     showToast('✅ 已复制 Markdown 答案！直接粘贴回复给助手即可');
   } catch (err) {
-    // 兜底复制方式
+    // 兜底复制方式并检查实际复制结果
     const ta = document.createElement('textarea');
     ta.value = md;
     document.body.appendChild(ta);
     ta.select();
-    document.execCommand('copy');
-    document.body.removeChild(ta);
-    showToast('✅ 已复制 Markdown 答案！直接粘贴回复给助手即可');
+    let ok = false;
+    try {
+      ok = document.execCommand('copy');
+    } catch (_) {
+      ok = false;
+    }
+    if (ok) {
+      document.body.removeChild(ta);
+      showToast('✅ 已复制 Markdown 答案！直接粘贴回复给助手即可');
+    } else {
+      ta.style.position = 'fixed';
+      ta.style.inset = '10%';
+      ta.style.zIndex = '9999';
+      ta.style.padding = '12px';
+      ta.readOnly = true;
+      showToast('⚠️ 自动复制受限，已展开文本框，请按 ⌘C 手动复制');
+    }
   }
 }
 

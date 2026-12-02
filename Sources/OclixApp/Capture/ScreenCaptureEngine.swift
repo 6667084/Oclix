@@ -66,7 +66,8 @@ public final class ScreenCaptureEngine {
             throw ScreenCaptureError.displayNotFound
         }
 
-        return try await Self.captureDisplaysOffMain(descriptors: descriptors)
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        return try await Self.captureDisplaysOffMain(descriptors: descriptors, excludePID: selfPID)
     }
 
     /// Captures a compact region around an AppKit cursor coordinate for fast hover OCR lookup.
@@ -152,16 +153,18 @@ public final class ScreenCaptureEngine {
     }
 
     nonisolated private static func captureDisplaysOffMain(
-        descriptors: [DisplayDescriptor]
+        descriptors: [DisplayDescriptor],
+        excludePID: pid_t
     ) async throws -> [CGDirectDisplayID: CapturedDisplayFrame] {
         let shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let ownWindows = shareable.windows.filter { $0.owningApplication?.processID == excludePID }
         var result: [CGDirectDisplayID: CapturedDisplayFrame] = [:]
 
         for desc in descriptors {
             guard let scDisplay = shareable.displays.first(where: { $0.displayID == desc.displayID }) else {
                 continue
             }
-            let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
+            let filter = SCContentFilter(display: scDisplay, excludingWindows: ownWindows)
             let config = SCStreamConfiguration()
             config.width = max(1, Int((desc.screenFrame.width * desc.scaleFactor).rounded()))
             config.height = max(1, Int((desc.screenFrame.height * desc.scaleFactor).rounded()))

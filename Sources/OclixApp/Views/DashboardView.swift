@@ -6,6 +6,7 @@ public struct DashboardView: View {
     @ObservedObject public var coordinator: AppCoordinator
     @ObservedObject public var router: WindowRouter
     @ObservedObject private var permissions = PermissionManager.shared
+    @ObservedObject private var updater = UpdateManager.shared
 
     public init(coordinator: AppCoordinator, router: WindowRouter) {
         self.coordinator = coordinator
@@ -35,7 +36,7 @@ public struct DashboardView: View {
         } detail: {
             switch router.selectedDashboardTab {
             case .overview:
-                OverviewPanelView(coordinator: coordinator, router: router, permissions: permissions)
+                OverviewPanelView(coordinator: coordinator, router: router, permissions: permissions, updater: updater)
             case .history:
                 HistoryView(coordinator: coordinator)
             case .vocabulary:
@@ -57,6 +58,7 @@ private struct OverviewPanelView: View {
     @ObservedObject var coordinator: AppCoordinator
     @ObservedObject var router: WindowRouter
     @ObservedObject var permissions: PermissionManager
+    @ObservedObject var updater: UpdateManager
 
     private var lang: AppLanguage { coordinator.settings.language }
 
@@ -74,22 +76,116 @@ private struct OverviewPanelView: View {
                             .foregroundStyle(.white)
                     }
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Oclix")
-                            .font(.system(size: 22, weight: .bold))
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text("Oclix")
+                                .font(.system(size: 22, weight: .bold))
+                            Text("v\(OclixVersion.current)")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
                         Text(L10n.tr("app.tagline", language: lang))
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
+                    Button {
+                        Task { await updater.checkForUpdates(userInitiated: true) }
+                    } label: {
+                        Label(L10n.tr("update.check_now", language: lang), systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(updater.state.isBusy)
                 }
 
-                // Quick actions grid
+                // One-Click Update Available Banner
+                if let update = updater.state.availableUpdate {
+                    GroupBox {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 12) {
+                                Image(systemName: "arrow.down.circle.fill")
+                                    .font(.title2)
+                                    .foregroundStyle(.blue)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(L10n.tr("update.available_title", language: lang, update.version.description))
+                                        .font(.headline)
+                                    Text(L10n.tr("update.available_desc", language: lang))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if case .downloading = updater.state {
+                                    Button(L10n.tr("update.cancel_download", language: lang)) {
+                                        updater.cancelOngoingUpdate()
+                                    }
+                                    .buttonStyle(.bordered)
+                                } else {
+                                    Button(L10n.tr("update.install_restart", language: lang, update.version.description)) {
+                                        updater.installUpdateAndRestart(update, language: lang)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .disabled(updater.state.isBusy)
+                                }
+                            }
+
+                            switch updater.state {
+                            case .downloading(let info, let progress, _, _):
+                                ProgressView(value: progress) {
+                                    Text(L10n.tr("update.downloading", language: lang, info.dmgAssetName, Int((progress * 100).rounded())))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            case .verifying:
+                                HStack(spacing: 8) {
+                                    ProgressView().controlSize(.small)
+                                    Text(L10n.tr("update.verifying", language: lang))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            case .installingAndRestarting:
+                                HStack(spacing: 8) {
+                                    ProgressView().controlSize(.small)
+                                    Text(L10n.tr("update.installing", language: lang))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            default:
+                                EmptyView()
+                            }
+                        }
+                        .padding(6)
+                    }
+                }
+
+                // Manual-Download-Only Update Banner
+                if case .manualUpdateAvailable(let ver, let pageURL, let reason) = updater.state {
+                    GroupBox {
+                        HStack(spacing: 12) {
+                            Image(systemName: "arrow.down.circle")
+                                .font(.title2)
+                                .foregroundStyle(.orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(L10n.tr("update.manual_only_title", language: lang, ver.description))
+                                    .font(.headline)
+                                Text(L10n.tr("update.manual_only_desc", language: lang, reason))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Link(L10n.tr("update.view_release", language: lang), destination: pageURL)
+                                .buttonStyle(.borderedProminent)
+                        }
+                        .padding(6)
+                    }
+                }
+
+                // Quick actions grid (respects independent module switches)
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {
                     actionTile(
                         title: L10n.tr("menu.unified_capture", language: lang),
                         shortcut: coordinator.settings.shortcuts[.unifiedCapture]?.displayString ?? "",
                         symbol: "viewfinder",
-                        tint: .blue
+                        tint: .blue,
+                        disabled: !(coordinator.settings.enableOCRModule || coordinator.settings.enableTranslationModule)
                     ) {
                         coordinator.triggerCapture(mode: .unifiedToolbar)
                     }
@@ -98,7 +194,8 @@ private struct OverviewPanelView: View {
                         title: L10n.tr("menu.capture_ocr", language: lang),
                         shortcut: coordinator.settings.shortcuts[.captureOCR]?.displayString ?? "",
                         symbol: "text.viewfinder",
-                        tint: .indigo
+                        tint: .indigo,
+                        disabled: !coordinator.settings.enableOCRModule
                     ) {
                         coordinator.triggerCapture(mode: .directOCR)
                     }
@@ -107,7 +204,8 @@ private struct OverviewPanelView: View {
                         title: L10n.tr("menu.capture_translate", language: lang),
                         shortcut: coordinator.settings.shortcuts[.captureTranslate]?.displayString ?? "",
                         symbol: "translate",
-                        tint: .green
+                        tint: .green,
+                        disabled: !coordinator.settings.enableTranslationModule
                     ) {
                         coordinator.triggerCapture(mode: .directTranslate)
                     }
@@ -116,7 +214,8 @@ private struct OverviewPanelView: View {
                         title: L10n.tr("menu.clipboard_ocr", language: lang),
                         shortcut: coordinator.settings.shortcuts[.clipboardOCR]?.displayString ?? "",
                         symbol: "doc.on.clipboard",
-                        tint: .orange
+                        tint: .orange,
+                        disabled: !coordinator.settings.enableOCRModule
                     ) {
                         coordinator.triggerClipboardOCR()
                     }
@@ -227,18 +326,25 @@ private struct OverviewPanelView: View {
         return "\(readyCount) / 4 \(L10n.tr("perm.status.granted", language: lang))"
     }
 
-    private func actionTile(title: String, shortcut: String, symbol: String, tint: Color, action: @escaping () -> Void) -> some View {
+    private func actionTile(
+        title: String,
+        shortcut: String,
+        symbol: String,
+        tint: Color,
+        disabled: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
             HStack(spacing: 12) {
                 Image(systemName: symbol)
                     .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(tint)
+                    .foregroundStyle(disabled ? .secondary : tint)
                     .frame(width: 36, height: 36)
-                    .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .background((disabled ? Color.secondary : tint).opacity(0.14), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
                         .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(disabled ? .secondary : .primary)
                         .lineLimit(1)
                     if !shortcut.isEmpty {
                         Text(shortcut)
@@ -251,8 +357,10 @@ private struct OverviewPanelView: View {
             .padding(12)
             .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.08)))
+            .opacity(disabled ? 0.55 : 1.0)
         }
         .buttonStyle(.plain)
+        .disabled(disabled)
     }
 
     private func moduleRow(title: String, desc: String, symbol: String, isOn: Binding<Bool>) -> some View {

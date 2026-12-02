@@ -1,24 +1,40 @@
 # Changelog / 更新日志
 
+## [1.1.0] - 2026-12-02
+
+### Added / 新增
+- **一键自动更新并自动重启（One-Click Auto-Update & Auto-Restart）**：
+  - 支持启动时自动静默检测（可在通用设置关闭）及菜单栏 / 主控台 / 设置页 / CLI（`oclix update`）/ URL Scheme（`oclix://check-update`）随时手动检测 GitHub Releases，统一任务 ID 与阶段校验隔离防并发/迟到进度覆盖，明确区分「已是最新」「可一键更新」「仅手动下载」与「远端标签/校验错误」；
+  - 所有更新网络请求（API、`.sha256`、`.sig`、`.dmg`）统一逐跳校验官方 HTTPS 重定向并强制响应体字节上限（DMG 上限 250 MB），校验流式 SHA-256、**固定公钥 Ed25519 v2 发布者清单签名（`.sig`，同时绑定 DMG 哈希与内部 `Oclix.app` 全架构 CDHash 精确集合）**、Bundle ID、版本号与 `codesign --verify --deep --strict`（Developer ID 签名版强制 Team ID 一致，身份异常按拒绝处理）；
+  - 预检目标卷非只读、当前用户可写且支持 `VOL_CAP_INT_RENAME_SWAP`（杜绝以 root 执行用户可写临时脚本）；由**当前已安装的受信任原生二进制（复制至暂存区后二次核验 CDHash）**记录含 `helperPID` 的事务日志后执行单系统调用 `renamex_np(RENAME_SWAP)` 原子替换、持久化扩展注册提醒、自动重启并校验绑定本次事务 ID 与进程路径的健康 ACK；若启动自检超时，完整枚举并终止候选进程后原子回滚至旧版，且正常 `--post-update` 阶段绝不干扰自身暂存与 ACK 目录。
+- **新增设置与能力**：OCR 优先识别语言编辑、识别完成提示音开关、外部敏感 URL 自动化开关、右键常用目录与自定义 Shell 菜单层级切换、自定义文件模板删除、钥匙串 API Key 显式保存/清除与读取错误锁定保护、旧版密钥迁移确认条、多二维码编辑窗完整展示与异常 PDF 页提示。
+
+### Security & Bug Fixes / 安全加固与全面缺陷修复（基于四轮 Codex 深度审计）
+- **双向内核鉴权 FinderSync IPC 与单实例协调**：
+  - 彻底替换沙盒下被拦截的 `DistributedNotificationCenter` `userInfo` 通道，改用扩展沙盒容器内短路径 Unix Domain Socket（`Data/s`）+ 启动时固定多架构 slice 信任锚的**双向 `LOCAL_PEERTOKEN` + `SecCode` + 规范路径 + CDHash/Team ID 校验**（显式区分合法 ad-hoc 与异常缺失 Team ID，右键模块启用且路径超限时报告服务异常）；
+  - 加入原子 `O_EXLOCK` 单实例锁、inode 归属检查、并发连接上限、可恢复 `accept` 循环、锁内串行持久化去重（区分处理中/已完成、损坏去重文件失败关闭绝不静默清空）、主线程原子认领（3.0s 内完成，严格短于 5.0s 客户端超时）、无缓存安全启动入口、多文件批量合并 OCR 与带稳定 `requestID` 的幂等认证 URL 转交。
+- **破坏性操作、TOCTOU 与命令注入防护**：
+  - 彻底删除严格限定仅对明确选中项生效，确认框超过 6 项提供可滚动完整清单；删除时固定父目录描述符 `open(O_DIRECTORY)`，先 `renameat` 至同卷 `0700` 私有隔离目录再 `fstatat` 复核 `(st_dev, st_ino, isSymlink)`，目录删除全程基于文件描述符递归（`openat(O_NOFOLLOW)` + `fdopendir` + `unlinkat`），异常恢复改用禁止覆盖目标的 `renameatx_np(..., RENAME_EXCL)`，根除路径级 TOCTOU 窗口，并拦截系统目录、用户主目录及挂载卷根目录；
+  - 外部应用打开前核验应用 Bundle ID；终端模式自定义 Shell 改用固定 `osascript` `on run argv` 与 base64 单行传递，内置「本地静态预览」预设加固为 `/usr/bin/python3 -I --bind 127.0.0.1 --directory` 并自动迁移旧配置；快捷目录打开前校验目标为有效文件夹；子进程统一采用并发排空与超时控制的 `ProcessRunner` 杜绝管道死锁；
+  - 新建文件改用 `O_CREAT | O_EXCL` 独占原子创建；补全标准 `blank.pptx`；修复复制路径写入 `NSURL` 的问题。
+- **凭据、配置、历史与备份事务防护**：
+  - 所有在线翻译 API Key 按规范化域名（Origin）隔离存入 macOS 钥匙串，拒绝带 `user:pass@`、查询参数或片段的 Endpoint URL；迁移使用原子 `SecItemAdd`（`addSecretIfAbsent`）防并发覆盖并保留备份；设置界面在钥匙串读取异常时锁定输入框，仅在用户显式点击「保存密钥 / 清除密钥」时写入或删除，并提供旧版迁移告警确认入口恢复持久化；单元测试使用内存密钥存储彻底隔离生产钥匙串；
+  - 配置文件加载前强制校验 schema 结构（截断 `{}` 文件亦识别为损坏），损坏时保留原文件与唯一副本，普通设置改动绝不覆盖原损坏文件；恢复出厂默认需先完成安全副本与写入成功才解除只读保护；备份导入若缩短历史保留期会先展示影响条数并自动备份原历史；
+  - 备份导入严格校验版本范围与必需字段、纯设置导入不改写生词本、完整导入保存双文件原始字节支持事务回滚，确认窗展示完整外部应用/快捷目录/自定义模板摘要，导入时自动将在线引擎重置为离线 Apple 翻译并默认停用所有外部应用、快捷目录、非内置模板与 Shell 动作待审阅，同时取消在途 OCR 与翻译任务。
+- **隐私遮盖、悬停手势、划词、OCR 与翻译稳定性修复**：
+  - 隐私遮盖在 OCR、翻译、贴图、复制与保存全部路径统一使用向外像素对齐的 **100% 不透明实心色块**（零原图衍生像素化纹理，退化区域或渲染失败直接中止）；
+  - 悬停取词跟踪物理左右修饰键 `keyCode` 与全部普通按键按下/释放周期，并在监听不完整时禁止在线悬停提交，杜绝慢速组合键或双侧修饰键误上传；划词翻译改为纯辅助功能 `AXUIElement` 权威提取（零剪贴板改写或竞争归属），不支持辅助功能选区的应用自动切至框选识图翻译；
+  - 统一菜单栏拖拽、多文件打开、Finder 联动与快捷键全部 OCR/翻译入口的请求 ID 归属（过期任务仅关闭对应请求卡片，绝不误关新卡片）、引擎/Endpoint 策略快照与取消校验；Apple Translation 补齐入口到完成的端到端截止时间与作业绑定；在线翻译阻断跨 Origin HTTP 重定向；DeepL 明确拒绝不支持的语言对并保留长文本分块边界；PDF 单页异常不再丢弃整份文档结果；快捷键注册失败回滚保留原有效快捷键；修复跨屏边界裁剪、菜单栏拖拽、OCR 排序、贴图等比缩放与剪贴板写入错误反馈。
+- **发布流水线与工程规范修复**：
+  - `.github/workflows/release.yml` 按归一化版本标签串行化、拆分 `prepare-and-build` 与干净 runner 隔离的 `sign-and-publish` 双 Job（构建阶段完全隔离 Ed25519 签名密钥）、API 错误失败关闭、已存在发布严格走不可变 6 资产校验模式；`scripts/verify_cask_alignment.sh` 强制校验 `.sha256` 单行精确文件名、从最终 DMG 重算 SHA-256、验证 Ed25519 v2 清单、只读挂载校验 `Oclix` / `cli/oclix` / `OclixFinderSync` 全架构切片与 Bundle ID/版本号，以及 `Casks/oclix.rb` 双架构 URL 与哈希完全一致。
+
+---
+
 ## [1.0.0] - 2026-12-02
 
 ### Added / 新增
 - **一体化原生 macOS 15+ 架构**：纯 Swift 6 + SwiftUI + AppKit，菜单栏常驻并支持 Dock 图标与主控台窗口切换，中英双语实时热切换。
-- **访达右键管理（OclixFinderSync）**：
-  - 自动扫描内置 25+ 热门终端、IDE、文档与设计应用预设，支持终端父目录智能打开、参数与环境变量定制；
-  - 新建常用文件（`.txt` / `.md` / `.json` / 标准 OOXML `.docx` / `.xlsx` / `.pptx` / 自定义模板）与自动重命名；
-  - 复制完整路径、复制文件名、彻底删除（二次确认 / `Option` 免确认）、切换显示隐藏、隔空投送、常用目录收藏、自定义 Shell 脚本动作；
-  - 右键选中图片/PDF 直出「Oclix OCR 识别文字」与「Oclix 识图翻译」联动项；
-  - 支持顶层/子菜单自定义、原色/单色/无图标三种风格，安全覆盖外接卷与 iCloud Drive。
-- **截图、标注、贴图与离线 OCR**：
-  - ScreenCaptureKit 多显示器 HiDPI 精准对齐、冻结屏幕选区、8x 像素放大镜、全屏 Spaces 兼容；
-  - 统一框选工具条，支持矩形、矢量箭头、CoreImage 马赛克标注、撤销与无边框贴图置顶（Pin）；
-  - Apple Vision 离线文字/二维码/条码/多页 PDF/剪贴板/菜单栏拖拽识别、中文与 PDF 智能排版、自定义词库、轻量预览浮条与可编辑结果窗；
-  - 内置 `oclix` 命令行工具、`oclix://` URL Scheme 与 Raycast 脚本命令。
-- **识图与悬停翻译**：
-  - 框选截图翻译、单键光标悬停取词/取句（按住持续 / 单次 / 短按保留）、划词翻译；
-  - macOS 15 原生 Apple 离线翻译 + 系统本地词典音标与词性分组释义 + 离线 TTS 朗读，可选配置 OpenAI 兼容 / DeepL / Google 引擎；
-  - 毛玻璃可置顶卡片、双击二次查词、生词本收藏与 TXT / CSV / Anki TSV 导出。
-- **工程与分发**：
-  - 可视化「权限与语言包体检」面板、本地历史记录与 JSON 全量配置导入导出；
-  - 完整构建脚本与 GitHub Actions 流水线，同步产出 Apple Silicon 原生版（`arm64`）与通用版（`Universal`）双 DMG 安装包与 Homebrew Cask。
+- **访达右键管理（OclixFinderSync）**：25+ 热门开发/效率应用预设、新建文件模板、常用文件动作、图片/PDF 直出 OCR 与识图翻译联动。
+- **截图、标注、贴图与离线 OCR**：ScreenCaptureKit 多屏 HiDPI 框选、统一框选工具条、标注与贴图置顶、Apple Vision 离线识别与智能排版、CLI 与 Raycast 集成。
+- **识图与悬停翻译**：框选翻译、单键悬停取词、划词翻译、macOS 15 Apple 离线翻译与本地词典、TTS 朗读、生词本收藏与导出。
+- **工程与分发**：可视化权限体检面板、JSON 配置导入导出、Apple Silicon（`arm64`）与通用版（`Universal`）双 DMG 安装包。

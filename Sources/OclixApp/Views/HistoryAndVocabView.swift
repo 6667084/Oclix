@@ -42,7 +42,7 @@ public struct HistoryView: View {
                 Button(L10n.tr("history.clear", language: lang), role: .destructive) {
                     coordinator.clearHistory()
                 }
-                .disabled(coordinator.history.isEmpty)
+                .disabled(coordinator.history.isEmpty && !coordinator.hasUnrecoveredCorruptedHistory)
             }
             .padding(16)
 
@@ -98,11 +98,10 @@ public struct HistoryView: View {
                                 .controlSize(.small)
 
                                 Button(L10n.tr("ocr.send_translate", language: lang)) {
-                                    Task { @MainActor in
-                                        await coordinator.translateText(item.sourceText, near: NSEvent.mouseLocation)
-                                    }
+                                    coordinator.startTextTranslation(item.sourceText, near: NSEvent.mouseLocation)
                                 }
                                 .controlSize(.small)
+                                .disabled(!coordinator.settings.enableTranslationModule)
 
                                 Spacer()
 
@@ -198,9 +197,11 @@ public struct VocabularyView: View {
                             }
                             Spacer()
                             Button {
+                                // Respect stored source language or auto-detect instead of hardcoding English
+                                let voiceLang = item.sourceLanguage ?? DictionaryService.detectLanguageCode(for: item.word)
                                 SpeechService.shared.speak(
                                     item.word,
-                                    languageCode: "en",
+                                    languageCode: voiceLang,
                                     accent: coordinator.settings.translation.speechAccent
                                 )
                             } label: {

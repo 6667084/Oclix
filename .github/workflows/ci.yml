@@ -16,6 +16,12 @@ jobs:
       - name: Show Swift version
         run: swift --version
 
+      - name: Lint plists, scripts, and Homebrew Cask
+        run: |
+          plutil -lint Resources/Info.plist Resources/FinderSync-Info.plist Resources/Oclix.entitlements Resources/FinderSync.entitlements
+          bash -n scripts/build_app.sh scripts/verify_cask_alignment.sh Resources/Integrations/Raycast/*.sh
+          ruby -c Casks/oclix.rb
+
       - name: Run unit tests
         run: swift test
 

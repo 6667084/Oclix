@@ -44,6 +44,7 @@ public struct VocabularyEntry: Codable, Identifiable, Equatable, Sendable {
     public var translation: String
     public var definitionSummary: String
     public var contextSentence: String?
+    public var sourceLanguage: String?
     public var createdAt: Date
 
     public init(
@@ -53,6 +54,7 @@ public struct VocabularyEntry: Codable, Identifiable, Equatable, Sendable {
         translation: String,
         definitionSummary: String = "",
         contextSentence: String? = nil,
+        sourceLanguage: String? = nil,
         createdAt: Date = Date()
     ) {
         self.id = id
@@ -61,7 +63,24 @@ public struct VocabularyEntry: Codable, Identifiable, Equatable, Sendable {
         self.translation = translation
         self.definitionSummary = definitionSummary
         self.contextSentence = contextSentence
+        self.sourceLanguage = sourceLanguage
         self.createdAt = createdAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, word, phonetic, translation, definitionSummary, contextSentence, sourceLanguage, createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        word = try c.decode(String.self, forKey: .word)
+        phonetic = try c.decodeIfPresent(String.self, forKey: .phonetic)
+        translation = try c.decode(String.self, forKey: .translation)
+        definitionSummary = try c.decodeIfPresent(String.self, forKey: .definitionSummary) ?? ""
+        contextSentence = try c.decodeIfPresent(String.self, forKey: .contextSentence)
+        sourceLanguage = try c.decodeIfPresent(String.self, forKey: .sourceLanguage)
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
     }
 }
 
@@ -94,7 +113,7 @@ public enum VocabularyExporter {
             }.joined(separator: "\n")
 
         case .csv:
-            var lines = ["word,phonetic,translation,definition,context,created_at"]
+            var lines = ["word,phonetic,translation,definition,context,source_language,created_at"]
             let formatter = ISO8601DateFormatter()
             for entry in entries {
                 let fields = [
@@ -103,6 +122,7 @@ public enum VocabularyExporter {
                     entry.translation,
                     entry.definitionSummary,
                     entry.contextSentence ?? "",
+                    entry.sourceLanguage ?? "",
                     formatter.string(from: entry.createdAt)
                 ].map(escapeCSV)
                 lines.append(fields.joined(separator: ","))
@@ -110,24 +130,39 @@ public enum VocabularyExporter {
             return lines.joined(separator: "\n")
 
         case .ankiTSV:
-            // Anki format: Front \t Back \t Tags
+            // Anki format: Front \t Back \t Tags (HTML-escaped so untrusted OCR text cannot inject HTML/JS)
             return entries.map { entry in
-                let front = sanitizeTSV(entry.word)
+                let front = sanitizeTSV(escapeHTML(entry.word))
                 var backParts: [String] = []
-                if let p = entry.phonetic, !p.isEmpty { backParts.append(p) }
-                backParts.append(entry.translation)
-                if !entry.definitionSummary.isEmpty { backParts.append(entry.definitionSummary) }
-                if let ctx = entry.contextSentence, !ctx.isEmpty { backParts.append("Ex: \(ctx)") }
+                if let p = entry.phonetic, !p.isEmpty { backParts.append(escapeHTML(p)) }
+                backParts.append(escapeHTML(entry.translation))
+                if !entry.definitionSummary.isEmpty { backParts.append(escapeHTML(entry.definitionSummary)) }
+                if let ctx = entry.contextSentence, !ctx.isEmpty { backParts.append("Ex: \(escapeHTML(ctx))") }
                 let back = sanitizeTSV(backParts.joined(separator: "<br>"))
                 return "\(front)\t\(back)\tOclix"
             }.joined(separator: "\n")
         }
     }
 
-    private static func escapeCSV(_ value: String) -> String {
-        let needsQuotes = value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r")
-        let escaped = value.replacingOccurrences(of: "\"", with: "\"\"")
+    /// Escapes a CSV field and neutralizes spreadsheet formula injection (`=`, `+`, `-`, `@`, tab, CR).
+    public static func escapeCSV(_ value: String) -> String {
+        var safe = value
+        let trimmedLeading = value.drop(while: { $0 == " " || $0 == "\t" })
+        if let first = trimmedLeading.first,
+           first == "=" || first == "+" || first == "-" || first == "@" || value.hasPrefix("\t") || value.hasPrefix("\r") {
+            safe = "'" + safe
+        }
+        let needsQuotes = safe.contains(",") || safe.contains("\"") || safe.contains("\n") || safe.contains("\r")
+        let escaped = safe.replacingOccurrences(of: "\"", with: "\"\"")
         return needsQuotes ? "\"\(escaped)\"" : escaped
+    }
+
+    public static func escapeHTML(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
     }
 
     private static func sanitizeTSV(_ value: String) -> String {

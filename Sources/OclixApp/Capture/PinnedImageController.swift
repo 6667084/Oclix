@@ -14,16 +14,19 @@ public final class PinnedImageController {
         initialRect: CGRect,
         language: AppLanguage,
         onOCR: @escaping (CGImage) -> Void,
-        onTranslate: @escaping (CGImage, CGRect) -> Void
+        onTranslate: @escaping (CGImage, CGRect) -> Void,
+        onStatusMessage: ((String) -> Void)? = nil
     ) {
         let id = UUID()
-        let nsImage = NSImage(cgImage: image, size: initialRect.size)
-        let frame = CGRect(
-            x: initialRect.origin.x,
-            y: initialRect.origin.y,
-            width: max(80, initialRect.width),
-            height: max(60, initialRect.height)
-        )
+
+        // Preserve exact aspect ratio even when clamping very small selections up to minimum usable size
+        let rawW = max(1, initialRect.width)
+        let rawH = max(1, initialRect.height)
+        let minScale = max(1.0, max(64.0 / rawW, 48.0 / rawH))
+        let displaySize = CGSize(width: (rawW * minScale).rounded(), height: (rawH * minScale).rounded())
+
+        let nsImage = NSImage(cgImage: image, size: displaySize)
+        let frame = CGRect(origin: initialRect.origin, size: displaySize)
 
         let window = PinWindow(
             contentRect: frame,
@@ -37,6 +40,9 @@ public final class PinnedImageController {
         window.hasShadow = true
         window.isMovableByWindowBackground = true
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        window.onEscapePressed = { [weak self] in
+            self?.close(id: id)
+        }
 
         let view = PinnedImageView(
             image: nsImage,
@@ -47,6 +53,7 @@ public final class PinnedImageController {
                 let rect = window?.frame ?? frame
                 onTranslate(image, rect)
             },
+            onStatusMessage: onStatusMessage,
             onClose: { [weak self] in
                 self?.close(id: id)
             }
@@ -71,7 +78,20 @@ public final class PinnedImageController {
 }
 
 private final class PinWindow: NSPanel {
+    var onEscapePressed: (() -> Void)?
     override var canBecomeKey: Bool { true }
+
+    override func cancelOperation(_ sender: Any?) {
+        onEscapePressed?()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 { // ESC
+            onEscapePressed?()
+            return
+        }
+        super.keyDown(with: event)
+    }
 }
 
 private final class PinnedImageView: NSView {
@@ -80,6 +100,7 @@ private final class PinnedImageView: NSView {
     private let language: AppLanguage
     private let onOCR: () -> Void
     private let onTranslate: () -> Void
+    private let onStatusMessage: ((String) -> Void)?
     private let onClose: () -> Void
 
     private var currentScale: CGFloat = 1.0
@@ -91,6 +112,7 @@ private final class PinnedImageView: NSView {
         language: AppLanguage,
         onOCR: @escaping () -> Void,
         onTranslate: @escaping () -> Void,
+        onStatusMessage: ((String) -> Void)?,
         onClose: @escaping () -> Void
     ) {
         self.nsImage = image
@@ -98,6 +120,7 @@ private final class PinnedImageView: NSView {
         self.language = language
         self.onOCR = onOCR
         self.onTranslate = onTranslate
+        self.onStatusMessage = onStatusMessage
         self.onClose = onClose
         self.baseSize = image.size
         super.init(frame: NSRect(origin: .zero, size: image.size))
@@ -132,8 +155,13 @@ private final class PinnedImageView: NSView {
         }
 
         let delta = event.scrollingDeltaY * 0.012
-        currentScale = min(4.0, max(0.25, currentScale + delta))
-        let newSize = CGSize(width: max(60, baseSize.width * currentScale), height: max(40, baseSize.height * currentScale))
+        let minAllowedScale = max(0.25, max(48.0 / max(1, baseSize.width), 36.0 / max(1, baseSize.height)))
+        currentScale = min(4.0, max(minAllowedScale, currentScale + delta))
+        // Maintain exact original aspect ratio even at minimum/maximum zoom bounds
+        let newSize = CGSize(
+            width: (baseSize.width * currentScale).rounded(),
+            height: (baseSize.height * currentScale).rounded()
+        )
         let oldFrame = window.frame
         let newOrigin = CGPoint(
             x: oldFrame.midX - newSize.width / 2,
@@ -179,17 +207,26 @@ private final class PinnedImageView: NSView {
     @objc private func handleCopy() {
         let pb = NSPasteboard.general
         pb.clearContents()
-        pb.writeObjects([nsImage])
+        let ok = pb.writeObjects([nsImage])
+        onStatusMessage?(L10n.tr(ok ? "capture.copied" : "capture.copy_failed", language: language))
     }
 
     @objc private func handleSave() {
+        NSApp.activate(ignoringOtherApps: true)
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.png]
         panel.nameFieldStringValue = "Oclix-Pin-\(Int(Date().timeIntervalSince1970)).png"
         if panel.runModal() == .OK, let url = panel.url {
             let rep = NSBitmapImageRep(cgImage: cgImage)
-            if let data = rep.representation(using: .png, properties: [:]) {
-                try? data.write(to: url)
+            guard let data = rep.representation(using: .png, properties: [:]) else {
+                onStatusMessage?(L10n.tr("capture.save_failed", language: language, "PNG encode failed"))
+                return
+            }
+            do {
+                try data.write(to: url, options: .atomic)
+                onStatusMessage?(L10n.tr("capture.saved", language: language))
+            } catch {
+                onStatusMessage?(L10n.tr("capture.save_failed", language: language, error.localizedDescription))
             }
         }
     }
