@@ -110,7 +110,9 @@ final class OclixAppDelegate: NSObject, NSApplicationDelegate {
         } else if coord.legacyMigrationWarning != nil {
             winRouter.open(route: .translation)
         } else if !coord.settings.hasCompletedOnboarding {
-            winRouter.open(route: .permissions)
+            if queued.isEmpty {
+                winRouter.open(route: .permissions)
+            }
             coord.updateSettings { $0.hasCompletedOnboarding = true }
         }
     }

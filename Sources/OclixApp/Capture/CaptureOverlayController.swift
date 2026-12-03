@@ -141,6 +141,17 @@ public final class CaptureOverlayController {
         }
     }
 
+    private func modeBadgeTextForCurrentMode() -> String {
+        switch currentMode {
+        case .directOCR:
+            return L10n.tr("capture.badge.ocr", language: currentLanguage)
+        case .directTranslate:
+            return L10n.tr("capture.badge.translate", language: currentLanguage)
+        case .unifiedToolbar:
+            return L10n.tr("capture.badge.unified", language: currentLanguage)
+        }
+    }
+
     private func presentOverlayPanels(sessionID: UUID) {
         if let monitor = keyMonitor {
             NSEvent.removeMonitor(monitor)
@@ -162,6 +173,8 @@ public final class CaptureOverlayController {
         }
 
         let hint = hintTextForCurrentMode()
+        let modeBadge = modeBadgeTextForCurrentMode()
+        let initialMouse = NSEvent.mouseLocation
 
         for screen in NSScreen.screens {
             guard let displayID = screen.oclixDisplayID else { continue }
@@ -181,12 +194,27 @@ public final class CaptureOverlayController {
             panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
             panel.setFrame(screen.frame, display: true)
 
+            let localCursor: CGPoint? = screen.frame.contains(initialMouse)
+                ? CGPoint(x: initialMouse.x - screen.frame.origin.x, y: initialMouse.y - screen.frame.origin.y)
+                : nil
+
             let canvas = CaptureSelectionCanvasView(
                 frame: NSRect(origin: .zero, size: screen.frame.size),
                 screen: screen,
                 frozenImage: frozen?.image,
-                hintText: hint
+                hintText: hint,
+                modeBadgeText: modeBadge,
+                initialCursorPoint: localCursor
             )
+
+            canvas.onCursorMovedOnScreen = { [weak self, weak canvas] in
+                guard let self, self.activeSessionID == sessionID else { return }
+                for p in self.panels {
+                    if let other = p.contentView as? CaptureSelectionCanvasView, other !== canvas {
+                        other.clearCursorIndicator()
+                    }
+                }
+            }
 
             canvas.onNewSelectionStarted = { [weak self, weak canvas] in
                 guard let self, self.activeSessionID == sessionID else { return }
@@ -556,16 +584,30 @@ private final class CaptureSelectionCanvasView: NSView {
     private var annotations: [AnnotationElement] = []
     private var inProgressAnnotation: AnnotationElement?
 
+    var onCursorMovedOnScreen: (() -> Void)?
     var onNewSelectionStarted: (() -> Void)?
     var onSelectionFinished: ((CGRect) -> Void)?
     var onAnnotationsChanged: (([AnnotationElement]) -> Void)?
     var onCancelRequested: (() -> Void)?
 
-    init(frame: NSRect, screen: NSScreen, frozenImage: CGImage?, hintText: String) {
+    init(
+        frame: NSRect,
+        screen: NSScreen,
+        frozenImage: CGImage?,
+        hintText: String,
+        modeBadgeText: String,
+        initialCursorPoint: CGPoint?
+    ) {
         self.screen = screen
         self.frozenImage = frozenImage
         self.hintText = hintText
-        self.overlayDrawingView = SelectionAndAnnotationLayerView(frame: NSRect(origin: .zero, size: frame.size), hintText: hintText)
+        self.overlayDrawingView = SelectionAndAnnotationLayerView(
+            frame: NSRect(origin: .zero, size: frame.size),
+            hintText: hintText,
+            modeBadgeText: modeBadgeText,
+            hasLoupe: frozenImage != nil
+        )
+        self.overlayDrawingView.cursorPoint = initialCursorPoint
         self.loupeView = frozenImage.map { CaptureLoupeView(frozenImage: $0, canvasSize: frame.size) }
         super.init(frame: frame)
 
@@ -625,6 +667,14 @@ private final class CaptureSelectionCanvasView: NSView {
         trackingAreaRef = area
     }
 
+    func clearCursorIndicator() {
+        loupeView?.isHidden = true
+        if overlayDrawingView.cursorPoint != nil {
+            overlayDrawingView.cursorPoint = nil
+            overlayDrawingView.needsDisplay = true
+        }
+    }
+
     func clearSelectionAndAnnotations() {
         dragStart = nil
         inProgressAnnotation = nil
@@ -632,6 +682,7 @@ private final class CaptureSelectionCanvasView: NSView {
         activeAnnotationTool = .none
         overlayDrawingView.annotations = []
         overlayDrawingView.inProgressAnnotation = nil
+        overlayDrawingView.cursorPoint = nil
         selectionRect = nil
     }
 
@@ -641,6 +692,8 @@ private final class CaptureSelectionCanvasView: NSView {
         activeAnnotationTool = .none
         overlayDrawingView.annotations = []
         overlayDrawingView.inProgressAnnotation = nil
+        overlayDrawingView.cursorPoint = nil
+        loupeView?.isHidden = true
         selectionRect = rect
     }
 
@@ -652,13 +705,25 @@ private final class CaptureSelectionCanvasView: NSView {
         onAnnotationsChanged?(annotations)
     }
 
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .crosshair)
+    }
+
     override func mouseExited(with event: NSEvent) {
         loupeView?.isHidden = true
+        overlayDrawingView.cursorPoint = nil
+        overlayDrawingView.needsDisplay = true
     }
 
     override func mouseMoved(with event: NSEvent) {
         let pt = clampedToBounds(convert(event.locationInWindow, from: nil))
         NSCursor.crosshair.set()
+        onCursorMovedOnScreen?()
+        overlayDrawingView.cursorPoint = pt
+        if selectionRect == nil {
+            overlayDrawingView.needsDisplay = true
+        }
         updateLoupe(at: pt)
     }
 
@@ -743,6 +808,7 @@ private final class CaptureSelectionCanvasView: NSView {
             loupeView?.isHidden = true
             onSelectionFinished?(rect)
         } else {
+            overlayDrawingView.cursorPoint = pt
             selectionRect = nil
         }
     }
@@ -768,16 +834,22 @@ private final class CaptureSelectionCanvasView: NSView {
     }
 }
 
-/// Lightweight transparent overlay that ONLY redraws selection border, dimension badge, hint banner, and annotations
+/// Lightweight transparent overlay that ONLY redraws selection border, corner brackets,
+/// cursor viewfinder badge, dimension badge, hint banner, and annotations
 /// (never touches the 5K frozen display bitmap!).
 private final class SelectionAndAnnotationLayerView: NSView {
     let hintText: String
+    let modeBadgeText: String
+    let hasLoupe: Bool
     var selectionRect: CGRect?
+    var cursorPoint: CGPoint?
     var annotations: [AnnotationElement] = []
     var inProgressAnnotation: AnnotationElement?
 
-    init(frame: NSRect, hintText: String) {
+    init(frame: NSRect, hintText: String, modeBadgeText: String, hasLoupe: Bool) {
         self.hintText = hintText
+        self.modeBadgeText = modeBadgeText
+        self.hasLoupe = hasLoupe
         super.init(frame: frame)
         wantsLayer = true
     }
@@ -797,13 +869,94 @@ private final class SelectionAndAnnotationLayerView: NSView {
             ctx.setStrokeColor(NSColor.controlAccentColor.cgColor)
             ctx.setLineWidth(1.5)
             ctx.stroke(sel.insetBy(dx: -0.75, dy: -0.75))
+            drawCornerBrackets(in: ctx, rect: sel)
             ctx.restoreGState()
 
-            let dimLabel = "\(Int(sel.width)) × \(Int(sel.height))"
+            let dimLabel = "\(modeBadgeText) · \(Int(sel.width)) × \(Int(sel.height))"
             drawBadge(dimLabel, at: CGPoint(x: sel.minX, y: min(bounds.maxY - 26, sel.maxY + 6)))
         } else {
             drawHintBanner()
+            if let pt = cursorPoint {
+                drawCursorViewfinderBadge(at: pt)
+            }
         }
+    }
+
+    private func drawCornerBrackets(in ctx: CGContext, rect: CGRect) {
+        let arm = min(14.0, min(rect.width, rect.height) * 0.35)
+        guard arm >= 4 else { return }
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.95).cgColor)
+        ctx.setLineWidth(2.5)
+        ctx.setLineCap(.round)
+
+        // Bottom-left
+        ctx.move(to: CGPoint(x: rect.minX, y: rect.minY + arm))
+        ctx.addLine(to: CGPoint(x: rect.minX, y: rect.minY))
+        ctx.addLine(to: CGPoint(x: rect.minX + arm, y: rect.minY))
+        // Bottom-right
+        ctx.move(to: CGPoint(x: rect.maxX - arm, y: rect.minY))
+        ctx.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+        ctx.addLine(to: CGPoint(x: rect.maxX, y: rect.minY + arm))
+        // Top-left
+        ctx.move(to: CGPoint(x: rect.minX, y: rect.maxY - arm))
+        ctx.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+        ctx.addLine(to: CGPoint(x: rect.minX + arm, y: rect.maxY))
+        // Top-right
+        ctx.move(to: CGPoint(x: rect.maxX - arm, y: rect.maxY))
+        ctx.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+        ctx.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - arm))
+        ctx.strokePath()
+    }
+
+    private func drawCursorViewfinderBadge(at pt: CGPoint) {
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+            .foregroundColor: NSColor.white
+        ]
+        let textSize = (modeBadgeText as NSString).size(withAttributes: attrs)
+        let padX: CGFloat = 9
+        let padY: CGFloat = 4
+        let badgeW = textSize.width + padX * 2 + 12
+        let badgeH = textSize.height + padY * 2
+
+        // Avoid overlapping CaptureLoupeView (96x96): loupe sits below-right by default and flips above when pt.y < 128
+        let loupeFlippedUp = hasLoupe && (pt.y - 96 - 22 < 10)
+        var x = pt.x + 16
+        var y = loupeFlippedUp ? (pt.y - badgeH - 16) : (pt.y + 14)
+
+        if x + badgeW > bounds.maxX - 10 {
+            x = pt.x - badgeW - 16
+        }
+        if y + badgeH > bounds.maxY - 10 {
+            // Near top edge: if loupe is below-right, place badge to the left of the cursor instead of overlapping loupe
+            if hasLoupe {
+                x = (pt.x - badgeW - 16 >= bounds.minX + 10) ? (pt.x - badgeW - 16) : (pt.x + 16)
+                y = max(bounds.minY + 10, pt.y - badgeH - 16)
+            } else {
+                y = pt.y - badgeH - 16
+            }
+        }
+        if y < bounds.minY + 10 {
+            y = min(bounds.maxY - badgeH - 10, pt.y + 14)
+        }
+
+        let rect = CGRect(x: x, y: y, width: badgeW, height: badgeH)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 7, yRadius: 7)
+        NSColor.black.withAlphaComponent(0.76).setFill()
+        path.fill()
+        NSColor.controlAccentColor.withAlphaComponent(0.9).setStroke()
+        path.lineWidth = 1
+        path.stroke()
+
+        // Small accent indicator dot
+        let dot = CGRect(x: rect.minX + 8, y: rect.midY - 3, width: 6, height: 6)
+        NSColor.controlAccentColor.setFill()
+        NSBezierPath(ovalIn: dot).fill()
+
+        (modeBadgeText as NSString).draw(
+            at: CGPoint(x: rect.minX + 19, y: rect.minY + padY),
+            withAttributes: attrs
+        )
     }
 
     private func drawAnnotationsPreview(in ctx: CGContext, selection: CGRect) {
@@ -872,7 +1025,11 @@ private final class SelectionAndAnnotationLayerView: NSView {
             .foregroundColor: NSColor.white
         ]
         let size = (text as NSString).size(withAttributes: attrs)
-        let rect = CGRect(x: origin.x, y: origin.y, width: size.width + 12, height: size.height + 6)
+        let badgeW = size.width + 12
+        let badgeH = size.height + 6
+        let clampedX = min(max(bounds.minX + 6, origin.x), max(bounds.minX + 6, bounds.maxX - badgeW - 6))
+        let clampedY = min(max(bounds.minY + 6, origin.y), max(bounds.minY + 6, bounds.maxY - badgeH - 6))
+        let rect = CGRect(x: clampedX, y: clampedY, width: badgeW, height: badgeH)
         let path = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
         NSColor.black.withAlphaComponent(0.75).setFill()
         path.fill()

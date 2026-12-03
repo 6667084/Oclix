@@ -24,6 +24,7 @@ public final class GlobalShortcutManager: ObservableObject {
 
     @Published public private(set) var registrationFailures: [ShortcutAction: OSStatus] = [:]
     @Published public private(set) var handlerInstallStatus: OSStatus = noErr
+    public var isRecordingPaused: Bool { isPausedForRecording }
     public var onActionTriggered: ((ShortcutAction) -> Void)?
 
     private init() {

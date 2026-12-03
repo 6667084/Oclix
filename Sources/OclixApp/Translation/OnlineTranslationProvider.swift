@@ -1,9 +1,11 @@
+import CFNetwork
 import Foundation
 import OclixCore
 
 public enum OnlineTranslationError: LocalizedError, Sendable {
     case missingAPIKey(String)
     case invalidEndpoint(String)
+    case invalidProxy(String)
     case unsupportedLanguagePair(String)
     case httpError(Int, String)
     case malformedResponse
@@ -13,6 +15,8 @@ public enum OnlineTranslationError: LocalizedError, Sendable {
         case .missingAPIKey(let engine):
             return "API Key is not configured for \(engine)."
         case .invalidEndpoint(let detail):
+            return detail
+        case .invalidProxy(let detail):
             return detail
         case .unsupportedLanguagePair(let detail):
             return detail
@@ -26,6 +30,33 @@ public enum OnlineTranslationError: LocalizedError, Sendable {
 }
 
 public enum OnlineTranslationProvider {
+    public static func invalidateProxySessions() {
+        SameOriginSession.invalidateAll()
+    }
+
+    /// Probes live reachability of Google Translate through the provided proxy configuration
+    /// and returns round-trip latency in milliseconds.
+    public static func testProxyConnection(config: OnlineTranslationConfig) async -> Result<Int, Error> {
+        if config.proxyMode == .system {
+            // Refresh pooled system-proxy sessions so recent Clash/Surge toggles take effect immediately
+            SameOriginSession.invalidateAll()
+        }
+        let start = CFAbsoluteTimeGetCurrent()
+        do {
+            _ = try await translateGoogleWeb(
+                text: "hello",
+                sourceCode: "en",
+                targetCode: "zh-Hans",
+                config: config,
+                timeoutInterval: 10
+            )
+            let elapsedMs = max(1, Int(((CFAbsoluteTimeGetCurrent() - start) * 1000).rounded()))
+            return .success(elapsedMs)
+        } catch {
+            return .failure(error)
+        }
+    }
+
     public static func translate(
         text: String,
         sourceCode: String,
@@ -83,7 +114,8 @@ public enum OnlineTranslationProvider {
                 try await translateGoogleWeb(
                     text: chunk,
                     sourceCode: sourceCode,
-                    targetCode: targetCode
+                    targetCode: targetCode,
+                    config: config
                 )
             }
         }
@@ -231,7 +263,7 @@ public enum OnlineTranslationProvider {
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (data, response) = try await SameOriginSession.data(for: request)
+        let (data, response) = try await SameOriginSession.data(for: request, proxyConfig: config)
         guard let http = response as? HTTPURLResponse else { throw OnlineTranslationError.malformedResponse }
         guard (200...299).contains(http.statusCode) else {
             throw OnlineTranslationError.httpError(http.statusCode, String(data: data, encoding: .utf8) ?? "")
@@ -281,7 +313,7 @@ public enum OnlineTranslationProvider {
         request.setValue("DeepL-Auth-Key \(apiKey)", forHTTPHeaderField: "Authorization")
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
-        let (data, response) = try await SameOriginSession.data(for: request)
+        let (data, response) = try await SameOriginSession.data(for: request, proxyConfig: config)
         guard let http = response as? HTTPURLResponse else { throw OnlineTranslationError.malformedResponse }
         guard (200...299).contains(http.statusCode) else {
             throw OnlineTranslationError.httpError(http.statusCode, String(data: data, encoding: .utf8) ?? "")
@@ -295,16 +327,24 @@ public enum OnlineTranslationProvider {
         return translated.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private static let googleWebUserAgent =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
     private static func translateGoogleWeb(
         text: String,
         sourceCode: String,
-        targetCode: String
+        targetCode: String,
+        config: OnlineTranslationConfig,
+        timeoutInterval: TimeInterval = 15
     ) async throws -> String {
+        let sl = sourceCode.isEmpty ? "auto" : mapToGoogleCode(sourceCode)
+        let tl = mapToGoogleCode(targetCode)
+
         var components = URLComponents(string: "https://translate.googleapis.com/translate_a/single")
         components?.queryItems = [
             URLQueryItem(name: "client", value: "gtx"),
-            URLQueryItem(name: "sl", value: sourceCode.isEmpty ? "auto" : mapToGoogleCode(sourceCode)),
-            URLQueryItem(name: "tl", value: mapToGoogleCode(targetCode)),
+            URLQueryItem(name: "sl", value: sl),
+            URLQueryItem(name: "tl", value: tl),
             URLQueryItem(name: "dt", value: "t")
         ]
         guard let url = components?.url else {
@@ -318,12 +358,24 @@ public enum OnlineTranslationProvider {
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = 15
+        request.timeoutInterval = timeoutInterval
         request.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        request.setValue(googleWebUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
         request.httpBody = Data(formBody.utf8)
 
-        let (data, response) = try await SameOriginSession.data(for: request)
+        let (data, response) = try await SameOriginSession.data(for: request, proxyConfig: config)
         guard let http = response as? HTTPURLResponse else { throw OnlineTranslationError.malformedResponse }
+
+        if http.statusCode == 429 {
+            return try await translateGoogleFallbackEndpoint(
+                text: text,
+                sl: sl,
+                tl: tl,
+                config: config,
+                timeoutInterval: timeoutInterval
+            )
+        }
         guard (200...299).contains(http.statusCode) else {
             throw OnlineTranslationError.httpError(http.statusCode, String(data: data, encoding: .utf8) ?? "")
         }
@@ -337,6 +389,65 @@ public enum OnlineTranslationProvider {
             return chunk
         }.joined()
         return translated.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func translateGoogleFallbackEndpoint(
+        text: String,
+        sl: String,
+        tl: String,
+        config: OnlineTranslationConfig,
+        timeoutInterval: TimeInterval
+    ) async throws -> String {
+        var components = URLComponents(string: "https://clients5.google.com/translate_a/t")
+        components?.queryItems = [
+            URLQueryItem(name: "client", value: "dict-chrome-ex"),
+            URLQueryItem(name: "sl", value: sl),
+            URLQueryItem(name: "tl", value: tl)
+        ]
+        guard let url = components?.url else {
+            throw OnlineTranslationError.invalidEndpoint("Invalid Google Translate fallback URL.")
+        }
+
+        var form = URLComponents()
+        form.queryItems = [URLQueryItem(name: "q", value: text)]
+        let formBody = form.percentEncodedQuery ?? ""
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = timeoutInterval
+        request.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        request.setValue(googleWebUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
+        request.httpBody = Data(formBody.utf8)
+
+        let (data, response) = try await SameOriginSession.data(for: request, proxyConfig: config)
+        guard let http = response as? HTTPURLResponse else { throw OnlineTranslationError.malformedResponse }
+        guard (200...299).contains(http.statusCode) else {
+            throw OnlineTranslationError.httpError(http.statusCode, String(data: data, encoding: .utf8) ?? "")
+        }
+
+        let parsed = try JSONSerialization.jsonObject(with: data)
+        if let strings = parsed as? [String], !strings.isEmpty {
+            return strings.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let rows = parsed as? [[Any]] {
+            let joined = rows.compactMap { $0.first as? String }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty { return joined }
+        }
+        if let rootArr = parsed as? [Any] {
+            let joined = rootArr.compactMap { item -> String? in
+                if let s = item as? String { return s }
+                if let arr = item as? [Any], let first = arr.first as? String { return first }
+                return nil
+            }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty { return joined }
+        }
+        if let dict = parsed as? [String: Any],
+           let sentences = dict["sentences"] as? [[String: Any]] {
+            let joined = sentences.compactMap { $0["trans"] as? String }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty { return joined }
+        }
+        throw OnlineTranslationError.malformedResponse
     }
 
     private static func mapToDeepLTargetCode(_ code: String) -> String? {
@@ -383,12 +494,71 @@ public enum OnlineTranslationProvider {
     }
 }
 
-/// Blocks cross-origin HTTP redirects (e.g. 307/302) while reusing per-origin URLSessions
-/// for TCP Keep-Alive, TLS 1.3 resumption, and HTTP/2 multiplexing.
+/// Blocks cross-origin HTTP redirects (e.g. 307/302) while reusing per-(origin, proxy) URLSessions
+/// for TCP Keep-Alive, TLS 1.3 resumption, HTTP/2 multiplexing, and explicit HTTP/SOCKS5 proxy routing.
 private final class SameOriginSession: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private static let poolLock = NSLock()
-    private nonisolated(unsafe) static var pooledSessions: [String: (session: URLSession, delegate: SameOriginSession)] = [:]
-    private static let maxPoolSize = 12
+    private nonisolated(unsafe) static var pooledSessions: [String: (session: URLSession, delegate: SameOriginSession, lastUsedAt: CFAbsoluteTime)] = [:]
+    private static let maxPoolSize = 16
+
+    private enum EffectiveProxy: Equatable {
+        case system
+        case direct
+        case custom(TranslationProxyEndpoint)
+
+        var poolKey: String {
+            switch self {
+            case .system: return "system"
+            case .direct: return "direct"
+            case .custom(let ep): return "custom:\(ep.normalizedURLString)"
+            }
+        }
+
+        func buildProxyDictionary() -> [AnyHashable: Any]? {
+            switch self {
+            case .system:
+                return nil
+            case .direct:
+                return [
+                    kCFNetworkProxiesHTTPEnable as String: 0,
+                    kCFNetworkProxiesHTTPSEnable as String: 0,
+                    kCFNetworkProxiesSOCKSEnable as String: 0,
+                    kCFNetworkProxiesProxyAutoConfigEnable as String: 0,
+                    kCFNetworkProxiesProxyAutoDiscoveryEnable as String: 0
+                ]
+            case .custom(let ep):
+                let exceptions = ["localhost", "127.0.0.1", "::1", "*.local"]
+                switch ep.scheme {
+                case .http:
+                    return [
+                        kCFNetworkProxiesHTTPEnable as String: 1,
+                        kCFNetworkProxiesHTTPProxy as String: ep.host,
+                        kCFNetworkProxiesHTTPPort as String: ep.port,
+                        kCFNetworkProxiesHTTPSEnable as String: 1,
+                        kCFNetworkProxiesHTTPSProxy as String: ep.host,
+                        kCFNetworkProxiesHTTPSPort as String: ep.port,
+                        kCFNetworkProxiesSOCKSEnable as String: 0,
+                        kCFNetworkProxiesProxyAutoConfigEnable as String: 0,
+                        kCFNetworkProxiesProxyAutoDiscoveryEnable as String: 0,
+                        kCFNetworkProxiesExcludeSimpleHostnames as String: 1,
+                        kCFNetworkProxiesExceptionsList as String: exceptions
+                    ]
+                case .socks5:
+                    return [
+                        kCFNetworkProxiesHTTPEnable as String: 0,
+                        kCFNetworkProxiesHTTPSEnable as String: 0,
+                        kCFNetworkProxiesSOCKSEnable as String: 1,
+                        kCFNetworkProxiesSOCKSProxy as String: ep.host,
+                        kCFNetworkProxiesSOCKSPort as String: ep.port,
+                        kCFNetworkProxiesProxyAutoConfigEnable as String: 0,
+                        kCFNetworkProxiesProxyAutoDiscoveryEnable as String: 0,
+                        kCFNetworkProxiesExcludeSimpleHostnames as String: 1,
+                        kCFNetworkProxiesExceptionsList as String: exceptions
+                    ]
+                }
+            }
+        }
+    }
 
     private let allowedOrigin: String
 
@@ -396,32 +566,70 @@ private final class SameOriginSession: NSObject, URLSessionTaskDelegate, @unchec
         self.allowedOrigin = allowedOrigin
     }
 
-    static func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+    static func invalidateAll() {
+        poolLock.lock()
+        let old = pooledSessions
+        pooledSessions.removeAll()
+        poolLock.unlock()
+        for (_, entry) in old {
+            entry.session.finishTasksAndInvalidate()
+        }
+    }
+
+    static func data(for request: URLRequest, proxyConfig: OnlineTranslationConfig) async throws -> (Data, URLResponse) {
         guard let url = request.url,
+              let host = url.host,
               let origin = normalizedOriginAllowingQuery(url) else {
             throw OnlineTranslationError.invalidEndpoint("Invalid translation request URL.")
         }
-        let session = sharedSession(forOrigin: origin)
+
+        // Always bypass proxies when talking to local loopback endpoints (e.g. Ollama / LM Studio / local gateway)
+        let effectiveProxy: EffectiveProxy
+        if KeychainSecretStore.isLoopbackHost(host) {
+            effectiveProxy = .direct
+        } else {
+            switch proxyConfig.proxyMode {
+            case .system:
+                effectiveProxy = .system
+            case .direct:
+                effectiveProxy = .direct
+            case .custom:
+                guard let parsed = TranslationProxyEndpoint.parse(proxyConfig.customProxyURL) else {
+                    throw OnlineTranslationError.invalidProxy(
+                        "Invalid proxy address. Use format http://127.0.0.1:7890 or socks5://127.0.0.1:1080."
+                    )
+                }
+                effectiveProxy = .custom(parsed)
+            }
+        }
+
+        let session = sharedSession(forOrigin: origin, proxy: effectiveProxy)
         return try await session.data(for: request)
     }
 
-    private static func sharedSession(forOrigin origin: String) -> URLSession {
+    private static func sharedSession(forOrigin origin: String, proxy: EffectiveProxy) -> URLSession {
+        let key = "\(origin)|\(proxy.poolKey)"
+        let now = CFAbsoluteTimeGetCurrent()
         poolLock.lock()
         defer { poolLock.unlock() }
-        if let existing = pooledSessions[origin] {
+        if var existing = pooledSessions[key] {
+            existing.lastUsedAt = now
+            pooledSessions[key] = existing
             return existing.session
         }
-        if pooledSessions.count >= maxPoolSize, let oldestKey = pooledSessions.keys.first {
-            pooledSessions[oldestKey]?.session.finishTasksAndInvalidate()
-            pooledSessions.removeValue(forKey: oldestKey)
+        if pooledSessions.count >= maxPoolSize,
+           let lruKey = pooledSessions.min(by: { $0.value.lastUsedAt < $1.value.lastUsedAt })?.key {
+            pooledSessions[lruKey]?.session.finishTasksAndInvalidate()
+            pooledSessions.removeValue(forKey: lruKey)
         }
         let delegate = SameOriginSession(allowedOrigin: origin)
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 30
         cfg.timeoutIntervalForResource = 60
         cfg.httpMaximumConnectionsPerHost = 4
+        cfg.connectionProxyDictionary = proxy.buildProxyDictionary()
         let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
-        pooledSessions[origin] = (session, delegate)
+        pooledSessions[key] = (session, delegate, now)
         return session
     }
 
@@ -436,11 +644,12 @@ private final class SameOriginSession: NSObject, URLSessionTaskDelegate, @unchec
         guard scheme == "https" || (scheme == "http" && KeychainSecretStore.isLoopbackHost(host)) else {
             return nil
         }
+        let formattedHost = (host.contains(":") && !host.hasPrefix("[")) ? "[\(host)]" : host
         if let port = comps.port {
             let def = (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
-            return def ? "\(scheme)://\(host)" : "\(scheme)://\(host):\(port)"
+            return def ? "\(scheme)://\(formattedHost)" : "\(scheme)://\(formattedHost):\(port)"
         }
-        return "\(scheme)://\(host)"
+        return "\(scheme)://\(formattedHost)"
     }
 
     func urlSession(

@@ -13,6 +13,7 @@ private final class TranslationCardViewModel: ObservableObject {
     @Published var isSaved: Bool
     @Published var copiedTarget: Bool = false
     @Published var copiedSource: Bool = false
+    @Published var copiedEngineID: String? = nil
     @Published var isSourceExpanded: Bool = false
     @Published var isDownloadingPack: Bool = false
     @Published var downloadFeedback: String?
@@ -46,18 +47,22 @@ private final class TranslationCardViewModel: ObservableObject {
         language: AppLanguage,
         speechAccent: SpeechAccent,
         isLoading: Bool,
-        isSaved: Bool
+        isSaved: Bool,
+        preserveInteractionState: Bool = false
     ) {
         self.result = result
         self.language = language
         self.speechAccent = speechAccent
         self.isLoading = isLoading
         self.isSaved = isSaved
-        self.copiedTarget = false
-        self.copiedSource = false
-        self.isSourceExpanded = false
-        self.isDownloadingPack = false
-        self.downloadFeedback = nil
+        if !preserveInteractionState {
+            self.copiedTarget = false
+            self.copiedSource = false
+            self.copiedEngineID = nil
+            self.isSourceExpanded = false
+            self.isDownloadingPack = false
+            self.downloadFeedback = nil
+        }
         self.cachedWords = Self.extractInteractiveWords(from: result.sourceText, isSingleWord: result.isSingleWord, isLoading: isLoading)
     }
 
@@ -97,6 +102,7 @@ public final class TranslationPopupController {
     public var isWordSaved: ((String) -> Bool)?
     public var onRetryAfterLanguagePackDownload: ((String, CGPoint, UUID) -> Void)?
     public var onActiveDismissed: ((UUID?) -> Void)?
+    public var onActivePinned: (() -> Void)?
 
     public init() {}
 
@@ -164,10 +170,11 @@ public final class TranslationPopupController {
         let isUpdatingSameRequest = (activePanel != nil && activeRequestID == requestID)
         let targetOrigin: CGPoint
         if isUpdatingSameRequest, let existing = activePanel {
-            // Preserve the top-left corner (including any user drag during loading!) so the card never jumps!
+            // Preserve the user's current screen & top-left corner (even if dragged to a secondary display during loading)
+            let activeVisible = existing.screen?.visibleFrame ?? visible
             let topY = existing.frame.maxY
-            let x = min(max(existing.frame.origin.x, visible.minX + 8), visible.maxX - cardWidth - 8)
-            let y = min(max(topY - cardHeight, visible.minY + 8), visible.maxY - cardHeight - 8)
+            let x = min(max(existing.frame.origin.x, activeVisible.minX + 8), activeVisible.maxX - cardWidth - 8)
+            let y = min(max(topY - cardHeight, activeVisible.minY + 8), activeVisible.maxY - cardHeight - 8)
             targetOrigin = CGPoint(x: x, y: y)
         } else {
             activeUserMovedOrigin = nil
@@ -190,7 +197,8 @@ public final class TranslationPopupController {
                 language: language,
                 speechAccent: speechAccent,
                 isLoading: isLoading,
-                isSaved: savedInitial
+                isSaved: savedInitial,
+                preserveInteractionState: isUpdatingSameRequest
             )
             panel.setFrame(frame, display: true)
         } else {
@@ -237,6 +245,7 @@ public final class TranslationPopupController {
                     self.activeRequestID = nil
                     self.activeHoverSessionID = nil
                     self.syncDismissMonitors()
+                    self.onActivePinned?()
                 }
             } else {
                 // Unpinning returns the card to active unpinned management instead of abruptly closing it!
@@ -373,13 +382,22 @@ public final class TranslationPopupController {
 
     private func estimateHeight(for result: TranslationResult) -> CGFloat {
         var h: CGFloat = 186
-        if result.dictionaryEntry != nil {
-            let senseCount = result.dictionaryEntry?.senses.count ?? 0
-            h += CGFloat(min(4, max(1, senseCount)) * 42 + 30)
+        if result.engineOutputs.count > 1 {
+            var blockHeight: CGFloat = 0
+            for output in result.engineOutputs.prefix(4) {
+                let textLen = max(output.translatedText.count, output.errorMessage?.count ?? 0)
+                let lines = max(1, min(4, Int(ceil(Double(textLen) / 34.0))))
+                blockHeight += CGFloat(44 + lines * 20)
+            }
+            h += blockHeight
+        } else {
+            let targetLines = max(1, Int(ceil(Double(result.translatedText.count) / 36.0)))
+            if targetLines > 2 {
+                h += CGFloat(min(180, (targetLines - 2) * 20))
+            }
         }
-        let targetLines = max(1, Int(ceil(Double(result.translatedText.count) / 36.0)))
-        if targetLines > 2 {
-            h += CGFloat(min(180, (targetLines - 2) * 20))
+        if let senses = result.dictionaryEntry?.senses, !senses.isEmpty {
+            h += CGFloat(min(4, senses.count) * 42 + 30)
         }
         if !result.isSingleWord && result.sourceText.count > 40 {
             h += 44
@@ -387,7 +405,7 @@ public final class TranslationPopupController {
         if result.needsLanguagePackDownload || result.isError {
             h += 68
         }
-        return min(540, max(196, h))
+        return min(580, max(196, h))
     }
 }
 
@@ -462,7 +480,7 @@ private struct TranslationCardView: View {
                         .frame(width: 22, height: 22)
                 }
                 .buttonStyle(.plain)
-                .disabled(model.isLoading || !result.isPersistableResult)
+                .disabled(!result.isPersistableResult)
                 .help(L10n.tr(model.isSaved ? "trans.popup.saved_vocab" : "trans.popup.save_vocab", language: language))
                 .accessibilityLabel(L10n.tr(model.isSaved ? "trans.popup.saved_vocab" : "trans.popup.save_vocab", language: language))
 
@@ -540,8 +558,78 @@ private struct TranslationCardView: View {
                         }
                     }
 
-                    // Translated result or structured error card
-                    if result.isError, let errMsg = result.errorMessage {
+                    // Translated result: multi-engine stacked comparison or clean single-engine block
+                    if result.engineOutputs.count > 1 {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(result.engineOutputs) { output in
+                                VStack(alignment: .leading, spacing: 5) {
+                                    HStack(spacing: 6) {
+                                        Text(output.engineName)
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(.secondary)
+                                        if let ms = output.latencyMs, !output.isLoading {
+                                            Text("\(ms) ms")
+                                                .font(.system(size: 10, design: .monospaced))
+                                                .foregroundStyle(.tertiary)
+                                        }
+                                        Spacer(minLength: 4)
+                                        if output.hasSuccessfulText {
+                                            let isCopied = model.copiedEngineID == output.id
+                                            Button {
+                                                copyToClipboard(output.translatedText)
+                                                model.copiedEngineID = output.id
+                                                Task { @MainActor in
+                                                    try? await Task.sleep(for: .seconds(1.5))
+                                                    if model.copiedEngineID == output.id {
+                                                        model.copiedEngineID = nil
+                                                    }
+                                                }
+                                            } label: {
+                                                Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                                                    .font(.system(size: 10.5))
+                                                    .foregroundStyle(isCopied ? Color.green : Color.secondary)
+                                                    .frame(width: 20, height: 18)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .help(L10n.tr(isCopied ? "common.copied" : "common.copy", language: language))
+                                            .accessibilityLabel("\(output.engineName) \(L10n.tr(isCopied ? "common.copied" : "common.copy", language: language))")
+                                        }
+                                    }
+
+                                    if output.isLoading {
+                                        HStack(spacing: 6) {
+                                            ProgressView().controlSize(.small)
+                                            Text(L10n.tr("trans.popup.translating", language: language))
+                                                .font(.system(size: 12.5))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    } else if output.isError, let errMsg = output.errorMessage {
+                                        HStack(alignment: .top, spacing: 6) {
+                                            Image(systemName: "exclamationmark.triangle.fill")
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(.orange)
+                                            Text(errMsg)
+                                                .font(.system(size: 12))
+                                                .foregroundStyle(.secondary)
+                                                .textSelection(.enabled)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                        }
+                                    } else {
+                                        Text(output.translatedText)
+                                            .font(.system(size: 13.5, weight: .medium))
+                                            .foregroundStyle(.primary)
+                                            .textSelection(.enabled)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                }
+                                .padding(10)
+                                .background(
+                                    output.isError ? Color.orange.opacity(0.08) : Color.primary.opacity(0.05),
+                                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                )
+                            }
+                        }
+                    } else if result.isError, let errMsg = result.errorMessage {
                         HStack(alignment: .top, spacing: 8) {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .foregroundStyle(.orange)
@@ -647,7 +735,8 @@ private struct TranslationCardView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(model.isLoading)
+                .disabled(model.isLoading && result.engineOutputs.isEmpty)
+                .accessibilityLabel(L10n.tr(model.copiedSource ? "common.copied" : "trans.popup.copy_source", language: language))
 
                 Button {
                     copyToClipboard(result.translatedText)
@@ -662,7 +751,8 @@ private struct TranslationCardView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .disabled(model.isLoading || !result.isPersistableResult)
+                .disabled(!result.isPersistableResult)
+                .accessibilityLabel(L10n.tr(model.copiedTarget ? "common.copied" : "trans.popup.copy_result", language: language))
             }
         }
         .padding(14)

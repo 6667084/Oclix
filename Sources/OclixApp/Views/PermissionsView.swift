@@ -32,6 +32,7 @@ public struct PermissionsView: View {
                     }
                     .controlSize(.small)
                     .fixedSize()
+                    .accessibilityLabel("\(L10n.tr("perm.screen_recording", language: lang)) \(L10n.tr("perm.open_settings", language: lang))")
                 }
 
                 permissionRow(
@@ -45,6 +46,7 @@ public struct PermissionsView: View {
                     }
                     .controlSize(.small)
                     .fixedSize()
+                    .accessibilityLabel("\(L10n.tr("perm.accessibility", language: lang)) \(L10n.tr("perm.open_settings", language: lang))")
                 }
 
                 finderExtensionRow
@@ -162,6 +164,7 @@ public struct PermissionsView: View {
                 }
                 .controlSize(.small)
                 .fixedSize()
+                .accessibilityLabel("\(L10n.tr("perm.finder_ext", language: lang)) \(L10n.tr("perm.open_settings", language: lang))")
             }
         }
     }
@@ -170,8 +173,8 @@ public struct PermissionsView: View {
 
     private var translationPackRow: some View {
         let packStatus = permissions.snapshot.zhEnTranslationStatus
-        let usingOnline = coordinator.settings.translation.engine != .appleOffline
-        let isReady = (packStatus == .installed) || usingOnline
+        let usingOnlineOnly = !coordinator.settings.translation.usesAppleOffline
+        let isReady = (packStatus == .installed) || usingOnlineOnly
 
         let statusLabel: String = {
             if !permissions.snapshot.hasCompletedInitialCheck && permissions.isRefreshing {
@@ -180,7 +183,7 @@ public struct PermissionsView: View {
             switch packStatus {
             case .installed: return L10n.tr("perm.status.granted", language: lang)
             case .downloadable:
-                return L10n.tr(usingOnline ? "perm.status.optional" : "perm.status.downloadable", language: lang)
+                return L10n.tr(usingOnlineOnly ? "perm.status.optional" : "perm.status.downloadable", language: lang)
             case .unsupported:
                 return L10n.tr("perm.status.unsupported", language: lang)
             }
@@ -239,6 +242,7 @@ public struct PermissionsView: View {
                 }
                 .controlSize(.small)
                 .fixedSize()
+                .accessibilityLabel("\(title) \(L10n.tr("perm.open_settings", language: lang))")
             }
         }
     }

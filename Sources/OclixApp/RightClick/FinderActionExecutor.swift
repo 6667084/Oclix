@@ -19,6 +19,12 @@ public final class FinderActionExecutor {
     /// Executes an authenticated FinderSync action request after re-verifying all module and action policies on the host.
     @discardableResult
     public func execute(_ request: FinderActionRequest, settings: OclixSettings) -> (accepted: Bool, reason: String?) {
+        // Always allow opening Settings even if the Right-Click module is currently toggled off
+        if request.command == .openSettings {
+            onOpenSettings?()
+            return (true, nil)
+        }
+
         guard settings.enableRightClickModule else {
             return (false, "Right-click module is disabled")
         }
@@ -361,7 +367,9 @@ public final class FinderActionExecutor {
         guard lstat(url.path, &st) == 0 else { return nil }
         var parentSt = stat()
         let parentPath = url.deletingLastPathComponent().path
-        guard lstat(parentPath, &parentSt) == 0 else { return nil }
+        // Follow symlinks on the parent directory (e.g. /tmp -> /private/tmp) to match open(O_DIRECTORY) in quarantineAndRemoveVerified;
+        // the target itself remains strictly lstat/AT_SYMLINK_NOFOLLOW.
+        guard stat(parentPath, &parentSt) == 0 else { return nil }
         let isSym = (st.st_mode & S_IFMT) == S_IFLNK
         return FileIdentitySnapshot(
             url: url,

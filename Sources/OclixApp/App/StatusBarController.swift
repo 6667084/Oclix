@@ -88,10 +88,14 @@ public final class StatusBarController: NSObject {
         }
 
         if coordinator.settings.enableTranslationModule {
+            let captureTranslateHint = [
+                coordinator.settings.translation.captureTranslateDoubleTapKey.shortSymbol,
+                coordinator.settings.shortcuts[.captureTranslate]?.displayString
+            ].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " / ")
             menu.addItem(makeItem(
                 title: L10n.tr("menu.capture_translate", language: lang),
                 symbol: "translate",
-                shortcutHint: coordinator.settings.shortcuts[.captureTranslate]?.displayString,
+                shortcutHint: captureTranslateHint.isEmpty ? nil : captureTranslateHint,
                 action: #selector(handleCaptureTranslate)
             ))
             menu.addItem(makeItem(

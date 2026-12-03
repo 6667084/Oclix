@@ -486,7 +486,29 @@ public enum L10n {
         "about.license_label": "协议",
         "common.open": "查看",
         "common.download": "下载",
-        "rc.builtin_actions": "内置动作"
+        "rc.builtin_actions": "内置动作",
+
+        // v1.3 Multi-Engine Translation, Proxy & Double-Tap Capture
+        "trans.engines_section": "翻译引擎",
+        "trans.multi_engine_count": "%d 个引擎",
+        "trans.proxy_section": "网络代理",
+        "trans.proxy.mode": "代理模式",
+        "trans.proxy.system": "跟随系统",
+        "trans.proxy.direct": "直连（不使用代理）",
+        "trans.proxy.custom": "自定义代理",
+        "trans.proxy.address": "代理地址",
+        "trans.proxy.invalid": "格式无效，示例：http://127.0.0.1:7890 或 socks5://127.0.0.1:1080",
+        "trans.proxy.test": "测试连接",
+        "trans.proxy.testing": "测试中…",
+        "trans.proxy.test_ok": "连接正常（%d ms）",
+        "trans.proxy.test_failed": "连接失败：%@",
+        "trans.direction_section": "翻译方向",
+        "trans.double_tap_capture": "双击修饰键框选翻译",
+        "shortcut.hover_key": "悬停取词触发键",
+        "shortcut.modifier_gestures": "修饰键手势",
+        "capture.badge.translate": "框选翻译",
+        "capture.badge.ocr": "框选 OCR",
+        "capture.badge.unified": "框选截图"
     ]
 
     private static let enStrings: [String: String] = [
@@ -925,6 +947,28 @@ public enum L10n {
         "about.license_label": "License",
         "common.open": "Open",
         "common.download": "Download",
-        "rc.builtin_actions": "Built-in Actions"
+        "rc.builtin_actions": "Built-in Actions",
+
+        // v1.3 Multi-Engine Translation, Proxy & Double-Tap Capture
+        "trans.engines_section": "Translation Engines",
+        "trans.multi_engine_count": "%d Engines",
+        "trans.proxy_section": "Network Proxy",
+        "trans.proxy.mode": "Proxy",
+        "trans.proxy.system": "System Proxy",
+        "trans.proxy.direct": "Direct",
+        "trans.proxy.custom": "Custom Proxy",
+        "trans.proxy.address": "Proxy Address",
+        "trans.proxy.invalid": "Invalid address (e.g. http://127.0.0.1:7890 or socks5://127.0.0.1:1080)",
+        "trans.proxy.test": "Test",
+        "trans.proxy.testing": "Testing…",
+        "trans.proxy.test_ok": "Connected (%d ms)",
+        "trans.proxy.test_failed": "Failed: %@",
+        "trans.direction_section": "Direction",
+        "trans.double_tap_capture": "Double-Tap Capture Translate",
+        "shortcut.hover_key": "Hover Trigger Key",
+        "shortcut.modifier_gestures": "Modifier Gestures",
+        "capture.badge.translate": "Translate",
+        "capture.badge.ocr": "OCR",
+        "capture.badge.unified": "Capture"
     ]
 }

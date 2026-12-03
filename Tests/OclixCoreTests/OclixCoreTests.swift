@@ -967,4 +967,143 @@ struct OclixCoreTests {
         #expect(KeyCombo(keyCode: 117, modifiers: 0).displayString == "⌦")
         #expect(KeyCombo(keyCode: 105, modifiers: 0).isValidGlobalShortcut == true)
     }
+
+    @Test("TranslationProxyEndpoint parses HTTP/SOCKS5/IPv6/shorthand and rejects HTTPS/credentials/malformed URLs")
+    func proxyEndpointValidation() {
+        let http = TranslationProxyEndpoint.parse("http://127.0.0.1:7890")
+        #expect(http == TranslationProxyEndpoint(scheme: .http, host: "127.0.0.1", port: 7890))
+        #expect(http?.normalizedURLString == "http://127.0.0.1:7890")
+
+        let shorthand = TranslationProxyEndpoint.parse("127.0.0.1:1666")
+        #expect(shorthand == TranslationProxyEndpoint(scheme: .http, host: "127.0.0.1", port: 1666))
+
+        let socks = TranslationProxyEndpoint.parse("socks5://127.0.0.1:1080")
+        #expect(socks == TranslationProxyEndpoint(scheme: .socks5, host: "127.0.0.1", port: 1080))
+        #expect(TranslationProxyEndpoint.parse("socks5h://localhost:1080") == TranslationProxyEndpoint(scheme: .socks5, host: "localhost", port: 1080))
+
+        // IPv6 loopback bracket round-trip preservation
+        let ipv6 = TranslationProxyEndpoint.parse("http://[::1]:7890")
+        #expect(ipv6?.normalizedURLString == "http://[::1]:7890")
+        #expect(TranslationProxyEndpoint.parse(ipv6?.normalizedURLString ?? "") == ipv6)
+        #expect(KeychainSecretStore.validatedOrigin(forEndpoint: "http://[::1]:11434/v1/chat/completions") == "http://[::1]:11434")
+        #expect(KeychainSecretStore.isLoopbackHost("127.0.0.2") == true)
+        #expect(KeychainSecretStore.isLoopbackHost("localhost.") == true)
+        #expect(KeychainSecretStore.isLoopbackHost("[::1]") == true)
+
+        // Reject https:// (CFNetwork proxy dict does plaintext CONNECT, not TLS-to-proxy), credentials, queries, paths, invalid ports
+        #expect(TranslationProxyEndpoint.parse("https://proxy.example.com:8443") == nil)
+        #expect(TranslationProxyEndpoint.parse("http://user:pass@127.0.0.1:7890") == nil)
+        #expect(TranslationProxyEndpoint.parse("http://127.0.0.1:7890/path") == nil)
+        #expect(TranslationProxyEndpoint.parse("http://127.0.0.1:7890?a=1") == nil)
+        #expect(TranslationProxyEndpoint.parse("http://127.0.0.1:0") == nil)
+        #expect(TranslationProxyEndpoint.parse("http://127.0.0.1:70000") == nil)
+        #expect(TranslationProxyEndpoint.parse("http://127.0.0.1") == nil)
+        #expect(TranslationProxyEndpoint.parse("ftp://127.0.0.1:21") == nil)
+        #expect(TranslationProxyEndpoint.parse("  ") == nil)
+        #expect(TranslationProxyEndpoint.parse("http://127.0.0.1:7890 extra") == nil)
+
+        // Streaming partial result with failed engine + loading engine must NOT be persistable
+        let partialPending = TranslationResult(
+            sourceText: "hello",
+            translatedText: "正在翻译…",
+            sourceLanguageCode: "en",
+            targetLanguageCode: "zh-Hans",
+            engineUsed: "2 个引擎",
+            engineOutputs: [
+                EngineTranslationOutput(engine: .appleOffline, engineName: "Apple", isLoading: false, isError: true, errorMessage: "Missing"),
+                EngineTranslationOutput(engine: .googleWeb, engineName: "Google", isLoading: true)
+            ]
+        )
+        #expect(partialPending.isPersistableResult == false)
+
+        let partialWithSuccess = TranslationResult(
+            sourceText: "hello",
+            translatedText: "你好",
+            sourceLanguageCode: "en",
+            targetLanguageCode: "zh-Hans",
+            engineUsed: "2 个引擎",
+            engineOutputs: [
+                EngineTranslationOutput(engine: .appleOffline, engineName: "Apple", translatedText: "你好", isLoading: false),
+                EngineTranslationOutput(engine: .googleWeb, engineName: "Google", isLoading: true)
+            ]
+        )
+        #expect(partialWithSuccess.isPersistableResult == true)
+    }
+
+    @Test("Multi-engine TranslationSettings preserves defaults, prevents 0 engines, and upgrades v1.2 configs seamlessly")
+    func multiEngineSettingsAndCompatibility() throws {
+        var fresh = TranslationSettings()
+        #expect(fresh.effectiveEngines == [.appleOffline])
+        #expect(fresh.hoverTriggerKey == .control)
+        #expect(fresh.captureTranslateDoubleTapKey == .control)
+        #expect(fresh.usesAppleOffline == true)
+        #expect(fresh.usesAnyOnlineEngine == false)
+
+        // Cannot disable last active engine
+        fresh.setEngine(.appleOffline, enabled: false)
+        #expect(fresh.effectiveEngines == [.appleOffline])
+
+        // Enable multiple engines concurrently
+        fresh.setEngine(.googleWeb, enabled: true)
+        fresh.setEngine(.openAICompatible, enabled: true)
+        #expect(fresh.effectiveEngines == [.appleOffline, .googleWeb, .openAICompatible])
+        #expect(fresh.usesAnyOnlineEngine == true)
+        #expect(fresh.usesAppleOffline == true)
+
+        // Disabling appleOffline leaves Google + OpenAI and syncs legacy `engine`
+        fresh.setEngine(.appleOffline, enabled: false)
+        #expect(fresh.effectiveEngines == [.googleWeb, .openAICompatible])
+        #expect(fresh.engine == .googleWeb)
+        #expect(fresh.usesAppleOffline == false)
+
+        // Decoding legacy v1.2 JSON without `enabledEngines` or `captureTranslateDoubleTapKey`
+        let legacyJSON = """
+        {
+          "engine": "googleWeb",
+          "directionMode": "autoChineseEnglish",
+          "fixedSourceLanguage": "en",
+          "fixedTargetLanguage": "zh-Hans",
+          "hoverEnabled": true,
+          "hoverTriggerKey": "option",
+          "hoverTriggerMode": "holdContinuous",
+          "selectionTranslateEnabled": true,
+          "showDictionaryDefinitions": true,
+          "autoSpeakWords": false,
+          "speechAccent": "american",
+          "onlineConfig": {
+            "openAIEndpoint": "https://api.openai.com/v1/chat/completions",
+            "openAIModel": "gpt-4o-mini",
+            "openAISystemPrompt": "Translate.",
+            "deepLUseFreeAPI": true
+          }
+        }
+        """
+        let decoded = try JSONDecoder().decode(TranslationSettings.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.effectiveEngines == [.googleWeb])
+        #expect(decoded.hoverTriggerKey == .option)
+        #expect(decoded.captureTranslateDoubleTapKey == .control)
+        #expect(decoded.onlineConfig.proxyMode == .system)
+        #expect(decoded.onlineConfig.customProxyURL == "")
+    }
+
+    @Test("Backup import sanitizes multi-engine online configs and custom proxy URLs")
+    func backupImportSanitizesMultiEngineAndCustomProxy() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("oclix-proxy-san-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let store = SharedConfigStore(baseDirectory: tmpDir, secretStore: InMemorySecretStore())
+
+        var settings = OclixSettings()
+        settings.translation.setEngine(.googleWeb, enabled: true)
+        settings.translation.setEngine(.openAICompatible, enabled: true)
+        settings.translation.onlineConfig.proxyMode = .custom
+        settings.translation.onlineConfig.customProxyURL = "http://127.0.0.1:7890"
+
+        let exported = try store.exportBackupData(settings: settings, vocabulary: [])
+        let imported = try store.importBackupData(exported, sanitizeHighRiskActions: true)
+        #expect(imported.importedOnlineEngineResetToOffline == true)
+        #expect(imported.settings.translation.effectiveEngines == [.appleOffline])
+        #expect(imported.settings.translation.onlineConfig.proxyMode == .system)
+        #expect(imported.settings.translation.onlineConfig.customProxyURL == "")
+    }
 }

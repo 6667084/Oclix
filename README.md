@@ -53,14 +53,14 @@ macOS 日常高频工作流里，我们常常要同时安装 3～4 个菜单栏�
 - **中文与 PDF 智能排版**：自动合并 PDF 硬换行、修复英文断词连字符、清理中日汉字间误识别空格同时保留韩文词间空格；编辑结果窗切换排版时自动保留手工修改。
 - **自定义词库 & 自动化生态**：支持自定义识别语言与专业术语词库；提供 `oclix://` URL Scheme（敏感外部自动化默认关闭可按需开启）、`oclix` CLI 工具、Apple Shortcuts 与 Raycast 脚本命令（位于 `Resources/Integrations/Raycast/`）；预留 `OCREngine` 多引擎扩展协议。
 
-### 3. 识图翻译、悬停取词与生词本（Oculus · Translate）
-- **三种翻译触发方式**：
-  1. **快捷键框选截图翻译**：拉框即识别整段文字并弹出毛玻璃对照卡片；
-  2. **光标悬停即时取词 / 取句**：严格跟踪全部修饰键与普通按键释放周期，仅允许从无按键状态独立触发；离线模式支持「按住持续跟随 / 单次轻按 / 短按保留」，在线引擎下统一等待独立松开后才发送请求，防止慢速组合键误上传文本；
-  3. **划词翻译**：直接通过辅助功能（`AXUIElement`）权威提取已选中文本（不改写或猜测用户剪贴板归属）；若当前应用未暴露辅助功能选区，则无缝切换为框选识图翻译。
-- **离线优先 + 可选在线/AI 引擎**：默认使用 **macOS 15 原生 Apple 离线翻译**（端到端截止时间、会话热复用与语言包一键下载重译）+ **macOS 本地系统词典（`DCSCopyTextDefinition`）**；也支持自由切换 **OpenAI 兼容接口（DeepSeek / GPT / Claude / 本地无 Key Ollama，支持自定义 System Prompt）**、**DeepL API**（不支持的固定语言对明确报错）或 **Google 翻译**（同源连接池 Keep-Alive + 并发保边界长文本分块）；内置 200 条 LRU 翻译缓存实现毫秒级秒开。
-- **隐私与密钥安全**：所有在线 API Key **按服务域名（Origin）隔离存入 macOS 系统钥匙串（Keychain）**，拒绝带 `user:pass@` 或查询参数的 Endpoint URL，写入后验证可读取，旧版迁移先备份并校验来源，永不编码进 `settings.json` 或 JSON 备份；远程接口强制 HTTPS，仅回环本地地址允许 HTTP。
-- **词典释义、发音与生词本**：自动识别中英互译方向；单词模式展示音标与按词性分组的词典释义；离线 TTS 朗读（自动按词条语言发声，支持美音/英音切换）；翻译卡片支持 **图钉置顶**、**ESC 关闭**、**双击单词二次查词**、一键收藏生词并导出 **TXT / CSV（带电子表格公式注入防护） / Anki TSV（HTML 安全转义）**。
+### 3. 识图翻译、悬停取词、多引擎并发与代理（Oculus · Translate）
+- **三种高频触发方式（开箱即用，全部可自定义）**：
+  1. **按住 `Control (⌃)` 悬停单词自动翻译**：鼠标悬停任意英文单词或句子，按住 `Control`（可在「翻译」或「快捷键」自由切换 `Control / Option / Shift / Command / Fn`）即时弹出翻译卡片，离线、在线与多引擎均支持按住跟随，并严格隔离 `Ctrl+C`、`Ctrl+Tab`、`Ctrl+滚轮` 等组合操作防误触；
+  2. **双击 `Control (⌃⌃)` 或自定义快捷键框选区域翻译**：快速双击 `Control`（可自定义其他双击修饰键或使用 `⌥⇧T` 等自定义全局组合键），屏幕立即出现十字准星与 **「框选翻译」取景标识**，拖拽框选任意英文或外语区域，自动 OCR 识别并翻译成目标语言；
+  3. **划词翻译**：直接通过辅助功能（`AXUIElement`）权威提取已选中文本（零剪贴板改写）；若当前应用未暴露辅助功能选区，则无缝切换为框选识图翻译。
+- **多翻译引擎同时并发对照 + 实时流式展示**：支持**同时启用多个翻译引擎**（**macOS 15 Apple 离线翻译**、**Google 翻译**、**DeepL API**、**OpenAI 兼容接口（DeepSeek / GPT / Claude / 本地无 Key Ollama）**）并搭配 **macOS 本地系统词典（`DCSCopyTextDefinition`）**；翻译时多引擎并发执行、流式逐个呈现结果（单引擎失败不影响其他引擎），浮窗内支持单引擎一键复制与总览对照；内置 200 条 LRU 翻译缓存。
+- **自定义本地代理支持（HTTP / SOCKS5）**：翻译设置内置「网络代理」，支持 **跟随系统代理 / 直连 / 自定义代理**（如 `http://127.0.0.1:7890`、`socks5://127.0.0.1:1080`、`http://[::1]:7890`），内置 **一键测试连接与延迟探测**；请求 `localhost` / `127.0.0.0/8` / `::1` 本地模型接口时自动绕过代理，且所有在线 API Key 仍按域名（Origin）隔离存入 macOS 钥匙串、永不写入配置文件。
+- **词典释义、发音与生词本**：自动识别中英互译方向（或指定固定语言对）；单词模式展示音标与按词性分组的词典释义；离线 TTS 朗读（支持美音/英音切换）；翻译卡片支持 **图钉置顶**、**ESC 关闭**、**双击单词二次查词**、一键收藏生词并导出 **TXT / CSV（带电子表格公式注入防护） / Anki TSV（HTML 安全转义）**。
 
 ### 4. 一键自动更新、菜单栏主控台与权限体检
 - **一键自动更新并自动重启**：启动时可选自动静默检查 GitHub Releases，或随时在菜单栏/主控台/设置页/CLI（`oclix update`）手动检查；发现新版本后逐跳校验官方 HTTPS 并限制下载体积上限 → 校验 `.sha256` 与 **固定 Ed25519 发布者公钥签名清单（`.sig`，同时绑定 DMG 哈希与内部 `Oclix.app` 全架构 CDHash 精确集合）** → 只读挂载校验 Bundle ID / 版本号 / `codesign --verify --deep --strict` / 签名清单 CDHash（Developer ID 签名版同时强制 Team ID 一致）→ 在目标同卷暂存并由当前已安装受信任原生二进制（复制后复核 CDHash）执行事务日志化的单系统调用 `renamex_np(RENAME_SWAP)` 原子替换 → 清除隔离属性并重新注册 FinderSync 扩展（如有提示持久保留至下次展示）→ **自动重启并校验绑定本次事务 ID 与进程身份的启动健康 ACK，超时未通过则终止候选进程并原子回滚至旧版；异常中断的残留事务会在下次正常启动时自动清理**（注：只读 DMG 映像、不支持 `RENAME_SWAP` 的卷或当前用户不可写目录会安全提示手动下载，不以管理员权限执行临时脚本）。
@@ -85,7 +85,7 @@ macOS 日常高频工作流里，我们常常要同时安装 3～4 个菜单栏�
 打开 `.dmg` 后将 **Oclix.app** 拖入「应用程序」文件夹即可。验证下载完整性：
 
 ```bash
-shasum -a 256 -c Oclix-1.2.2-arm64.dmg.sha256
+shasum -a 256 -c Oclix-1.3.0-arm64.dmg.sha256
 ```
 
 > **关于开源免签版本的首次打开提示**：  
@@ -112,11 +112,11 @@ brew install --cask --no-quarantine 6667084/oclix/oclix
 |---|---|
 | 统一框选工具条（OCR / 翻译 / 标注 / 贴图） | `⌥⇧A` |
 | 截图 OCR 识别 | `⌥⇧O` |
-| 截图识图翻译 | `⌥⇧T` |
+| 截图识图翻译（框选区域翻译） | 双击 `Control (⌃⌃)` 或 `⌥⇧T` |
 | 识别剪贴板图片 | `⌥⇧C` |
 | 划词翻译 | `⌥⇧D` |
 | 开关光标悬停取词 | `⌥⇧H` |
-| 光标悬停即时取词触发键 | 独立按住 `Option (⌥)` |
+| 光标悬停即时取词触发键 | 独立按住 `Control (⌃)` |
 
 ---
 
@@ -163,10 +163,10 @@ cd Oclix
 swift test
 
 # 构建 Apple Silicon 原生版 .app 与 .dmg
-bash scripts/build_app.sh --arch arm64 --version 1.2.2
+bash scripts/build_app.sh --arch arm64 --version 1.3.0
 
 # 构建 Universal (arm64 + x86_64) 通用版 .app 与 .dmg
-bash scripts/build_app.sh --arch universal --version 1.2.2
+bash scripts/build_app.sh --arch universal --version 1.3.0
 ```
 
 如需在 Xcode 中打开工程，可使用仓库内置的 `project.yml` 执行 `xcodegen generate`（采用只读引用 `INFOPLIST_FILE` 与 `CODE_SIGN_ENTITLEMENTS`，不会覆盖仓库配置文件，并自动内置签名 CLI）。

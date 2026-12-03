@@ -257,7 +257,10 @@ public final class VisionOCREngine: OCREngine, @unchecked Sendable {
                 preferredLanguages: preferredLanguages,
                 level: .fast
             ) {
-                return fastHit
+                let isLikelyNoise = fastHit.word.count <= 1 && !fastHit.word.contains(where: { TextFormatting.isCJK($0) })
+                if !isLikelyNoise {
+                    return fastHit
+                }
             }
             try Task.checkCancellation()
             return try Self.runCursorOCRPass(

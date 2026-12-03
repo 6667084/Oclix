@@ -50,9 +50,12 @@
 - **Smart CJK/PDF Paragraph Formatting**: Joins hard line breaks, repairs English word hyphens, cleans spurious CJ spaces while preserving Korean inter-word spaces, and supports custom vocabulary & preferred languages.
 - **Automation**: Built-in `oclix` CLI, `oclix://` URL schemes (sensitive actions such as `oclix://translate?text=...`, `clipboard-ocr`, and `selection-translate` are opt-in in General Settings), Raycast Script Commands (`Resources/Integrations/Raycast/`), and extensible `OCREngine` protocol.
 
-### 3. Visual & Hover Translation (Oculus · Translate)
-- **Three Interaction Modes**: Region screenshot translate, standalone-modifier cursor hover lookup (tracks full modifier + ordinary key release cycles; online engines wait for clean standalone release to prevent accidental chord uploads), and selection translate (authoritative `AXUIElement` extraction with zero clipboard mutation; seamlessly falls back to region translate when an app does not expose AX selection).
-- **Offline-First + Optional Online/AI**: Default macOS 15 Apple Offline Translation (end-to-end deadline, warm session reuse & one-click language pack download) + local Dictionary phonetics & POS-grouped senses; optional OpenAI-compatible (DeepSeek / GPT / Claude / keyless local Ollama with custom System Prompt), DeepL (explicitly rejects unsupported language pairs), and Google providers with pooled Keep-Alive HTTP/2 sessions, concurrent boundary-preserving chunking, origin-bound Keychain credentials, and a 200-entry LRU translation cache.
+### 3. Visual & Hover Translation, Multi-Engine Comparison & Proxy (Oculus · Translate)
+- **Three Ergonomic Triggers (All Customizable)**:
+  1. **Hold `Control (⌃)` Hover Lookup**: Hold `Control` (or customize to `Option / Shift / Command / Fn`) over any English word or phrase for instant hover OCR + translation across offline, online, and multi-engine setups, with strict chord/scroll/hotkey suppression;
+  2. **Double-Tap `Control (⌃⌃)` or Custom Shortcut Region Translate**: Double-tap `Control` (customizable to `Option / Shift / Command / Off`, alongside standard shortcuts like `⌥⇧T`) to summon a precision crosshair with a cursor-attached **Translate viewfinder badge** and corner-bracket frame — drag over any region to OCR and translate into your target language;
+  3. **Selection Translate**: Authoritative `AXUIElement` selection extraction with zero clipboard mutation, falling back cleanly to region translate when an app does not expose AX selection.
+- **Concurrent Multi-Engine Comparison + Custom Proxy (HTTP / SOCKS5)**: Enable multiple engines simultaneously (**macOS 15 Apple Offline**, **Google**, **DeepL**, and **OpenAI-compatible** DeepSeek / GPT / Claude / keyless local Ollama) alongside local Dictionary phonetics & POS senses; engines run concurrently with streaming per-engine cards and one-click per-engine copy. Built-in **Network Proxy** supports **System Proxy / Direct / Custom Proxy** (`http://127.0.0.1:7890`, `socks5://127.0.0.1:1080`, `http://[::1]:7890`) with live latency testing, automatic loopback bypass for local LLMs, LRU Keep-Alive connection pooling, origin-bound Keychain API keys, and a 200-entry translation cache.
 - **Minimal Native Sidebar & Live Diagnostics**: Single-level macOS native grouped sidebar (`Overview`, `History`, `Vocabulary`, `Permissions` + `General`, `Right-Click`, `OCR`, `Translation`, `Shortcuts`, `Updates & Backup`) with unified transparent titlebar and full `720×500` responsive bilingual layout; built-in live Permissions & Environment diagnostics (macOS build, native `arm64` vs Rosetta 2, app location, IPC health, and registered `pluginkit` extension paths), auto ZH ↔ EN direction detection, language-aware offline TTS pronunciation (with Stop button & US/UK accents), pinnable translucent cards (`ESC` to dismiss), clickable word chips + double-click lookup, and Vocabulary export to **TXT / CSV (formula-safe) / Anki TSV (HTML-escaped)**.
 
 ---
@@ -69,7 +72,7 @@ Download from [GitHub Releases](https://github.com/6667084/Oclix/releases):
 
 Verify checksum:
 ```bash
-shasum -a 256 -c Oclix-1.2.2-arm64.dmg.sha256
+shasum -a 256 -c Oclix-1.3.0-arm64.dmg.sha256
 ```
 
 If opening an ad-hoc signed community release for the first time, clear the quarantine flag once:
@@ -95,8 +98,8 @@ git clone https://github.com/6667084/Oclix.git
 cd Oclix
 
 swift test
-bash scripts/build_app.sh --arch arm64 --version 1.2.2
-bash scripts/build_app.sh --arch universal --version 1.2.2
+bash scripts/build_app.sh --arch arm64 --version 1.3.0
+bash scripts/build_app.sh --arch universal --version 1.3.0
 ```
 
 ---

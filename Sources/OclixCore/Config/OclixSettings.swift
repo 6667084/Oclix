@@ -79,13 +79,24 @@ public struct OCRSettings: Codable, Equatable, Sendable {
 }
 
 public struct TranslationSettings: Codable, Equatable, Sendable {
-    public var engine: TranslationEngineKind
+    public var engine: TranslationEngineKind {
+        didSet {
+            guard engine != oldValue else { return }
+            if enabledEngines.count <= 1 && (enabledEngines.isEmpty || enabledEngines.first == oldValue) {
+                enabledEngines = [engine]
+            } else if !enabledEngines.contains(engine) {
+                enabledEngines = TranslationEngineKind.allCases.filter { enabledEngines.contains($0) || $0 == engine }
+            }
+        }
+    }
+    public var enabledEngines: [TranslationEngineKind]
     public var directionMode: TranslationDirectionMode
     public var fixedSourceLanguage: String
     public var fixedTargetLanguage: String
     public var hoverEnabled: Bool
     public var hoverTriggerKey: HoverTriggerKey
     public var hoverTriggerMode: HoverTriggerMode
+    public var captureTranslateDoubleTapKey: DoubleTapModifierKey
     public var selectionTranslateEnabled: Bool
     public var showDictionaryDefinitions: Bool
     public var autoSpeakWords: Bool
@@ -94,25 +105,30 @@ public struct TranslationSettings: Codable, Equatable, Sendable {
 
     public init(
         engine: TranslationEngineKind = .appleOffline,
+        enabledEngines: [TranslationEngineKind]? = nil,
         directionMode: TranslationDirectionMode = .autoChineseEnglish,
         fixedSourceLanguage: String = "en",
         fixedTargetLanguage: String = "zh-Hans",
         hoverEnabled: Bool = true,
-        hoverTriggerKey: HoverTriggerKey = .option,
+        hoverTriggerKey: HoverTriggerKey = .control,
         hoverTriggerMode: HoverTriggerMode = .holdContinuous,
+        captureTranslateDoubleTapKey: DoubleTapModifierKey = .control,
         selectionTranslateEnabled: Bool = true,
         showDictionaryDefinitions: Bool = true,
         autoSpeakWords: Bool = false,
         speechAccent: SpeechAccent = .american,
         onlineConfig: OnlineTranslationConfig = OnlineTranslationConfig()
     ) {
-        self.engine = engine
+        let normalized = Self.normalizeEngines(enabledEngines ?? [engine], fallback: engine)
+        self.engine = normalized.first ?? engine
+        self.enabledEngines = normalized
         self.directionMode = directionMode
         self.fixedSourceLanguage = fixedSourceLanguage
         self.fixedTargetLanguage = fixedTargetLanguage
         self.hoverEnabled = hoverEnabled
         self.hoverTriggerKey = hoverTriggerKey
         self.hoverTriggerMode = hoverTriggerMode
+        self.captureTranslateDoubleTapKey = captureTranslateDoubleTapKey
         self.selectionTranslateEnabled = selectionTranslateEnabled
         self.showDictionaryDefinitions = showDictionaryDefinitions
         self.autoSpeakWords = autoSpeakWords
@@ -121,25 +137,81 @@ public struct TranslationSettings: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case engine, directionMode, fixedSourceLanguage, fixedTargetLanguage
-        case hoverEnabled, hoverTriggerKey, hoverTriggerMode, selectionTranslateEnabled
-        case showDictionaryDefinitions, autoSpeakWords, speechAccent, onlineConfig
+        case engine, enabledEngines, directionMode, fixedSourceLanguage, fixedTargetLanguage
+        case hoverEnabled, hoverTriggerKey, hoverTriggerMode, captureTranslateDoubleTapKey
+        case selectionTranslateEnabled, showDictionaryDefinitions, autoSpeakWords, speechAccent, onlineConfig
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        engine = try c.decodeIfPresent(TranslationEngineKind.self, forKey: .engine) ?? .appleOffline
+        let decodedPrimary = try c.decodeIfPresent(TranslationEngineKind.self, forKey: .engine) ?? .appleOffline
+        let decodedList = try c.decodeIfPresent([TranslationEngineKind].self, forKey: .enabledEngines)
+        let normalized = Self.normalizeEngines(decodedList ?? [decodedPrimary], fallback: decodedPrimary)
+        engine = normalized.first ?? decodedPrimary
+        enabledEngines = normalized
         directionMode = try c.decodeIfPresent(TranslationDirectionMode.self, forKey: .directionMode) ?? .autoChineseEnglish
         fixedSourceLanguage = try c.decodeIfPresent(String.self, forKey: .fixedSourceLanguage) ?? "en"
         fixedTargetLanguage = try c.decodeIfPresent(String.self, forKey: .fixedTargetLanguage) ?? "zh-Hans"
         hoverEnabled = try c.decodeIfPresent(Bool.self, forKey: .hoverEnabled) ?? true
-        hoverTriggerKey = try c.decodeIfPresent(HoverTriggerKey.self, forKey: .hoverTriggerKey) ?? .option
+        hoverTriggerKey = try c.decodeIfPresent(HoverTriggerKey.self, forKey: .hoverTriggerKey) ?? .control
         hoverTriggerMode = try c.decodeIfPresent(HoverTriggerMode.self, forKey: .hoverTriggerMode) ?? .holdContinuous
+        captureTranslateDoubleTapKey = try c.decodeIfPresent(DoubleTapModifierKey.self, forKey: .captureTranslateDoubleTapKey) ?? .control
         selectionTranslateEnabled = try c.decodeIfPresent(Bool.self, forKey: .selectionTranslateEnabled) ?? true
         showDictionaryDefinitions = try c.decodeIfPresent(Bool.self, forKey: .showDictionaryDefinitions) ?? true
         autoSpeakWords = try c.decodeIfPresent(Bool.self, forKey: .autoSpeakWords) ?? false
         speechAccent = try c.decodeIfPresent(SpeechAccent.self, forKey: .speechAccent) ?? .american
         onlineConfig = try c.decodeIfPresent(OnlineTranslationConfig.self, forKey: .onlineConfig) ?? OnlineTranslationConfig()
+    }
+
+    /// Deduplicated, guaranteed non-empty list of enabled engines in canonical display order.
+    public var effectiveEngines: [TranslationEngineKind] {
+        Self.normalizeEngines(enabledEngines, fallback: engine)
+    }
+
+    public var usesAnyOnlineEngine: Bool {
+        effectiveEngines.contains { $0 != .appleOffline }
+    }
+
+    public var usesAppleOffline: Bool {
+        effectiveEngines.contains(.appleOffline)
+    }
+
+    public func isEngineEnabled(_ kind: TranslationEngineKind) -> Bool {
+        effectiveEngines.contains(kind)
+    }
+
+    /// Toggles a translation engine on or off while guaranteeing at least one engine remains active
+    /// and keeping legacy `engine` synchronized with the primary active engine.
+    public mutating func setEngine(_ kind: TranslationEngineKind, enabled: Bool) {
+        var current = effectiveEngines
+        if enabled {
+            if !current.contains(kind) {
+                current.append(kind)
+            }
+        } else {
+            guard current.count > 1 else { return }
+            current.removeAll { $0 == kind }
+        }
+        let ordered = TranslationEngineKind.allCases.filter { current.contains($0) }
+        enabledEngines = ordered.isEmpty ? [.appleOffline] : ordered
+        engine = enabledEngines.first ?? .appleOffline
+    }
+
+    public static func normalizeEngines(
+        _ raw: [TranslationEngineKind],
+        fallback: TranslationEngineKind = .appleOffline
+    ) -> [TranslationEngineKind] {
+        var seen = Set<TranslationEngineKind>()
+        var result: [TranslationEngineKind] = []
+        for item in raw {
+            if seen.insert(item).inserted {
+                result.append(item)
+            }
+        }
+        if result.isEmpty {
+            return [fallback]
+        }
+        return result
     }
 }
 

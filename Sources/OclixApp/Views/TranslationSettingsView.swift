@@ -11,14 +11,22 @@ public struct TranslationSettingsView: View {
     @State private var systemPromptDraft: String = ""
     @State private var openAIKeyDraft: String = ""
     @State private var deepLKeyDraft: String = ""
+    @State private var proxyURLDraft: String = ""
     @State private var openAIKeyLoadError: OSStatus?
     @State private var deepLKeyLoadError: OSStatus?
-    @State private var keychainNotice: String?
-    @State private var keychainNoticeIsError: Bool = false
+    @State private var openAIKeychainNotice: String?
+    @State private var openAIKeychainNoticeIsError: Bool = false
+    @State private var deepLKeychainNotice: String?
+    @State private var deepLKeychainNoticeIsError: Bool = false
+    @State private var proxyTestTask: Task<Void, Never>? = nil
+    @State private var isTestingProxy: Bool = false
+    @State private var proxyTestNotice: String? = nil
+    @State private var proxyTestIsError: Bool = false
     @State private var keyLoadDebounceTask: Task<Void, Never>? = nil
     @State private var closeHandlerToken: UUID? = nil
     @State private var isSyncingDrafts = false
     @State private var openAIKeyDirty = false
+    @State private var lastLoadedOpenAIKeyValue: String = ""
     @State private var lastLoadedOpenAIOrigin: String? = nil
 
     private enum PendingConfirmation {
@@ -33,6 +41,7 @@ public struct TranslationSettingsView: View {
     }
 
     private var lang: AppLanguage { coordinator.settings.language }
+    private var activeEngines: [TranslationEngineKind] { coordinator.settings.translation.effectiveEngines }
 
     public var body: some View {
         Form {
@@ -52,36 +61,52 @@ public struct TranslationSettingsView: View {
                 }
             }
 
-            Section {
+            // Master switch + Multi-engine toggles
+            Section(L10n.tr("trans.engines_section", language: lang)) {
                 Toggle(L10n.tr("module.translation", language: lang), isOn: Binding(
                     get: { coordinator.settings.enableTranslationModule },
                     set: { val in coordinator.updateSettings { $0.enableTranslationModule = val } }
                 ))
 
-                Picker(L10n.tr("trans.engine", language: lang), selection: Binding(
-                    get: { coordinator.settings.translation.engine },
-                    set: { val in
-                        keychainNotice = nil
-                        coordinator.updateSettings { $0.translation.engine = val }
-                        if val == .openAICompatible {
-                            reloadOpenAIKeyFromKeychain(forEndpoint: endpointDraft)
-                        } else if val == .deepL {
-                            reloadDeepLKeyFromKeychain(useFreeAPI: coordinator.settings.translation.onlineConfig.deepLUseFreeAPI)
+                ForEach(TranslationEngineKind.allCases) { kind in
+                    let isOn = coordinator.settings.translation.isEngineEnabled(kind)
+                    let isLastActive = isOn && activeEngines.count <= 1
+                    Toggle(engineTitle(for: kind), isOn: Binding(
+                        get: { isOn },
+                        set: { enabled in
+                            if kind == .openAICompatible { openAIKeychainNotice = nil }
+                            if kind == .deepL { deepLKeychainNotice = nil }
+                            coordinator.updateSettings { $0.translation.setEngine(kind, enabled: enabled) }
+                            if enabled && kind == .openAICompatible {
+                                reloadOpenAIKeyFromKeychain(forEndpoint: endpointDraft)
+                            } else if enabled && kind == .deepL {
+                                reloadDeepLKeyFromKeychain(useFreeAPI: coordinator.settings.translation.onlineConfig.deepLUseFreeAPI)
+                            }
                         }
-                    }
-                )) {
-                    Text(L10n.tr("trans.engine.apple", language: lang)).tag(TranslationEngineKind.appleOffline)
-                    Text(L10n.tr("trans.engine.openai", language: lang)).tag(TranslationEngineKind.openAICompatible)
-                    Text(L10n.tr("trans.engine.deepl", language: lang)).tag(TranslationEngineKind.deepL)
-                    Text(L10n.tr("trans.engine.google", language: lang)).tag(TranslationEngineKind.googleWeb)
+                    ))
+                    .disabled(isLastActive)
                 }
+            }
 
-                if coordinator.settings.translation.engine == .openAICompatible {
+            // Network Proxy (applies to Google, DeepL, and remote OpenAI endpoints; localhost auto-bypasses)
+            Section(L10n.tr("trans.proxy_section", language: lang)) {
+                proxyConfigRows
+            }
+
+            if coordinator.settings.translation.isEngineEnabled(.openAICompatible) {
+                Section(L10n.tr("trans.engine.openai", language: lang)) {
                     openAIConfigRows
-                } else if coordinator.settings.translation.engine == .deepL {
+                }
+            }
+
+            if coordinator.settings.translation.isEngineEnabled(.deepL) {
+                Section(L10n.tr("trans.engine.deepl", language: lang)) {
                     deepLConfigRows
                 }
+            }
 
+            // Language Direction
+            Section(L10n.tr("trans.direction_section", language: lang)) {
                 Picker(L10n.tr("trans.direction", language: lang), selection: Binding(
                     get: { coordinator.settings.translation.directionMode },
                     set: { val in coordinator.updateSettings { $0.translation.directionMode = val } }
@@ -110,6 +135,7 @@ public struct TranslationSettingsView: View {
                 }
             }
 
+            // Hover, Double-Tap Capture & Dictionary
             Section(L10n.tr("trans.hover_section", language: lang)) {
                 Toggle(L10n.tr("trans.hover.enable", language: lang), isOn: Binding(
                     get: { coordinator.settings.translation.hoverEnabled },
@@ -132,6 +158,15 @@ public struct TranslationSettingsView: View {
                     Text(L10n.tr("trans.hover.mode.hold", language: lang)).tag(HoverTriggerMode.holdContinuous)
                     Text(L10n.tr("trans.hover.mode.tap", language: lang)).tag(HoverTriggerMode.tapSingle)
                     Text(L10n.tr("trans.hover.mode.sticky", language: lang)).tag(HoverTriggerMode.shortPressSticky)
+                }
+
+                Picker(L10n.tr("trans.double_tap_capture", language: lang), selection: Binding(
+                    get: { coordinator.settings.translation.captureTranslateDoubleTapKey },
+                    set: { val in coordinator.updateSettings { $0.translation.captureTranslateDoubleTapKey = val } }
+                )) {
+                    ForEach(DoubleTapModifierKey.allCases) { key in
+                        Text(key.displayName(language: lang)).tag(key)
+                    }
                 }
 
                 Toggle(L10n.tr("trans.selection.enable", language: lang), isOn: Binding(
@@ -169,14 +204,16 @@ public struct TranslationSettingsView: View {
         }
         .onDisappear {
             keyLoadDebounceTask?.cancel()
+            proxyTestTask?.cancel()
             router.unregisterCloseHandler(closeHandlerToken)
             closeHandlerToken = nil
             let ep = endpointDraft
             let mdl = modelDraft
             let prompt = systemPromptDraft
+            let proxy = proxyURLDraft
             let coord = coordinator
             Task { @MainActor in
-                Self.commitValues(coordinator: coord, endpoint: ep, model: mdl, systemPrompt: prompt)
+                Self.commitValues(coordinator: coord, endpoint: ep, model: mdl, systemPrompt: prompt, customProxy: proxy)
             }
         }
         .confirmationDialog(
@@ -204,6 +241,137 @@ public struct TranslationSettingsView: View {
         }
     }
 
+    private func engineTitle(for kind: TranslationEngineKind) -> String {
+        switch kind {
+        case .appleOffline: return L10n.tr("trans.engine.apple", language: lang)
+        case .googleWeb: return L10n.tr("trans.engine.google", language: lang)
+        case .deepL: return L10n.tr("trans.engine.deepl", language: lang)
+        case .openAICompatible: return L10n.tr("trans.engine.openai", language: lang)
+        }
+    }
+
+    // MARK: - Network Proxy Rows
+
+    @ViewBuilder
+    private var proxyConfigRows: some View {
+        Picker(L10n.tr("trans.proxy.mode", language: lang), selection: Binding(
+            get: { coordinator.settings.translation.onlineConfig.proxyMode },
+            set: { mode in
+                proxyTestTask?.cancel()
+                isTestingProxy = false
+                proxyTestNotice = nil
+                coordinator.updateSettings { $0.translation.onlineConfig.proxyMode = mode }
+            }
+        )) {
+            Text(L10n.tr("trans.proxy.system", language: lang)).tag(TranslationProxyMode.system)
+            Text(L10n.tr("trans.proxy.direct", language: lang)).tag(TranslationProxyMode.direct)
+            Text(L10n.tr("trans.proxy.custom", language: lang)).tag(TranslationProxyMode.custom)
+        }
+
+        if coordinator.settings.translation.onlineConfig.proxyMode == .custom {
+            let trimmedProxy = proxyURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isProxyValid = TranslationProxyEndpoint.parse(trimmedProxy) != nil
+
+            TextField(
+                L10n.tr("trans.proxy.address", language: lang),
+                text: $proxyURLDraft,
+                prompt: Text("http://127.0.0.1:7890")
+            )
+            .onSubmit {
+                commitDrafts()
+                proxyTestIsError = false
+                proxyTestNotice = isProxyValid ? L10n.tr("common.saved", language: lang) : nil
+            }
+            .onChange(of: proxyURLDraft) { _, newValue in
+                let trimmedNew = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmedNew != coordinator.settings.translation.onlineConfig.customProxyURL {
+                    proxyTestNotice = nil
+                }
+            }
+
+            if !trimmedProxy.isEmpty && !isProxyValid {
+                Label(L10n.tr("trans.proxy.invalid", language: lang), systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    proxyNoticeLabel
+                    Spacer()
+                    proxyActionButtons(isProxyValid: isProxyValid)
+                }
+                VStack(alignment: .trailing, spacing: 6) {
+                    proxyNoticeLabel
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    HStack(spacing: 8) {
+                        Spacer()
+                        proxyActionButtons(isProxyValid: isProxyValid)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var proxyNoticeLabel: some View {
+        if isTestingProxy {
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini)
+                Text(L10n.tr("trans.proxy.testing", language: lang))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        } else if let notice = proxyTestNotice {
+            Text(notice)
+                .font(.caption)
+                .foregroundStyle(proxyTestIsError ? .orange : .green)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder
+    private func proxyActionButtons(isProxyValid: Bool) -> some View {
+        Button(L10n.tr("trans.openai.save_config", language: lang)) {
+            commitDrafts()
+            proxyTestIsError = false
+            proxyTestNotice = L10n.tr("common.saved", language: lang)
+        }
+        .controlSize(.small)
+        .fixedSize()
+        .disabled(!isProxyValid)
+
+        Button(L10n.tr("trans.proxy.test", language: lang)) {
+            commitDrafts()
+            runProxyTest()
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+        .fixedSize()
+        .disabled(!isProxyValid || isTestingProxy)
+    }
+
+    private func runProxyTest() {
+        proxyTestTask?.cancel()
+        isTestingProxy = true
+        proxyTestNotice = nil
+        let testConfig = coordinator.settings.translation.onlineConfig
+        let currentLang = lang
+        proxyTestTask = Task { @MainActor in
+            let outcome = await OnlineTranslationProvider.testProxyConnection(config: testConfig)
+            guard !Task.isCancelled else { return }
+            isTestingProxy = false
+            switch outcome {
+            case .success(let ms):
+                proxyTestIsError = false
+                proxyTestNotice = L10n.tr("trans.proxy.test_ok", language: currentLang, ms)
+            case .failure(let error):
+                proxyTestIsError = true
+                proxyTestNotice = L10n.tr("trans.proxy.test_failed", language: currentLang, error.localizedDescription)
+            }
+        }
+    }
+
     // MARK: - OpenAI & DeepL Rows
 
     @ViewBuilder
@@ -212,7 +380,7 @@ public struct TranslationSettingsView: View {
             .onSubmit { commitDrafts() }
             .onChange(of: endpointDraft) { _, newValue in
                 guard !isSyncingDrafts else { return }
-                keychainNotice = nil
+                openAIKeychainNotice = nil
                 let newOrigin = KeychainSecretStore.validatedOrigin(forEndpoint: newValue)
                 if newOrigin != lastLoadedOpenAIOrigin {
                     openAIKeyDirty = false
@@ -266,8 +434,8 @@ public struct TranslationSettingsView: View {
 
         SecureField(L10n.tr("trans.openai.key", language: lang), text: $openAIKeyDraft)
             .disabled(openAIKeyLoadError != nil)
-            .onChange(of: openAIKeyDraft) { _, _ in
-                if !isSyncingDrafts { openAIKeyDirty = true }
+            .onChange(of: openAIKeyDraft) { _, newValue in
+                openAIKeyDirty = (newValue != lastLoadedOpenAIKeyValue)
             }
             .onSubmit {
                 commitDrafts()
@@ -276,19 +444,19 @@ public struct TranslationSettingsView: View {
 
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 8) {
-                if let notice = keychainNotice {
+                if let notice = openAIKeychainNotice {
                     Text(notice)
                         .font(.caption)
-                        .foregroundStyle(keychainNoticeIsError ? .orange : .green)
+                        .foregroundStyle(openAIKeychainNoticeIsError ? .orange : .green)
                 }
                 Spacer()
                 openAIActionButtons
             }
             VStack(alignment: .trailing, spacing: 6) {
-                if let notice = keychainNotice {
+                if let notice = openAIKeychainNotice {
                     Text(notice)
                         .font(.caption)
-                        .foregroundStyle(keychainNoticeIsError ? .orange : .green)
+                        .foregroundStyle(openAIKeychainNoticeIsError ? .orange : .green)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 HStack(spacing: 8) {
@@ -303,8 +471,8 @@ public struct TranslationSettingsView: View {
     private var openAIActionButtons: some View {
         Button(L10n.tr("trans.openai.save_config", language: lang)) {
             commitDrafts()
-            keychainNoticeIsError = false
-            keychainNotice = L10n.tr("common.saved", language: lang)
+            openAIKeychainNoticeIsError = false
+            openAIKeychainNotice = L10n.tr("common.saved", language: lang)
         }
         .controlSize(.small)
         .fixedSize()
@@ -350,37 +518,56 @@ public struct TranslationSettingsView: View {
             .disabled(deepLKeyLoadError != nil)
             .onSubmit { saveDeepLKeyToKeychain() }
 
-        HStack(spacing: 8) {
-            if let notice = keychainNotice {
-                Text(notice)
-                    .font(.caption)
-                    .foregroundStyle(keychainNoticeIsError ? .orange : .green)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                if let notice = deepLKeychainNotice {
+                    Text(notice)
+                        .font(.caption)
+                        .foregroundStyle(deepLKeychainNoticeIsError ? .orange : .green)
+                }
+                Spacer()
+                deepLActionButtons
             }
-            Spacer()
-            Button(L10n.tr("trans.keychain.clear_key", language: lang), role: .destructive) {
-                pendingConfirmation = .clearDeepLKey
+            VStack(alignment: .trailing, spacing: 6) {
+                if let notice = deepLKeychainNotice {
+                    Text(notice)
+                        .font(.caption)
+                        .foregroundStyle(deepLKeychainNoticeIsError ? .orange : .green)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                HStack(spacing: 8) {
+                    Spacer()
+                    deepLActionButtons
+                }
             }
-            .controlSize(.small)
-            .fixedSize()
-            .disabled(deepLKeyLoadError != nil)
-
-            Button(L10n.tr("trans.keychain.save_key", language: lang)) {
-                saveDeepLKeyToKeychain()
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            .fixedSize()
-            .disabled(deepLKeyLoadError != nil || deepLKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
 
         Toggle(L10n.tr("trans.deepl.free", language: lang), isOn: Binding(
             get: { coordinator.settings.translation.onlineConfig.deepLUseFreeAPI },
             set: { val in
                 coordinator.updateSettings { $0.translation.onlineConfig.deepLUseFreeAPI = val }
-                keychainNotice = nil
+                deepLKeychainNotice = nil
                 reloadDeepLKeyFromKeychain(useFreeAPI: val)
             }
         ))
+    }
+
+    @ViewBuilder
+    private var deepLActionButtons: some View {
+        Button(L10n.tr("trans.keychain.clear_key", language: lang), role: .destructive) {
+            pendingConfirmation = .clearDeepLKey
+        }
+        .controlSize(.small)
+        .fixedSize()
+        .disabled(deepLKeyLoadError != nil)
+
+        Button(L10n.tr("trans.keychain.save_key", language: lang)) {
+            saveDeepLKeyToKeychain()
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+        .fixedSize()
+        .disabled(deepLKeyLoadError != nil || deepLKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
     // MARK: - Drafts & Keychain Helpers
@@ -390,10 +577,18 @@ public struct TranslationSettingsView: View {
         endpointDraft = coordinator.settings.translation.onlineConfig.openAIEndpoint
         modelDraft = coordinator.settings.translation.onlineConfig.openAIModel
         systemPromptDraft = coordinator.settings.translation.onlineConfig.openAISystemPrompt
-        keychainNotice = nil
+        proxyURLDraft = coordinator.settings.translation.onlineConfig.customProxyURL
+        openAIKeychainNotice = nil
+        deepLKeychainNotice = nil
+        proxyTestNotice = nil
         openAIKeyDirty = false
-        reloadOpenAIKeyFromKeychain(forEndpoint: endpointDraft)
-        reloadDeepLKeyFromKeychain(useFreeAPI: coordinator.settings.translation.onlineConfig.deepLUseFreeAPI)
+        lastLoadedOpenAIKeyValue = ""
+        if coordinator.settings.translation.isEngineEnabled(.openAICompatible) {
+            reloadOpenAIKeyFromKeychain(forEndpoint: endpointDraft)
+        }
+        if coordinator.settings.translation.isEngineEnabled(.deepL) {
+            reloadDeepLKeyFromKeychain(useFreeAPI: coordinator.settings.translation.onlineConfig.deepLUseFreeAPI)
+        }
         isSyncingDrafts = false
     }
 
@@ -402,25 +597,39 @@ public struct TranslationSettingsView: View {
             coordinator: coordinator,
             endpoint: endpointDraft,
             model: modelDraft,
-            systemPrompt: systemPromptDraft
+            systemPrompt: systemPromptDraft,
+            customProxy: proxyURLDraft
         )
-        // Resync blank/rejected fields to persisted values so UI never displays stale blank text beside "Saved"
+        // Resync blank/normalized fields so UI matches persisted values
         isSyncingDrafts = true
         modelDraft = coordinator.settings.translation.onlineConfig.openAIModel
         systemPromptDraft = coordinator.settings.translation.onlineConfig.openAISystemPrompt
+        proxyURLDraft = coordinator.settings.translation.onlineConfig.customProxyURL
         isSyncingDrafts = false
     }
 
     @MainActor
-    private static func commitValues(coordinator: AppCoordinator, endpoint: String, model: String, systemPrompt: String) {
+    private static func commitValues(
+        coordinator: AppCoordinator,
+        endpoint: String,
+        model: String,
+        systemPrompt: String,
+        customProxy: String
+    ) {
         let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         let validEndpoint = KeychainSecretStore.validatedOrigin(forEndpoint: trimmedEndpoint) != nil ? trimmedEndpoint : nil
         let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedPrompt = systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedProxy = customProxy.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedProxy: String? = {
+            if trimmedProxy.isEmpty { return "" }
+            return TranslationProxyEndpoint.parse(trimmedProxy)?.normalizedURLString
+        }()
 
         let changed = (validEndpoint != nil && validEndpoint != coordinator.settings.translation.onlineConfig.openAIEndpoint)
             || (!trimmedModel.isEmpty && trimmedModel != coordinator.settings.translation.onlineConfig.openAIModel)
             || (!trimmedPrompt.isEmpty && trimmedPrompt != coordinator.settings.translation.onlineConfig.openAISystemPrompt)
+            || (normalizedProxy != nil && normalizedProxy != coordinator.settings.translation.onlineConfig.customProxyURL)
 
         guard changed else { return }
         coordinator.updateSettings { s in
@@ -433,6 +642,9 @@ public struct TranslationSettingsView: View {
             if !trimmedPrompt.isEmpty && trimmedPrompt != s.translation.onlineConfig.openAISystemPrompt {
                 s.translation.onlineConfig.openAISystemPrompt = trimmedPrompt
             }
+            if let proxy = normalizedProxy, proxy != s.translation.onlineConfig.customProxyURL {
+                s.translation.onlineConfig.customProxyURL = proxy
+            }
         }
     }
 
@@ -442,20 +654,25 @@ public struct TranslationSettingsView: View {
         defer { isSyncingDrafts = wasSyncing }
         lastLoadedOpenAIOrigin = KeychainSecretStore.validatedOrigin(forEndpoint: endpoint)
         guard let acct = KeychainSecretStore.openAIAccount(forEndpoint: endpoint) else {
+            lastLoadedOpenAIKeyValue = ""
             openAIKeyDraft = ""
             openAIKeyLoadError = nil
+            openAIKeyDirty = false
             return
         }
         switch KeychainSecretStore.loadSecretStatus(account: acct) {
         case .found(let secret):
+            lastLoadedOpenAIKeyValue = secret
             openAIKeyDraft = secret
             openAIKeyLoadError = nil
             openAIKeyDirty = false
         case .notFound:
+            lastLoadedOpenAIKeyValue = ""
             openAIKeyDraft = ""
             openAIKeyLoadError = nil
             openAIKeyDirty = false
         case .error(let status):
+            lastLoadedOpenAIKeyValue = ""
             openAIKeyDraft = ""
             openAIKeyLoadError = status
             openAIKeyDirty = false
@@ -483,24 +700,29 @@ public struct TranslationSettingsView: View {
         let trimmed = openAIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         if KeychainSecretStore.saveSecret(trimmed, account: account) {
-            keychainNoticeIsError = false
-            keychainNotice = L10n.tr("trans.keychain.saved", language: lang)
+            lastLoadedOpenAIKeyValue = trimmed
+            openAIKeyDraft = trimmed
+            openAIKeyDirty = false
+            openAIKeychainNoticeIsError = false
+            openAIKeychainNotice = L10n.tr("trans.keychain.saved", language: lang)
         } else {
-            keychainNoticeIsError = true
-            keychainNotice = L10n.tr("trans.keychain.save_failed", language: lang)
+            openAIKeychainNoticeIsError = true
+            openAIKeychainNotice = L10n.tr("trans.keychain.save_failed", language: lang)
         }
     }
 
     private func clearOpenAIKeyFromKeychain() {
         guard let account = KeychainSecretStore.openAIAccount(forEndpoint: endpointDraft) else { return }
         if KeychainSecretStore.deleteSecret(account: account) {
+            lastLoadedOpenAIKeyValue = ""
             openAIKeyDraft = ""
             openAIKeyLoadError = nil
-            keychainNoticeIsError = false
-            keychainNotice = L10n.tr("trans.keychain.cleared", language: lang)
+            openAIKeyDirty = false
+            openAIKeychainNoticeIsError = false
+            openAIKeychainNotice = L10n.tr("trans.keychain.cleared", language: lang)
         } else {
-            keychainNoticeIsError = true
-            keychainNotice = L10n.tr("trans.keychain.save_failed", language: lang)
+            openAIKeychainNoticeIsError = true
+            openAIKeychainNotice = L10n.tr("trans.keychain.save_failed", language: lang)
         }
     }
 
@@ -510,11 +732,12 @@ public struct TranslationSettingsView: View {
         guard !trimmed.isEmpty else { return }
         let account = KeychainSecretStore.deepLAccount(useFreeAPI: coordinator.settings.translation.onlineConfig.deepLUseFreeAPI)
         if KeychainSecretStore.saveSecret(trimmed, account: account) {
-            keychainNoticeIsError = false
-            keychainNotice = L10n.tr("trans.keychain.saved", language: lang)
+            deepLKeyDraft = trimmed
+            deepLKeychainNoticeIsError = false
+            deepLKeychainNotice = L10n.tr("trans.keychain.saved", language: lang)
         } else {
-            keychainNoticeIsError = true
-            keychainNotice = L10n.tr("trans.keychain.save_failed", language: lang)
+            deepLKeychainNoticeIsError = true
+            deepLKeychainNotice = L10n.tr("trans.keychain.save_failed", language: lang)
         }
     }
 
@@ -523,11 +746,11 @@ public struct TranslationSettingsView: View {
         if KeychainSecretStore.deleteSecret(account: account) {
             deepLKeyDraft = ""
             deepLKeyLoadError = nil
-            keychainNoticeIsError = false
-            keychainNotice = L10n.tr("trans.keychain.cleared", language: lang)
+            deepLKeychainNoticeIsError = false
+            deepLKeychainNotice = L10n.tr("trans.keychain.cleared", language: lang)
         } else {
-            keychainNoticeIsError = true
-            keychainNotice = L10n.tr("trans.keychain.save_failed", language: lang)
+            deepLKeychainNoticeIsError = true
+            deepLKeychainNotice = L10n.tr("trans.keychain.save_failed", language: lang)
         }
     }
 }

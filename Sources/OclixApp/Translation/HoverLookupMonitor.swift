@@ -4,12 +4,15 @@ import Carbon
 import Foundation
 import OclixCore
 
-/// Monitors standalone modifier key gestures for SnapTraTranslator-style cursor hover OCR translation
-/// and authoritatively extracts focused Accessibility text selections (never mutating or guessing clipboard ownership).
+/// Monitors standalone modifier key gestures for:
+/// 1. Hold-to-hover word OCR translation (e.g. holding `Control ⌃` over an English word, supporting both offline & online/multi-engine)
+/// 2. Double-tap modifier region capture translation (e.g. double-tapping `Control ⌃⌃` to launch the region translation frame)
+/// 3. Authoritative Accessibility text selection extraction (off-main, 250ms timeout, zero clipboard mutation)
+///
 /// Performance & resilience hardened:
-/// - `.mouseMoved` monitors are attached STRICTLY on demand (0 idle wakeups on 120Hz displays!).
+/// - `.mouseMoved` monitors are attached STRICTLY on demand (0 idle wakeups on 120Hz displays).
 /// - Resets gesture state on sleep/wake/screen-lock/app-switch and guards against macOS Secure Event Input stuck keys.
-/// - Runs AX selection extraction off the main thread with a 250ms messaging timeout.
+/// - Cleanly separates quick double-taps from continuous holds even when both share the same modifier key (e.g. `Control`).
 @MainActor
 public final class HoverLookupMonitor {
     private var globalMonitors: [Any] = []
@@ -19,6 +22,7 @@ public final class HoverLookupMonitor {
     private var lifecycleObservers: [NSObjectProtocol] = []
     private var workspaceObservers: [NSObjectProtocol] = []
 
+    // Hover trigger tracking
     private var isTriggerDown = false
     private var gestureDirty = false
     private var chordBlockedUntilAllReleased = false
@@ -36,22 +40,31 @@ public final class HoverLookupMonitor {
     private var activeHoverSessionID: UUID?
     private var hoverDebounceTask: Task<Void, Never>?
 
-    public var isEnabled: Bool = false {
-        didSet {
-            if oldValue != isEnabled {
-                if isEnabled { startMonitoring() } else { stopMonitoring() }
-            }
-        }
-    }
-    public var triggerKey: HoverTriggerKey = .option
+    // Double-tap modifier capture-translate tracking
+    private var isDoubleTapCandidateDown = false
+    private var doubleTapPhysicalKeyCode: UInt16?
+    private var doubleTapPressTime: Date = .distantPast
+    private var doubleTapDirty = false
+    private var lastCleanDoubleTapReleaseAt: Date = .distantPast
+    private var lastProcessedEventTimestamp: TimeInterval = 0
+    private static let doubleTapMaxHoldSeconds: TimeInterval = 0.28
+    private static let doubleTapMaxGapSeconds: TimeInterval = 0.38
+
+    public private(set) var isMonitoringActive: Bool = false
+
+    public var hoverEnabled: Bool = false
+    public var triggerKey: HoverTriggerKey = .control
     public var triggerMode: HoverTriggerMode = .holdContinuous
+    public var doubleTapCaptureKey: DoubleTapModifierKey = .control
     public var preferredOCRLanguages: [String] = ["zh-Hans", "en-US"]
     public var preferSelectedText: Bool = true
     public var isOnlineEngine: Bool = false
 
     public var onHoverLookupText: ((String, CGPoint, UUID) -> Void)?
     public var onHoverDismissRequested: ((UUID) -> Void)?
+    public var onDoubleTapCaptureTranslate: (() -> Void)?
     public var isPointInsideActivePopup: ((CGPoint) -> Bool)?
+    public var shouldSuppressTriggers: (() -> Bool)?
     public var onPermissionRequired: ((String) -> Void)?
 
     public init() {}
@@ -61,18 +74,43 @@ public final class HoverLookupMonitor {
     }
 
     public func update(from settings: OclixSettings) {
+        let prevHoverKey = triggerKey
+        let prevDoubleTapKey = doubleTapCaptureKey
+
+        hoverEnabled = settings.enableTranslationModule && settings.translation.hoverEnabled
         triggerKey = settings.translation.hoverTriggerKey
         triggerMode = settings.translation.hoverTriggerMode
+        doubleTapCaptureKey = settings.enableTranslationModule ? settings.translation.captureTranslateDoubleTapKey : .disabled
         preferredOCRLanguages = settings.ocr.preferredLanguages
         preferSelectedText = settings.translation.selectionTranslateEnabled
-        isOnlineEngine = settings.translation.engine != .appleOffline
-        isEnabled = settings.enableTranslationModule && settings.translation.hoverEnabled
-        syncMouseMoveMonitors()
+        isOnlineEngine = settings.translation.usesAnyOnlineEngine
+
+        if prevHoverKey != triggerKey || prevDoubleTapKey != doubleTapCaptureKey {
+            lastCleanDoubleTapReleaseAt = .distantPast
+        }
+
+        let shouldMonitor = hoverEnabled || doubleTapCaptureKey != .disabled
+        if shouldMonitor && !isMonitoringActive {
+            startMonitoring()
+        } else if !shouldMonitor && isMonitoringActive {
+            stopMonitoring()
+        } else {
+            if !hoverEnabled {
+                hoverDebounceTask?.cancel()
+                hoverDebounceTask = nil
+                isTriggerDown = false
+                if let sid = activeHoverSessionID {
+                    activeHoverSessionID = nil
+                    onHoverDismissRequested?(sid)
+                }
+            }
+            syncMouseMoveMonitors()
+        }
     }
 
     /// Rebuilds event monitors if previously incomplete (e.g. after user grants Accessibility permission).
     public func rebuildMonitorsIfIncomplete() {
-        guard isEnabled, !monitorsComplete else { return }
+        guard isMonitoringActive, !monitorsComplete else { return }
         startMonitoring()
     }
 
@@ -85,53 +123,73 @@ public final class HoverLookupMonitor {
     }
 
     private func handleMouseClickInterruption() {
-        // Only treat a click as interrupting a modifier chord when the trigger/modifier is actually held down!
-        // Ordinary clicks or text drag-selections must NEVER set `chordBlockedUntilAllReleased` and eat the next hover trigger.
-        if isTriggerDown || !previousRelevantModifiers.isEmpty {
+        lastCleanDoubleTapReleaseAt = .distantPast
+        // Only treat a click as interrupting a modifier chord when a trigger/modifier is actually held down!
+        if isTriggerDown || isDoubleTapCandidateDown || !previousRelevantModifiers.isEmpty {
+            markGestureDirty()
+        }
+    }
+
+    private func handleScrollInterruption() {
+        // Intercept Control+Scroll (macOS zoom) or modifier+scroll without affecting plain scrolling
+        if isTriggerDown || isDoubleTapCandidateDown || !previousRelevantModifiers.isEmpty {
+            lastCleanDoubleTapReleaseAt = .distantPast
             markGestureDirty()
         }
     }
 
     public func startMonitoring() {
         stopMonitoring()
+        isMonitoringActive = true
 
         let gFlags = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
-            Task { @MainActor [weak self] in self?.handleFlagsChanged(event) }
+            let ts = event.timestamp
+            Task { @MainActor [weak self] in self?.handleFlagsChanged(event, isLocal: false, timestamp: ts) }
         }
         let lFlags = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
-            self?.handleFlagsChanged(event)
+            self?.handleFlagsChanged(event, isLocal: true, timestamp: event.timestamp)
             return event
         }
 
         let gKeyDown = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
             let code = event.keyCode
-            Task { @MainActor [weak self] in self?.handleOrdinaryKeyDown(code) }
+            let ts = event.timestamp
+            Task { @MainActor [weak self] in self?.handleOrdinaryKeyDown(code, timestamp: ts) }
         }
         let lKeyDown = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            self?.handleOrdinaryKeyDown(event.keyCode)
+            self?.handleOrdinaryKeyDown(event.keyCode, timestamp: event.timestamp)
             return event
         }
 
         let gKeyUp = NSEvent.addGlobalMonitorForEvents(matching: .keyUp) { [weak self] event in
             let code = event.keyCode
-            Task { @MainActor [weak self] in self?.handleOrdinaryKeyUp(code) }
+            let ts = event.timestamp
+            Task { @MainActor [weak self] in self?.handleOrdinaryKeyUp(code, timestamp: ts) }
         }
         let lKeyUp = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { [weak self] event in
-            self?.handleOrdinaryKeyUp(event.keyCode)
+            self?.handleOrdinaryKeyUp(event.keyCode, timestamp: event.timestamp)
             return event
         }
 
-        let gClick = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+        let gClick = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
             Task { @MainActor [weak self] in self?.handleMouseClickInterruption() }
         }
-        let lClick = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+        let lClick = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
             self?.handleMouseClickInterruption()
             return event
         }
 
-        globalMonitors = [gFlags, gKeyDown, gKeyUp, gClick].compactMap { $0 }
-        localMonitors = [lFlags, lKeyDown, lKeyUp, lClick].compactMap { $0 }
-        monitorsComplete = (globalMonitors.count == 4 && localMonitors.count == 4)
+        let gScroll = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.handleScrollInterruption() }
+        }
+        let lScroll = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            self?.handleScrollInterruption()
+            return event
+        }
+
+        globalMonitors = [gFlags, gKeyDown, gKeyUp, gClick, gScroll].compactMap { $0 }
+        localMonitors = [lFlags, lKeyDown, lKeyUp, lClick, lScroll].compactMap { $0 }
+        monitorsComplete = (globalMonitors.count == 5 && localMonitors.count == 5)
 
         let nc = NotificationCenter.default
         let resignObs = nc.addObserver(
@@ -163,6 +221,7 @@ public final class HoverLookupMonitor {
     }
 
     public func stopMonitoring() {
+        isMonitoringActive = false
         hoverDebounceTask?.cancel()
         hoverDebounceTask = nil
         let sidToDismiss = activeHoverSessionID
@@ -195,8 +254,8 @@ public final class HoverLookupMonitor {
     /// Dynamically attaches `.mouseMoved` monitors ONLY while actively hovering (`holdContinuous` key held
     /// or `shortPressSticky` card visible). Eliminates 100% of idle 120Hz mouse wakeups!
     private func syncMouseMoveMonitors() {
-        let needsMove = isEnabled && (
-            (!isOnlineEngine && isTriggerDown && triggerMode == .holdContinuous)
+        let needsMove = isMonitoringActive && hoverEnabled && (
+            (isTriggerDown && triggerMode == .holdContinuous)
             || (!isTriggerDown && triggerMode == .shortPressSticky && activeHoverSessionID != nil)
         )
         if needsMove {
@@ -224,6 +283,10 @@ public final class HoverLookupMonitor {
     private func resetActiveGestureState() {
         isTriggerDown = false
         gestureDirty = false
+        isDoubleTapCandidateDown = false
+        doubleTapPhysicalKeyCode = nil
+        doubleTapDirty = false
+        lastCleanDoubleTapReleaseAt = .distantPast
         let liveMods = NSEvent.modifierFlags.intersection([.option, .control, .shift, .command, .function])
         previousRelevantModifiers = liveMods
         chordBlockedUntilAllReleased = !liveMods.isEmpty
@@ -233,16 +296,29 @@ public final class HoverLookupMonitor {
         lastLookedUpText = ""
         hoverDebounceTask?.cancel()
         hoverDebounceTask = nil
+        if let sid = activeHoverSessionID {
+            activeHoverSessionID = nil
+            onHoverDismissRequested?(sid)
+        }
         syncMouseMoveMonitors()
     }
 
-    private func handleOrdinaryKeyDown(_ keyCode: UInt16) {
+    private func handleOrdinaryKeyDown(_ keyCode: UInt16, timestamp: TimeInterval) {
+        if timestamp > 0 && timestamp < lastProcessedEventTimestamp {
+            return
+        }
+        lastProcessedEventTimestamp = max(lastProcessedEventTimestamp, timestamp)
         activeOrdinaryKeyCodes.insert(keyCode)
         lastOrdinaryKeyEventAt = Date()
+        lastCleanDoubleTapReleaseAt = .distantPast
         markGestureDirty()
     }
 
-    private func handleOrdinaryKeyUp(_ keyCode: UInt16) {
+    private func handleOrdinaryKeyUp(_ keyCode: UInt16, timestamp: TimeInterval) {
+        if timestamp > 0 && timestamp < lastProcessedEventTimestamp {
+            return
+        }
+        lastProcessedEventTimestamp = max(lastProcessedEventTimestamp, timestamp)
         activeOrdinaryKeyCodes.remove(keyCode)
         lastOrdinaryKeyEventAt = Date()
         if activeOrdinaryKeyCodes.isEmpty && previousRelevantModifiers.isEmpty {
@@ -252,16 +328,40 @@ public final class HoverLookupMonitor {
 
     private func markGestureDirty() {
         gestureDirty = true
+        doubleTapDirty = true
         chordBlockedUntilAllReleased = true
         hoverDebounceTask?.cancel()
         hoverDebounceTask = nil
     }
 
-    private func handleFlagsChanged(_ event: NSEvent) {
+    private var sharesHoverAndDoubleTapKey: Bool {
+        guard hoverEnabled, let dtFlag = doubleTapModifierFlag() else { return false }
+        return dtFlag == targetModifierFlag()
+    }
+
+    private func handleFlagsChanged(_ event: NSEvent, isLocal: Bool, timestamp: TimeInterval) {
+        if shouldSuppressTriggers?() == true {
+            resetActiveGestureState()
+            return
+        }
+        // Drop stale out-of-order async global events that arrived after a newer local sync event
+        if !isLocal && timestamp > 0 && timestamp < lastProcessedEventTimestamp {
+            return
+        }
+        lastProcessedEventTimestamp = max(lastProcessedEventTimestamp, timestamp)
+
+        // When Accessibility is not granted, global `.keyDown` events are not delivered by macOS;
+        // refuse global standalone triggers so Ctrl+C / Ctrl+Tab never falsely look like bare Ctrl taps.
+        if !isLocal && !monitorsComplete {
+            if !event.modifierFlags.intersection([.option, .control, .shift, .command, .function]).isEmpty {
+                notifyPermissionHintThrottled("accessibility")
+            }
+            return
+        }
+
         let relevant = event.modifierFlags.intersection([.option, .control, .shift, .command, .function])
-        let targetFlag = targetModifierFlag()
-        let onlyTargetPressed = (relevant == targetFlag)
-        let targetStillPressed = relevant.contains(targetFlag)
+        let hoverFlag = targetModifierFlag()
+        let doubleTapFlag = doubleTapModifierFlag()
         let prev = previousRelevantModifiers
         previousRelevantModifiers = relevant
 
@@ -285,32 +385,52 @@ public final class HoverLookupMonitor {
             } else if activeModifierKeyCodes.contains(kc) {
                 activeModifierKeyCodes.remove(kc)
                 chordBlockedUntilAllReleased = true
-                if isTriggerDown { markGestureDirty() }
+                lastCleanDoubleTapReleaseAt = .distantPast
+                if isTriggerDown || isDoubleTapCandidateDown { markGestureDirty() }
             } else {
                 activeModifierKeyCodes.insert(kc)
             }
         }
 
         let multiplePhysicalModifiers = activeModifierKeyCodes.count > 1
-        let switchedPhysicalTrigger = isTriggerDown && triggerPhysicalKeyCode != nil && !activeModifierKeyCodes.contains(triggerPhysicalKeyCode!)
+        let isOnlyHoverKey = hoverEnabled && (relevant == hoverFlag)
+        let isOnlyDoubleTapKey = (doubleTapFlag != nil && relevant == doubleTapFlag)
+        let isCleanSingleTrackedModifier = !relevant.isEmpty && !multiplePhysicalModifiers && (isOnlyHoverKey || isOnlyDoubleTapKey)
 
-        if !relevant.isEmpty && (!onlyTargetPressed || multiplePhysicalModifiers || switchedPhysicalTrigger) {
+        let switchedHoverPhysical = isTriggerDown && triggerPhysicalKeyCode != nil && !activeModifierKeyCodes.contains(triggerPhysicalKeyCode!)
+        let switchedDoubleTapPhysical = isDoubleTapCandidateDown && doubleTapPhysicalKeyCode != nil && !activeModifierKeyCodes.contains(doubleTapPhysicalKeyCode!)
+
+        if !relevant.isEmpty && (!isCleanSingleTrackedModifier || switchedHoverPhysical || switchedDoubleTapPhysical) {
             chordBlockedUntilAllReleased = true
-            if isTriggerDown {
+            lastCleanDoubleTapReleaseAt = .distantPast
+            if isTriggerDown || isDoubleTapCandidateDown {
                 markGestureDirty()
             }
         }
 
+        // All modifiers released
         if relevant.isEmpty {
+            let wasHoverDown = isTriggerDown
+            let wasDoubleTapDown = isDoubleTapCandidateDown
             defer {
                 triggerPhysicalKeyCode = nil
+                doubleTapPhysicalKeyCode = nil
                 if activeOrdinaryKeyCodes.isEmpty {
                     chordBlockedUntilAllReleased = false
                 }
                 syncMouseMoveMonitors()
             }
-            if isTriggerDown {
-                handleTriggerRelease()
+
+            var firedDoubleTap = false
+            if wasDoubleTapDown {
+                firedDoubleTap = handleDoubleTapCandidateRelease()
+            }
+            if wasHoverDown {
+                if firedDoubleTap {
+                    cancelHoverWithoutLookup()
+                } else {
+                    handleTriggerRelease()
+                }
             }
             return
         }
@@ -318,36 +438,100 @@ public final class HoverLookupMonitor {
         // Start a fresh standalone gesture ONLY from clean idle state
         if prev.isEmpty
             && activeOrdinaryKeyCodes.isEmpty
-            && onlyTargetPressed
             && activeModifierKeyCodes.count == 1
-            && !isTriggerDown
             && !chordBlockedUntilAllReleased {
-            if isOnlineEngine && !monitorsComplete {
-                notifyPermissionHintThrottled("accessibility")
-                return
+            let physicalCode = activeModifierKeyCodes.first
+
+            if isOnlyDoubleTapKey && !isDoubleTapCandidateDown {
+                isDoubleTapCandidateDown = true
+                doubleTapPhysicalKeyCode = physicalCode
+                doubleTapPressTime = Date()
+                doubleTapDirty = false
             }
 
-            isTriggerDown = true
-            triggerPhysicalKeyCode = activeModifierKeyCodes.first
-            gestureDirty = false
-            lastTriggerPressTime = Date()
-            lastLookedUpText = ""
-            syncMouseMoveMonitors()
+            if isOnlyHoverKey && !isTriggerDown {
+                // Cancel any pending tapSingle delayed lookup from a first tap before starting tap 2 / new press
+                hoverDebounceTask?.cancel()
+                hoverDebounceTask = nil
 
-            guard !isOnlineEngine else { return }
+                isTriggerDown = true
+                triggerPhysicalKeyCode = physicalCode
+                gestureDirty = false
+                lastTriggerPressTime = Date()
+                lastLookedUpText = ""
+                syncMouseMoveMonitors()
 
-            switch triggerMode {
-            case .holdContinuous:
-                scheduleHoverLookup(at: NSEvent.mouseLocation, delayMs: 180)
-            case .tapSingle:
-                break
-            case .shortPressSticky:
-                scheduleHoverLookup(at: NSEvent.mouseLocation, delayMs: 200)
+                // Strictly exceed `doubleTapMaxHoldSeconds` (280ms) when hover & double-tap share the same key
+                // so quick double-taps never fire a premature screen capture or OCR pass.
+                let holdDelayMs: Int
+                if isOnlineEngine {
+                    holdDelayMs = sharesHoverAndDoubleTapKey ? 340 : 260
+                } else {
+                    holdDelayMs = sharesHoverAndDoubleTapKey ? 310 : 180
+                }
+
+                switch triggerMode {
+                case .holdContinuous:
+                    scheduleHoverLookup(at: NSEvent.mouseLocation, delayMs: holdDelayMs)
+                case .tapSingle:
+                    break
+                case .shortPressSticky:
+                    scheduleHoverLookup(at: NSEvent.mouseLocation, delayMs: max(holdDelayMs, 310))
+                }
             }
-        } else if (!targetStillPressed || switchedPhysicalTrigger) && isTriggerDown {
+            return
+        }
+
+        // Handle early release of tracked key while another modifier remains pressed
+        if isDoubleTapCandidateDown, let dtFlag = doubleTapFlag, (!relevant.contains(dtFlag) || switchedDoubleTapPhysical) {
+            isDoubleTapCandidateDown = false
+            doubleTapPhysicalKeyCode = nil
+            doubleTapDirty = false
+            lastCleanDoubleTapReleaseAt = .distantPast
+        }
+        if isTriggerDown && (!relevant.contains(hoverFlag) || switchedHoverPhysical) {
             handleTriggerRelease()
             syncMouseMoveMonitors()
         }
+    }
+
+    private func handleDoubleTapCandidateRelease() -> Bool {
+        let wasDirty = doubleTapDirty || chordBlockedUntilAllReleased || !activeOrdinaryKeyCodes.isEmpty
+        let now = Date()
+        let heldDuration = now.timeIntervalSince(doubleTapPressTime)
+        isDoubleTapCandidateDown = false
+        doubleTapPhysicalKeyCode = nil
+        doubleTapDirty = false
+
+        guard !wasDirty, heldDuration <= Self.doubleTapMaxHoldSeconds else {
+            lastCleanDoubleTapReleaseAt = .distantPast
+            return false
+        }
+
+        let gap = now.timeIntervalSince(lastCleanDoubleTapReleaseAt)
+        if gap > 0 && gap <= Self.doubleTapMaxGapSeconds {
+            lastCleanDoubleTapReleaseAt = .distantPast
+            cancelHoverWithoutLookup()
+            onDoubleTapCaptureTranslate?()
+            return true
+        }
+
+        lastCleanDoubleTapReleaseAt = now
+        return false
+    }
+
+    private func cancelHoverWithoutLookup() {
+        isTriggerDown = false
+        triggerPhysicalKeyCode = nil
+        gestureDirty = false
+        hoverDebounceTask?.cancel()
+        hoverDebounceTask = nil
+        lastLookedUpText = ""
+        if let sid = activeHoverSessionID {
+            activeHoverSessionID = nil
+            onHoverDismissRequested?(sid)
+        }
+        syncMouseMoveMonitors()
     }
 
     private func handleTriggerRelease() {
@@ -356,14 +540,6 @@ public final class HoverLookupMonitor {
         isTriggerDown = false
         triggerPhysicalKeyCode = nil
         gestureDirty = false
-
-        if isOnlineEngine {
-            if monitorsComplete && !wasDirty && heldDuration <= 0.85 {
-                lastLookedUpText = ""
-                scheduleHoverLookup(at: NSEvent.mouseLocation, delayMs: 10)
-            }
-            return
-        }
 
         switch triggerMode {
         case .holdContinuous:
@@ -378,7 +554,9 @@ public final class HoverLookupMonitor {
         case .tapSingle:
             if !wasDirty && heldDuration <= 0.55 {
                 lastLookedUpText = ""
-                scheduleHoverLookup(at: NSEvent.mouseLocation, delayMs: 10)
+                // Delay single-tap lookup slightly when sharing the same key with double-tap capture
+                let delay = sharesHoverAndDoubleTapKey ? 340 : 10
+                scheduleHoverLookup(at: NSEvent.mouseLocation, delayMs: delay)
             }
 
         case .shortPressSticky:
@@ -395,19 +573,22 @@ public final class HoverLookupMonitor {
                 }
             } else if activeHoverSessionID == nil {
                 lastLookedUpText = ""
-                scheduleHoverLookup(at: NSEvent.mouseLocation, delayMs: 10)
+                let delay = sharesHoverAndDoubleTapKey ? 340 : 10
+                scheduleHoverLookup(at: NSEvent.mouseLocation, delayMs: delay)
             }
         }
     }
 
     private func handleMouseMoved() {
         let current = NSEvent.mouseLocation
-        if !isOnlineEngine && isTriggerDown && !gestureDirty && !chordBlockedUntilAllReleased && triggerMode == .holdContinuous {
+        if hoverEnabled && isTriggerDown && !gestureDirty && !chordBlockedUntilAllReleased && triggerMode == .holdContinuous {
             let moved = hypot(current.x - lastLookupPoint.x, current.y - lastLookupPoint.y)
-            if moved > 18 {
-                scheduleHoverLookup(at: current, delayMs: 160)
+            let moveThreshold: CGFloat = isOnlineEngine ? 24 : 18
+            let moveDebounceMs = isOnlineEngine ? 280 : 160
+            if moved > moveThreshold {
+                scheduleHoverLookup(at: current, delayMs: moveDebounceMs)
             }
-        } else if !isTriggerDown && triggerMode == .shortPressSticky, let sid = activeHoverSessionID {
+        } else if hoverEnabled && !isTriggerDown && triggerMode == .shortPressSticky, let sid = activeHoverSessionID {
             if isPointInsideActivePopup?(current) == true {
                 return
             }
@@ -428,8 +609,9 @@ public final class HoverLookupMonitor {
             if delayMs > 0 {
                 try? await Task.sleep(for: .milliseconds(delayMs))
             }
-            guard !Task.isCancelled, let self, !self.gestureDirty, !self.chordBlockedUntilAllReleased else { return }
-            if !self.isOnlineEngine && self.triggerMode == .holdContinuous && !self.isTriggerDown {
+            guard !Task.isCancelled, let self, self.hoverEnabled, !self.gestureDirty, !self.chordBlockedUntilAllReleased else { return }
+            if self.shouldSuppressTriggers?() == true { return }
+            if self.triggerMode == .holdContinuous && !self.isTriggerDown {
                 return
             }
             self.lastLookupPoint = point
@@ -438,18 +620,17 @@ public final class HoverLookupMonitor {
     }
 
     private func performLookup(at point: CGPoint, sessionID: UUID) async {
-        let startedOnline = isOnlineEngine
-        guard !Task.isCancelled, !gestureDirty, !chordBlockedUntilAllReleased else { return }
-        if startedOnline && !monitorsComplete { return }
-        if !startedOnline && triggerMode == .holdContinuous && !isTriggerDown { return }
+        guard !Task.isCancelled, hoverEnabled, !gestureDirty, !chordBlockedUntilAllReleased else { return }
+        if shouldSuppressTriggers?() == true { return }
+        if triggerMode == .holdContinuous && !isTriggerDown { return }
 
         // Only prefer AX selection when it is newly selected (never let a stale selection hijack hover OCR elsewhere!)
         if preferSelectedText,
            let selected = await Self.extractAXSelectedTextAsync(),
            !selected.isEmpty,
            selected != lastConsumedAXSelection {
-            guard !Task.isCancelled, !gestureDirty, !chordBlockedUntilAllReleased, isOnlineEngine == startedOnline else { return }
-            if !startedOnline && triggerMode == .holdContinuous && !isTriggerDown { return }
+            guard !Task.isCancelled, hoverEnabled, !gestureDirty, !chordBlockedUntilAllReleased else { return }
+            if triggerMode == .holdContinuous && !isTriggerDown { return }
             lastConsumedAXSelection = selected
             lastLookedUpText = selected
             activeHoverSessionID = sessionID
@@ -460,8 +641,8 @@ public final class HoverLookupMonitor {
 
         do {
             let captured = try await ScreenCaptureEngine.shared.captureRegionAround(appKitPoint: point)
-            guard !Task.isCancelled, !gestureDirty, !chordBlockedUntilAllReleased, isOnlineEngine == startedOnline else { return }
-            if !startedOnline && triggerMode == .holdContinuous && !isTriggerDown { return }
+            guard !Task.isCancelled, hoverEnabled, !gestureDirty, !chordBlockedUntilAllReleased else { return }
+            if triggerMode == .holdContinuous && !isTriggerDown { return }
 
             let normX = (point.x - captured.regionInAppKit.minX) / max(1, captured.regionInAppKit.width)
             let normY = (point.y - captured.regionInAppKit.minY) / max(1, captured.regionInAppKit.height)
@@ -472,8 +653,8 @@ public final class HoverLookupMonitor {
                 normalizedCursor: normalizedCursor,
                 preferredLanguages: preferredOCRLanguages
             ) {
-                guard !Task.isCancelled, !gestureDirty, !chordBlockedUntilAllReleased, isOnlineEngine == startedOnline else { return }
-                if !startedOnline && triggerMode == .holdContinuous && !isTriggerDown { return }
+                guard !Task.isCancelled, hoverEnabled, !gestureDirty, !chordBlockedUntilAllReleased else { return }
+                if triggerMode == .holdContinuous && !isTriggerDown { return }
 
                 let candidate = hit.word.isEmpty ? hit.sentence : hit.word
                 if candidate != lastLookedUpText {
@@ -507,13 +688,23 @@ public final class HoverLookupMonitor {
         }
     }
 
+    private func doubleTapModifierFlag() -> NSEvent.ModifierFlags? {
+        switch doubleTapCaptureKey {
+        case .disabled: return nil
+        case .control: return .control
+        case .option: return .option
+        case .shift: return .shift
+        case .command: return .command
+        }
+    }
+
     private static func modifierFlag(forKeyCode keyCode: UInt16) -> NSEvent.ModifierFlags? {
         switch keyCode {
         case 58, 61: return .option
         case 59, 62: return .control
         case 56, 60: return .shift
         case 55, 54: return .command
-        case 63: return .function
+        case 63, 179: return .function
         default: return nil
         }
     }

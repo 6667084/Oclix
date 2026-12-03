@@ -355,9 +355,18 @@ public final class SharedConfigStore: @unchecked Sendable {
         var copy = settings
         copy.translation.onlineConfig.legacyMigratedOpenAIKey = nil
         copy.translation.onlineConfig.legacyMigratedDeepLKey = nil
+        copy.translation.enabledEngines = copy.translation.effectiveEngines
+        copy.translation.engine = copy.translation.enabledEngines.first ?? .appleOffline
         // Reject credential-bearing or malformed endpoints before encoding into settings.json or exported backups
         if KeychainSecretStore.validatedOrigin(forEndpoint: copy.translation.onlineConfig.openAIEndpoint) == nil {
             copy.translation.onlineConfig.openAIEndpoint = "https://api.openai.com/v1/chat/completions"
+        }
+        // Never allow embedded credentials (`user:pass@`) inside custom proxy strings on disk
+        let rawProxy = copy.translation.onlineConfig.customProxyURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rawProxy.isEmpty && TranslationProxyEndpoint.parse(rawProxy) == nil {
+            if rawProxy.contains("@") || rawProxy.contains("?") || rawProxy.contains("#") {
+                copy.translation.onlineConfig.customProxyURL = ""
+            }
         }
         return copy
     }
@@ -520,10 +529,17 @@ public final class SharedConfigStore: @unchecked Sendable {
 
         var resetOnlineEngine = false
         if sanitizeHighRiskActions {
-            if importedSettings.translation.engine != .appleOffline {
+            if importedSettings.translation.usesAnyOnlineEngine || importedSettings.translation.engine != .appleOffline {
                 importedSettings.translation.engine = .appleOffline
+                importedSettings.translation.enabledEngines = [.appleOffline]
                 resetOnlineEngine = true
             }
+            if importedSettings.translation.onlineConfig.proxyMode == .custom {
+                importedSettings.translation.onlineConfig.proxyMode = .system
+                resetOnlineEngine = true
+            }
+            // Always strip any imported customProxyURL even if proxyMode was .system/.direct
+            importedSettings.translation.onlineConfig.customProxyURL = ""
             for idx in importedSettings.rightClick.customShellActions.indices {
                 importedSettings.rightClick.customShellActions[idx].isEnabled = false
             }
@@ -633,7 +649,7 @@ public final class SharedConfigStore: @unchecked Sendable {
               let ocr = dict["ocr"] as? [String: Any],
               ocr["formattingMode"] is String || ocr["feedbackMode"] is String,
               let trans = dict["translation"] as? [String: Any],
-              trans["engine"] is String || trans["onlineConfig"] is [String: Any] else {
+              trans["engine"] is String || trans["enabledEngines"] is [Any] || trans["onlineConfig"] is [String: Any] else {
             return false
         }
         return true

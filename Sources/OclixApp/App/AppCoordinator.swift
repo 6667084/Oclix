@@ -76,14 +76,16 @@ public final class AppCoordinator: ObservableObject {
     private var activeTranslationHoverSessionID: UUID?
 
     private struct TranslationPolicySnapshot: Equatable {
-        let engine: TranslationEngineKind
+        let engines: [TranslationEngineKind]
         let endpoint: String
         let deepLFree: Bool
+        let proxySignature: String
 
         init(from settings: TranslationSettings) {
-            self.engine = settings.engine
+            self.engines = settings.effectiveEngines
             self.endpoint = settings.onlineConfig.openAIEndpoint
             self.deepLFree = settings.onlineConfig.deepLUseFreeAPI
+            self.proxySignature = settings.onlineConfig.proxyCacheSignature
         }
     }
 
@@ -383,10 +385,11 @@ public final class AppCoordinator: ObservableObject {
         }
 
         let hoverAffected = previous.enableTranslationModule != current.enableTranslationModule
-            || previous.translation.engine != current.translation.engine
+            || previous.translation.effectiveEngines != current.translation.effectiveEngines
             || previous.translation.hoverEnabled != current.translation.hoverEnabled
             || previous.translation.hoverTriggerKey != current.translation.hoverTriggerKey
             || previous.translation.hoverTriggerMode != current.translation.hoverTriggerMode
+            || previous.translation.captureTranslateDoubleTapKey != current.translation.captureTranslateDoubleTapKey
             || previous.translation.selectionTranslateEnabled != current.translation.selectionTranslateEnabled
             || previous.ocr.preferredLanguages != current.ocr.preferredLanguages
         if hoverAffected {
@@ -397,8 +400,13 @@ public final class AppCoordinator: ObservableObject {
             cancelActiveOCR()
         }
 
+        let proxyChanged = previous.translation.onlineConfig.proxyCacheSignature != current.translation.onlineConfig.proxyCacheSignature
+        if proxyChanged {
+            OnlineTranslationProvider.invalidateProxySessions()
+        }
+
         let translationConfigChanged = previous.language != current.language
-            || previous.translation.engine != current.translation.engine
+            || previous.translation.effectiveEngines != current.translation.effectiveEngines
             || previous.translation.directionMode != current.translation.directionMode
             || previous.translation.fixedSourceLanguage != current.translation.fixedSourceLanguage
             || previous.translation.fixedTargetLanguage != current.translation.fixedTargetLanguage
@@ -408,9 +416,10 @@ public final class AppCoordinator: ObservableObject {
             TranslationCoordinator.shared.clearCache()
         }
 
-        let destinationChanged = previous.translation.engine != current.translation.engine
+        let destinationChanged = previous.translation.effectiveEngines != current.translation.effectiveEngines
             || previous.translation.onlineConfig.openAIEndpoint != current.translation.onlineConfig.openAIEndpoint
             || previous.translation.onlineConfig.deepLUseFreeAPI != current.translation.onlineConfig.deepLUseFreeAPI
+            || proxyChanged
         if (previous.enableTranslationModule && !current.enableTranslationModule) || destinationChanged {
             cancelActiveTranslation(dismissCard: true)
         } else if previous.translation.hoverEnabled && !current.translation.hoverEnabled {
@@ -437,6 +446,7 @@ public final class AppCoordinator: ObservableObject {
             || previous.shortcuts != current.shortcuts
             || previous.translation.hoverEnabled != current.translation.hoverEnabled
             || previous.translation.hoverTriggerKey != current.translation.hoverTriggerKey
+            || previous.translation.captureTranslateDoubleTapKey != current.translation.captureTranslateDoubleTapKey
         if menuAffected {
             onMenuRefreshNeeded?()
         }
@@ -1029,7 +1039,8 @@ public final class AppCoordinator: ObservableObject {
             return
         }
 
-        let singleWord = !trimmed.contains(where: \.isWhitespace) && trimmed.count <= 40
+        SpeechService.shared.stop()
+        let singleWord = TextFormatting.isLikelySingleWord(trimmed)
         translationPopup.showLoading(
             near: anchor,
             sourcePreview: trimmed,
@@ -1042,7 +1053,26 @@ public final class AppCoordinator: ObservableObject {
         let result = await TranslationCoordinator.shared.translate(
             text: trimmed,
             settings: settings.translation,
-            appLanguage: settings.language
+            appLanguage: settings.language,
+            onPartialResult: { [weak self] partial in
+                guard let self,
+                      !Task.isCancelled,
+                      self.activeTranslationRequestID == requestID,
+                      self.settings.enableTranslationModule,
+                      TranslationPolicySnapshot(from: self.settings.translation) == expectedPolicy else {
+                    return
+                }
+                let stillLoadingAny = partial.engineOutputs.contains(where: \.isLoading)
+                self.translationPopup.present(
+                    result: partial,
+                    near: anchor,
+                    language: self.settings.language,
+                    speechAccent: self.settings.translation.speechAccent,
+                    requestID: requestID,
+                    hoverSessionID: hoverSessionID,
+                    isLoading: stillLoadingAny
+                )
+            }
         )
 
         guard !Task.isCancelled,
@@ -1442,7 +1472,8 @@ public final class AppCoordinator: ObservableObject {
                 .joined(separator: "\n")
 
             let detailsText = """
-            Engine after safe import: \(result.settings.translation.engine.rawValue)
+            Engines after safe import: \(result.settings.translation.effectiveEngines.map(\.rawValue).joined(separator: ", "))
+            Proxy after safe import: \(result.settings.translation.onlineConfig.proxyMode.rawValue)
             History retention days: \(result.settings.historyRetentionDays) (will prune \(willPruneCount) existing record(s))
             OpenAI Endpoint: \(result.settings.translation.onlineConfig.openAIEndpoint)
             External Apps (\(result.settings.rightClick.externalApps.count), disabled pending review):
@@ -1481,6 +1512,7 @@ public final class AppCoordinator: ObservableObject {
 
             cancelActiveOCR()
             cancelActiveTranslation(dismissCard: true)
+            OnlineTranslationProvider.invalidateProxySessions()
             TranslationCoordinator.shared.clearCache()
 
             settings = importedSettings
@@ -1540,6 +1572,7 @@ public final class AppCoordinator: ObservableObject {
 
         cancelActiveOCR()
         cancelActiveTranslation(dismissCard: true)
+        OnlineTranslationProvider.invalidateProxySessions()
         TranslationCoordinator.shared.clearCache()
 
         settings = fresh
@@ -1589,6 +1622,8 @@ public final class AppCoordinator: ObservableObject {
             onOpenRoute?(.overview)
         case .openSettings:
             onOpenRoute?(.general)
+        case .openRightClick:
+            onOpenRoute?(.rightClick)
         case .openHistory:
             onOpenRoute?(.history)
         case .openVocabulary:
@@ -1633,6 +1668,12 @@ public final class AppCoordinator: ObservableObject {
             }
             self.translationPopup.dismissIfOwnedByHoverSession(hoverSessionID)
         }
+        hoverMonitor.onDoubleTapCaptureTranslate = { [weak self] in
+            self?.triggerCapture(mode: .directTranslate)
+        }
+        hoverMonitor.shouldSuppressTriggers = { [weak self] in
+            (self?.captureController.isCapturing ?? false) || GlobalShortcutManager.shared.isRecordingPaused
+        }
         hoverMonitor.isPointInsideActivePopup = { [weak self] point in
             self?.translationPopup.containsScreenPoint(point) ?? false
         }
@@ -1656,7 +1697,7 @@ public final class AppCoordinator: ObservableObject {
             guard let self,
                   self.activeTranslationRequestID == originalRequestID,
                   self.settings.enableTranslationModule,
-                  self.settings.translation.engine == .appleOffline else {
+                  self.settings.translation.usesAppleOffline else {
                 return
             }
             self.startTextTranslation(text, near: anchor, hoverSessionID: nil)
@@ -1667,6 +1708,9 @@ public final class AppCoordinator: ObservableObject {
             if dismissedID == nil || dismissedID == self.activeTranslationRequestID {
                 self.cancelActiveTranslation(dismissCard: false)
             }
+        }
+        translationPopup.onActivePinned = { [weak self] in
+            self?.hoverMonitor.notifyPopupDismissedExternally()
         }
 
         finderExecutor.onOCRFileURLs = { [weak self] urls in

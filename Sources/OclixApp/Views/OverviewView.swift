@@ -41,7 +41,7 @@ public struct OverviewView: View {
                     actionTile(
                         id: "overview.action.translate",
                         title: L10n.tr("menu.capture_translate", language: lang),
-                        shortcut: coordinator.settings.shortcuts[.captureTranslate]?.displayString ?? "",
+                        shortcut: captureTranslateShortcutDisplay,
                         symbol: "translate",
                         disabled: !coordinator.settings.enableTranslationModule
                     ) {
@@ -292,8 +292,15 @@ public struct OverviewView: View {
         }
     }
 
+    private var captureTranslateShortcutDisplay: String {
+        if let doubleTap = coordinator.settings.translation.captureTranslateDoubleTapKey.shortSymbol {
+            return doubleTap
+        }
+        return coordinator.settings.shortcuts[.captureTranslate]?.displayString ?? ""
+    }
+
     private var needsOfflineLanguagePack: Bool {
-        coordinator.settings.enableTranslationModule && coordinator.settings.translation.engine == .appleOffline
+        coordinator.settings.enableTranslationModule && coordinator.settings.translation.usesAppleOffline
     }
 
     private var requiredPermissionChecks: [Bool] {

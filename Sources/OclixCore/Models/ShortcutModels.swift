@@ -140,8 +140,8 @@ public enum ShortcutConflictDetector {
 }
 
 public enum HoverTriggerKey: String, Codable, CaseIterable, Sendable, Identifiable {
-    case option
     case control
+    case option
     case shift
     case command
     case fn
@@ -150,11 +150,51 @@ public enum HoverTriggerKey: String, Codable, CaseIterable, Sendable, Identifiab
 
     public var displayName: String {
         switch self {
-        case .option: return "Option (⌥)"
         case .control: return "Control (⌃)"
+        case .option: return "Option (⌥)"
         case .shift: return "Shift (⇧)"
         case .command: return "Command (⌘)"
         case .fn: return "Fn (🌐)"
+        }
+    }
+
+    public var shortSymbol: String {
+        switch self {
+        case .control: return "⌃"
+        case .option: return "⌥"
+        case .shift: return "⇧"
+        case .command: return "⌘"
+        case .fn: return "Fn"
+        }
+    }
+}
+
+public enum DoubleTapModifierKey: String, Codable, CaseIterable, Sendable, Identifiable {
+    case disabled
+    case control
+    case option
+    case shift
+    case command
+
+    public var id: String { rawValue }
+
+    public func displayName(language: AppLanguage = .system) -> String {
+        switch self {
+        case .disabled: return L10n.tr("common.disabled", language: language)
+        case .control: return "Control (⌃⌃)"
+        case .option: return "Option (⌥⌥)"
+        case .shift: return "Shift (⇧⇧)"
+        case .command: return "Command (⌘⌘)"
+        }
+    }
+
+    public var shortSymbol: String? {
+        switch self {
+        case .disabled: return nil
+        case .control: return "⌃⌃"
+        case .option: return "⌥⌥"
+        case .shift: return "⇧⇧"
+        case .command: return "⌘⌘"
         }
     }
 }

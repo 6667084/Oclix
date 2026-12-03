@@ -1,5 +1,24 @@
 # Changelog / 更新日志
 
+## [1.3.0] - 2026-12-03
+
+### Critical Fixes & Major Features / 核心故障根治与翻译能力全面升级
+- **彻底修复访达右键菜单只显示「启动 Oclix 右键菜单」且点击无反应的根因故障（macOS 15 Apple Silicon）**：
+  - **内核签名标志修复**：定位 macOS 15 Apple Silicon 上 XNU `csops(CS_OPS_STATUS)` 会清除 `p_csflags` 中 `CS_ADHOC` 位导致沙盒扩展双向认证恒为拒绝的根因；在 `OclixIPC` 零磁盘内核检验中引入 `CS_OPS_VALIDATION_CATEGORY`（17）并严格排除 `CS_PLATFORM_BINARY` 平台二进制，服务端与客户端均优先采用内核级快速双向校验，客户端父路径校验升级为 fail-closed，单飞 `LazyTrustAnchor` 消除冷启动重复验签；
+  - **首击秒出真实菜单 & 唤醒直达设置**：在 `OclixFinderSync.menu(for:)` 中为冷启动加入有界墙钟预算（≤120ms，实测 1–3ms）同步快照拉取，首次右键即可直接显示完整右键菜单而不再闪现「启动 Oclix 右键菜单」；`.openSettings` 升级为幂等动作并允许在右键模块关闭时直达「偏好设置 → 右键菜单」（新增 `oclix://right-click` 回退路由），同时异步落盘 `UserDefaults` 并完善热更新 `.unauthorized` 退出重载；
+  - **彻底删除符号链接父目录修复**：`FinderActionExecutor.captureFileIdentity` 对父目录改用 `stat`（与 `open(O_DIRECTORY)` 语义一致，目标文件仍严守 `lstat`/`AT_SYMLINK_NOFOLLOW`），修复 `/tmp`、`/var` 或符号链接目录下删除误报变更的问题。
+- **按住 `Control (⌃)` 悬停翻译 + 双击 `Control (⌃⌃)` / 自定义快捷键框选翻译**：
+  - **按住 `Ctrl` 悬停单词自动翻译**：默认悬停触发键升级为 `Control (⌃)`（可在「翻译」或「快捷键」自由切换 `Control / Option / Shift / Command / Fn`，兼容 Apple Silicon Globe 键码 `179`），解除此前启用在线引擎时禁用按住跟随的限制，离线/在线/多引擎均支持按住持续悬停翻译；新增 `.otherMouseDown` / `.scrollWheel` 拦截、全局/本地事件时间戳防乱序、缺少辅助功能权限时防 `Ctrl+C`/`Ctrl+Tab` 误触，以及置顶/休眠/切应用时彻底释放 120Hz `.mouseMoved` 监听；
+  - **双击 `Ctrl`（或自定义修饰键/常规快捷键）唤起带框选标识的截图翻译**：默认开启双击 `Control (⌃⌃)`（可自定义 `Control / Option / Shift / Command / 关闭`，并与 `⌥⇧T` 等自定义组合键并存）；进入框选翻译时立即显示十字准星（`resetCursorRects`）、跟随光标的「框选翻译」取景角标（智能避让 8x 放大镜）、选区四角取景框与防越界尺寸标注，拖框松手即识别并翻译为目标语言。
+- **多翻译引擎同时并发翻译与实时流式对照卡片**：
+  - 翻译引擎由单选升级为 **多选并发**，可同时勾选 **Apple 离线、Google、DeepL、OpenAI 兼容** 中的任意多个引擎，通过 `TaskGroup` 并行翻译并流式逐引擎渲染至浮窗（快引擎毫秒级先出、慢引擎就绪自动补齐，单个引擎失败绝不阻断其余引擎，每个引擎卡片均带延迟显示与一键单独复制）；
+  - 修复流式阶段占位文案误触持久化/收藏/复制与加载中置顶残留问题，保留同一请求增量刷新时的展开/复制状态，并在启动新翻译时中止上一段未播完的 TTS 朗读；完全兼容 v1.2 旧版 `settings.json` 自动升级。
+- **内置网络代理支持（HTTP / SOCKS5 + 一键测速）**：
+  - 翻译设置新增「网络代理」区块，支持 **跟随系统 / 直连 / 自定义代理**（支持 `http://127.0.0.1:7890`、`socks5://127.0.0.1:1080`、IPv6 `http://[::1]:7890` 及 `127.0.0.1:7890` 简写，自动绕过 `localhost`/`127.0.0.0/8`/`::1` 本地模型回环地址，内置「测试连接」实时探测延迟，备份导入自动清洗外部自定义代理）；
+  - 修复 macOS `URLSession` 默认 `CFNetwork` UA 触发 Google Translate 429 限流的问题，并增强 429 回退端点对多句数组与字典 JSON 响应的完整解析。
+
+---
+
 ## [1.2.2] - 2026-12-03
 
 ### Fixed & Redesigned / 关键修复与全应用极简重构

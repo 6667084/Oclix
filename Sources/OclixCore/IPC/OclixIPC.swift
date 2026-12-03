@@ -20,13 +20,17 @@ private func oclix_csops_audittoken(
 ) -> Int32
 
 private enum KernelCSOps {
-    static let status: UInt32 = 0      // CS_OPS_STATUS
-    static let cdhash: UInt32 = 5      // CS_OPS_CDHASH
-    static let identity: UInt32 = 11   // CS_OPS_IDENTITY
-    static let teamID: UInt32 = 14     // CS_OPS_TEAMID
+    static let status: UInt32 = 0              // CS_OPS_STATUS
+    static let cdhash: UInt32 = 5              // CS_OPS_CDHASH
+    static let identity: UInt32 = 11           // CS_OPS_IDENTITY
+    static let teamID: UInt32 = 14             // CS_OPS_TEAMID
+    static let validationCategory: UInt32 = 17 // CS_OPS_VALIDATION_CATEGORY
 
-    static let flagValid: UInt32 = 0x0000_0001   // CS_VALID
-    static let flagAdHoc: UInt32 = 0x0000_0002   // CS_ADHOC
+    static let flagValid: UInt32 = 0x0000_0001          // CS_VALID
+    static let flagAdHoc: UInt32 = 0x0000_0002          // CS_ADHOC
+    static let flagPlatformBinary: UInt32 = 0x0400_0000 // CS_PLATFORM_BINARY
+    static let validationCategoryLocalSigning: UInt32 = 7
+    static let validationCategoryNone: UInt32 = 10
 }
 
 public enum OclixIPC {
@@ -300,6 +304,25 @@ public enum IPCPeerAuthenticator {
         )
     }
 
+    private static func resolveKernelAdHoc(
+        csFlags: UInt32,
+        teamID: String?,
+        validationCategory: UInt32?
+    ) -> Bool {
+        if (csFlags & KernelCSOps.flagAdHoc) != 0 {
+            return true
+        }
+        // On macOS 15+ Apple Silicon, XNU clears CS_ADHOC (0x2) from p_csflags returned by CS_OPS_STATUS,
+        // while reporting CS_VALIDATION_CATEGORY_NONE (10) or LOCAL_SIGNING (7), no Team ID, and no platform bit.
+        guard teamID == nil, (csFlags & KernelCSOps.flagPlatformBinary) == 0 else {
+            return false
+        }
+        if let vc = validationCategory {
+            return vc == KernelCSOps.validationCategoryNone || vc == KernelCSOps.validationCategoryLocalSigning
+        }
+        return false
+    }
+
     /// Zero-disk-read kernel peer inspection via `LOCAL_PEERCRED` + `LOCAL_PEERTOKEN` + `csops_audittoken`.
     /// Safe inside macOS App Sandbox (never reads parent `.app` files on disk, avoiding `-67014 / -67028` denials)
     /// and 50-100x faster than `SecCodeCheckValidity`.
@@ -324,13 +347,12 @@ public enum IPCPeerAuthenticator {
         let pid = pid_t(bitPattern: token.val.5)
         guard pid > 0 else { return nil }
 
-        // 3. Query kernel-verified code signing status, CDHash, identity & Team ID (zero file I/O)
+        // 3. Query kernel-verified code signing status, CDHash, identity, Team ID & validation category (zero file I/O)
         var csFlags: UInt32 = 0
         guard oclix_csops_audittoken(pid, KernelCSOps.status, &csFlags, MemoryLayout<UInt32>.size, &token) == 0 else {
             return nil
         }
         let isValid = (csFlags & KernelCSOps.flagValid) != 0
-        let isAdHoc = (csFlags & KernelCSOps.flagAdHoc) != 0
         guard isValid else { return nil }
 
         var cdHashBuf = [UInt8](repeating: 0, count: 20)
@@ -356,6 +378,17 @@ public enum IPCPeerAuthenticator {
                 teamID = parsedTeam
             }
         }
+
+        var valCatRaw: UInt32 = 0
+        let valCat: UInt32? = (oclix_csops_audittoken(
+            pid,
+            KernelCSOps.validationCategory,
+            &valCatRaw,
+            MemoryLayout<UInt32>.size,
+            &token
+        ) == 0) ? valCatRaw : nil
+
+        let isAdHoc = resolveKernelAdHoc(csFlags: csFlags, teamID: teamID, validationCategory: valCat)
 
         var execPath = ""
         var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
@@ -384,7 +417,6 @@ public enum IPCPeerAuthenticator {
               (csFlags & KernelCSOps.flagValid) != 0 else {
             return nil
         }
-        let isAdHoc = (csFlags & KernelCSOps.flagAdHoc) != 0
 
         var cdHashBuf = [UInt8](repeating: 0, count: 20)
         let cdHash: Data? = (oclix_csops(pid, KernelCSOps.cdhash, &cdHashBuf, cdHashBuf.count) == 0)
@@ -403,6 +435,19 @@ public enum IPCPeerAuthenticator {
         if oclix_csops(pid, KernelCSOps.teamID, &teamBuf, teamBuf.count) == 0 {
             let s = String(decoding: teamBuf.dropFirst(8).prefix(while: { $0 != 0 }), as: UTF8.self)
             if !s.isEmpty { teamID = s }
+        }
+
+        var valCatRaw: UInt32 = 0
+        let valCat: UInt32? = (oclix_csops(
+            pid,
+            KernelCSOps.validationCategory,
+            &valCatRaw,
+            MemoryLayout<UInt32>.size
+        ) == 0) ? valCatRaw : nil
+
+        var isAdHoc = resolveKernelAdHoc(csFlags: csFlags, teamID: teamID, validationCategory: valCat)
+        if !isAdHoc && teamID == nil && (csFlags & KernelCSOps.flagPlatformBinary) == 0 {
+            isAdHoc = currentProcessSigningMetadata()?.isAdHocSigned ?? false
         }
 
         return SigningMetadata(bundleID: bundleID, teamID: teamID, cdHash: cdHash, isAdHocSigned: isAdHoc)
@@ -436,12 +481,10 @@ public enum IPCPeerAuthenticator {
                 guard selfMeta.isAdHocSigned && serverPeer.isAdHocSigned else { return false }
             }
 
-            // When proc_pidpath is readable, also pin the exact parent Oclix.app executable path
-            // so stale/duplicate app copies cannot cross-connect.
-            if !serverPeer.executablePath.isEmpty {
-                let actualExec = URL(fileURLWithPath: serverPeer.executablePath).resolvingSymlinksInPath().path
-                guard actualExec == expectedHostExec else { return false }
-            }
+            // Fail-closed: always require readable canonical executable path matching exact parent Oclix.app
+            guard !serverPeer.executablePath.isEmpty else { return false }
+            let actualExec = URL(fileURLWithPath: serverPeer.executablePath).resolvingSymlinksInPath().path
+            guard actualExec == expectedHostExec else { return false }
             return true
         }
     }
@@ -641,12 +684,20 @@ private enum IPCFraming {
         return true
     }
 
-    static func applyTimeouts(fd: Int32, seconds: Int = 5) {
-        var tv = timeval(tv_sec: seconds, tv_usec: 0)
+    static func applyTimeouts(fd: Int32, milliseconds: Int = 5000) {
+        let clampedMs = max(50, milliseconds)
+        var tv = timeval(
+            tv_sec: clampedMs / 1000,
+            tv_usec: __darwin_suseconds_t((clampedMs % 1000) * 1000)
+        )
         _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         var noSigPipe: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+    }
+
+    static func applyTimeouts(fd: Int32, seconds: Int) {
+        applyTimeouts(fd: fd, milliseconds: seconds * 1000)
     }
 
     static func makeSockAddr(path: String) -> (sockaddr_un, socklen_t)? {
@@ -695,22 +746,12 @@ public final class OclixIPCServer: @unchecked Sendable {
 
         func anchor() -> IPCPeerAuthenticator.PinnedBundleTrustAnchor? {
             lock.lock()
-            if resolved {
-                let value = cached
-                lock.unlock()
-                return value
-            }
-            lock.unlock()
-
-            let built = builder()
-            lock.lock()
+            defer { lock.unlock() }
             if !resolved {
-                cached = built
+                cached = builder()
                 resolved = true
             }
-            let result = cached
-            lock.unlock()
-            return result
+            return cached
         }
     }
 
@@ -990,7 +1031,8 @@ public final class OclixIPCServer: @unchecked Sendable {
             stateLock.unlock()
         }
 
-        guard let peer = IPCPeerAuthenticator.inspectPeer(socketFD: socketFD) else {
+        guard let peer = IPCPeerAuthenticator.inspectPeerViaKernel(socketFD: socketFD)
+                ?? IPCPeerAuthenticator.inspectPeer(socketFD: socketFD) else {
             return nil
         }
         return (peer, tokenKey)
@@ -1054,6 +1096,13 @@ public final class OclixIPCServer: @unchecked Sendable {
                 sendResponse(.unauthorized, to: fd)
                 return
             }
+            // `.openSettings` is a safe, non-destructive navigation action: execute idempotently without
+            // replay-lock rejection so cold-start retries never falsely bounce as duplicates.
+            if actionReq.command == .openSettings {
+                let outcome = actionHandler(actionReq)
+                sendResponse(.ack(accepted: outcome.accepted, reason: outcome.reason), to: fd)
+                return
+            }
             switch reserveRequestID(actionReq.requestID, timestamp: actionReq.timestamp) {
             case .expired:
                 sendResponse(.ack(accepted: false, reason: "Expired request"), to: fd)
@@ -1083,8 +1132,14 @@ public final class OclixIPCServer: @unchecked Sendable {
             }
             switch reserveRequestID(reqID, timestamp: Date()) {
             case .duplicate(let prev):
-                // Idempotent retry: if already accepted, confirm ACK without re-executing!
-                sendResponse(.ack(accepted: prev.accepted, reason: prev.reason), to: fd)
+                if prev.state == .inProgress {
+                    // Wait briefly for in-flight primary handoff to settle before returning final outcome
+                    let settled = waitForInProgressSettlement(requestID: reqID, maxWaitSeconds: 2.5)
+                    sendResponse(.ack(accepted: settled.accepted, reason: settled.reason), to: fd)
+                } else {
+                    // Idempotent retry: if already accepted, confirm ACK without re-executing!
+                    sendResponse(.ack(accepted: prev.accepted, reason: prev.reason), to: fd)
+                }
                 return
             case .expired, .persistFailed:
                 sendResponse(.ack(accepted: false, reason: "Handoff replay state error"), to: fd)
@@ -1231,6 +1286,20 @@ public final class OclixIPCServer: @unchecked Sendable {
         }
     }
 
+    private func waitForInProgressSettlement(requestID: UUID, maxWaitSeconds: TimeInterval) -> (accepted: Bool, reason: String?) {
+        let deadline = Date().addingTimeInterval(maxWaitSeconds)
+        while Date() < deadline {
+            stateLock.lock()
+            let entry = seenRequests[requestID]
+            stateLock.unlock()
+            if let entry, entry.state == .completed {
+                return (entry.accepted, entry.reason)
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        return (false, "Handoff still in progress")
+    }
+
     private func sendResponse(_ response: OclixIPCEnvelopeResponse, to fd: Int32) {
         let enc = JSONEncoder()
         enc.dateEncodingStrategy = .iso8601
@@ -1266,15 +1335,15 @@ public final class OclixIPCClient: Sendable {
         }
     }
 
-    public func fetchSnapshot() -> FinderMenuSnapshot? {
-        guard case .snapshot(let snap) = send(.fetchSnapshot) else {
+    public func fetchSnapshot(timeoutMilliseconds: Int = 5000) -> FinderMenuSnapshot? {
+        guard case .snapshot(let snap) = send(.fetchSnapshot, timeoutMilliseconds: timeoutMilliseconds) else {
             return nil
         }
         return snap
     }
 
-    public func fetchSnapshotDetailed() -> (snapshot: FinderMenuSnapshot?, unauthorized: Bool) {
-        switch send(.fetchSnapshot) {
+    public func fetchSnapshotDetailed(timeoutMilliseconds: Int = 5000) -> (snapshot: FinderMenuSnapshot?, unauthorized: Bool) {
+        switch send(.fetchSnapshot, timeoutMilliseconds: timeoutMilliseconds) {
         case .snapshot(let snap):
             return (snap, false)
         case .unauthorized:
@@ -1284,14 +1353,19 @@ public final class OclixIPCClient: Sendable {
         }
     }
 
-    public func sendAction(_ request: FinderActionRequest) -> (delivered: Bool, accepted: Bool, reason: String?) {
-        switch send(.executeAction(request)) {
+    public func sendAction(_ request: FinderActionRequest, timeoutMilliseconds: Int = 5000) -> (delivered: Bool, accepted: Bool, reason: String?) {
+        let res = sendActionDetailed(request, timeoutMilliseconds: timeoutMilliseconds)
+        return (res.delivered, res.accepted, res.reason)
+    }
+
+    public func sendActionDetailed(_ request: FinderActionRequest, timeoutMilliseconds: Int = 5000) -> (delivered: Bool, accepted: Bool, unauthorized: Bool, reason: String?) {
+        switch send(.executeAction(request), timeoutMilliseconds: timeoutMilliseconds) {
         case .ack(let accepted, let reason):
-            return (true, accepted, reason)
+            return (true, accepted, false, reason)
         case .unauthorized:
-            return (true, false, "Unauthorized peer")
+            return (true, false, true, "Unauthorized peer")
         case .snapshot, .none:
-            return (false, false, "Host app unreachable or untrusted server")
+            return (false, false, false, "Host app unreachable or untrusted server")
         }
     }
 
@@ -1313,7 +1387,7 @@ public final class OclixIPCClient: Sendable {
         return false
     }
 
-    private func send(_ request: OclixIPCEnvelopeRequest) -> OclixIPCEnvelopeResponse? {
+    private func send(_ request: OclixIPCEnvelopeRequest, timeoutMilliseconds: Int = 5000) -> OclixIPCEnvelopeResponse? {
         guard let sockAddr = IPCFraming.makeSockAddr(path: socketPath) else {
             return nil
         }
@@ -1324,7 +1398,8 @@ public final class OclixIPCClient: Sendable {
         guard fd >= 0 else { return nil }
         defer { Darwin.close(fd) }
 
-        IPCFraming.applyTimeouts(fd: fd, seconds: 5)
+        let deadline = CFAbsoluteTimeGetCurrent() + Double(max(50, timeoutMilliseconds)) / 1000.0
+        IPCFraming.applyTimeouts(fd: fd, milliseconds: timeoutMilliseconds)
 
         let rc = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
@@ -1332,6 +1407,10 @@ public final class OclixIPCClient: Sendable {
             }
         }
         guard rc == 0 else { return nil }
+
+        // Enforce remaining wall-clock budget before blocking on send/recv
+        let remainingAfterConnectMs = Int(((deadline - CFAbsoluteTimeGetCurrent()) * 1000).rounded())
+        guard remainingAfterConnectMs > 10 else { return nil }
 
         // Mutual authentication BEFORE transmitting any data:
         // Use zero-disk-read kernel csops_audittoken inside App Sandbox (and fast fallback outside).
@@ -1346,12 +1425,21 @@ public final class OclixIPCClient: Sendable {
             return nil
         }
 
+        let remainingBeforeSendMs = Int(((deadline - CFAbsoluteTimeGetCurrent()) * 1000).rounded())
+        guard remainingBeforeSendMs > 10 else { return nil }
+        IPCFraming.applyTimeouts(fd: fd, milliseconds: remainingBeforeSendMs)
+
         let enc = JSONEncoder()
         enc.dateEncodingStrategy = .iso8601
         guard let payload = try? enc.encode(request) else {
             return nil
         }
-        _ = IPCFraming.writeFrame(payload, to: fd)
+        guard IPCFraming.writeFrame(payload, to: fd) else { return nil }
+
+        let remainingBeforeReadMs = Int(((deadline - CFAbsoluteTimeGetCurrent()) * 1000).rounded())
+        guard remainingBeforeReadMs > 10 else { return nil }
+        IPCFraming.applyTimeouts(fd: fd, milliseconds: remainingBeforeReadMs)
+
         guard let replyData = IPCFraming.readFrame(from: fd) else {
             return nil
         }

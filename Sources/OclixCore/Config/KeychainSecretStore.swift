@@ -209,16 +209,25 @@ public enum KeychainSecretStore {
             return nil
         }
 
+        let formattedHost = (host.contains(":") && !host.hasPrefix("[")) ? "[\(host)]" : host
         if let port = components.port {
             let defaultPort = (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
-            return defaultPort ? "\(scheme)://\(host)" : "\(scheme)://\(host):\(port)"
+            return defaultPort ? "\(scheme)://\(formattedHost)" : "\(scheme)://\(formattedHost):\(port)"
         }
-        return "\(scheme)://\(host)"
+        return "\(scheme)://\(formattedHost)"
     }
 
     public static func isLoopbackHost(_ host: String) -> Bool {
-        let lower = host.lowercased()
-        return lower == "localhost" || lower == "127.0.0.1" || lower == "::1" || lower == "[::1]"
+        let lower = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if lower == "localhost" || lower == "localhost." || lower == "::1" || lower == "0:0:0:0:0:0:0:1" {
+            return true
+        }
+        let octets = lower.split(separator: ".", omittingEmptySubsequences: false)
+        if octets.count == 4, octets[0] == "127",
+           octets.allSatisfy({ UInt8($0) != nil }) {
+            return true
+        }
+        return false
     }
 
     public static func openAIAccount(forEndpoint rawURL: String) -> String? {

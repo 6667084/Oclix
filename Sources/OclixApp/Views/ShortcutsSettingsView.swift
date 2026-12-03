@@ -151,9 +151,33 @@ public struct ShortcutsSettingsView: View {
                     Spacer()
                     Button(L10n.tr("shortcut.reset", language: lang)) {
                         captureSession.stop(notifyResume: true)
-                        coordinator.updateSettings { $0.shortcuts = OclixSettings.defaultShortcuts }
+                        coordinator.updateSettings {
+                            $0.shortcuts = OclixSettings.defaultShortcuts
+                            $0.translation.hoverTriggerKey = .control
+                            $0.translation.captureTranslateDoubleTapKey = .control
+                        }
                     }
                     .controlSize(.small)
+                }
+            }
+
+            Section(L10n.tr("shortcut.modifier_gestures", language: lang)) {
+                Picker(L10n.tr("shortcut.hover_key", language: lang), selection: Binding(
+                    get: { coordinator.settings.translation.hoverTriggerKey },
+                    set: { val in coordinator.updateSettings { $0.translation.hoverTriggerKey = val } }
+                )) {
+                    ForEach(HoverTriggerKey.allCases) { k in
+                        Text(k.displayName).tag(k)
+                    }
+                }
+
+                Picker(L10n.tr("trans.double_tap_capture", language: lang), selection: Binding(
+                    get: { coordinator.settings.translation.captureTranslateDoubleTapKey },
+                    set: { val in coordinator.updateSettings { $0.translation.captureTranslateDoubleTapKey = val } }
+                )) {
+                    ForEach(DoubleTapModifierKey.allCases) { key in
+                        Text(key.displayName(language: lang)).tag(key)
+                    }
                 }
             }
         }
