@@ -174,11 +174,6 @@ public final class StatusBarController: NSObject {
             keyEquivalent: ","
         )
         menu.addItem(settingsItem)
-
-        let hint = NSMenuItem(title: L10n.tr("menu.drop_hint", language: lang), action: nil, keyEquivalent: "")
-        hint.isEnabled = false
-        menu.addItem(.separator())
-        menu.addItem(hint)
         menu.addItem(.separator())
 
         menu.addItem(makeItem(
@@ -205,7 +200,7 @@ public final class StatusBarController: NSObject {
         action: Selector,
         keyEquivalent: String = ""
     ) -> NSMenuItem {
-        let displayTitle = shortcutHint.map { "\(title)  [\($0)]" } ?? title
+        let displayTitle = shortcutHint.map { "\(title)  \($0)" } ?? title
         let item = NSMenuItem(title: displayTitle, action: action, keyEquivalent: keyEquivalent)
         item.target = self
         item.image = configuredMenuSymbol(symbol)
@@ -220,25 +215,22 @@ public final class StatusBarController: NSObject {
     @objc private func handleToggleHover() {
         coordinator.toggleHoverWithFeedback()
     }
-    @objc private func handleOpenDashboard() { router.openDashboard(tab: nil) }
-    @objc private func handleOpenPermissions() { router.openDashboard(tab: .permissions) }
+    @objc private func handleOpenDashboard() { router.open(route: .overview) }
+    @objc private func handleOpenPermissions() { router.open(route: .permissions) }
     @objc private func handleOpenModules() {
-        router.selectedSettingsTab = .modules
-        router.openDashboard(tab: .settings)
+        router.open(route: .overview)
     }
     @objc private func handleOpenSettings() {
-        router.openDashboard(tab: .settings)
+        router.open(route: .general)
     }
     @objc private func handleCheckUpdates() {
-        router.selectedSettingsTab = .backup
-        router.openDashboard(tab: .settings)
+        router.open(route: .backup)
         Task { @MainActor in
             await UpdateManager.shared.checkForUpdates(userInitiated: true, language: coordinator.settings.language)
         }
     }
     @objc private func handleInstallAvailableUpdate() {
-        router.selectedSettingsTab = .backup
-        router.openDashboard(tab: .settings)
+        router.open(route: .backup)
         if let info = UpdateManager.shared.state.availableUpdate {
             let lang = coordinator.settings.language
             NSApp.activate(ignoringOtherApps: true)

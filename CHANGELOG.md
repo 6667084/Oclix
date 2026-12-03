@@ -1,5 +1,18 @@
 # Changelog / 更新日志
 
+## [1.2.2] - 2026-12-03
+
+### Fixed & Redesigned / 关键修复与全应用极简重构
+- **彻底修复偏好设置标签无法点击（M1 / macOS 15）与窄窗右侧遮挡**：
+  - 根因定位：原双层导航在 `.fullSizeContentView` 窗口下使用顶部横向 `ScrollView`，导致 macOS 15 `HostingScrollView` 的 `documentView` 命中区域停留在标题栏下方，视觉绘制的标签按钮完全落在命中区之外；且 7 个横向标签总宽超出窄窗右边界导致最右侧菜单项被裁切。
+  - 架构收口：彻底取消二级横向标签栏，将全应用收口为单一扁平原生侧边栏路由 `AppRoute`（工作区：总览 / 历史 / 生词本 / 权限；偏好设置：通用 / 右键菜单 / OCR / 翻译 / 快捷键 / 更新与备份），并采用透明融合标题栏（`.unified`）与最小 `720×500` 自适应窗口尺寸，所有设置项在任意窗口尺寸下均一步直达、零裁切、零标题栏遮挡。
+- **Linear / Apple Notes 风格全应用极简与模块化拆分**：
+  - 将原 1,426 行 `SettingsView.swift` 与 `OnboardingPermissionView.swift` 拆分为 7 个单一职责独立视图文件（`OverviewView`、`PermissionsView`、`GeneralSettingsView`、`RightClickSettingsView`、`OCRSettingsView`、`TranslationSettingsView`、`ShortcutsSettingsView`、`BackupAndUpdateView`），窗口关闭回调升级为令牌隔离注册（`registerCloseHandler`），彻底消除跨页面草稿清理竞态；
+  - 全面移除应用内标语、冗余提示文字、禁用态提示菜单与高噪声彩色徽章，全设置页统一原生 `Form(.grouped)` 质感；生词本顶部导出合并为单一 `导出 ▾` 菜单（TXT / CSV / Anki TSV）；右键列表与模板统一原生 `.checkbox` 勾选样式；权限与运行环境页升级为极简状态圆点 + `LabeledContent` 诊断行，仅在出现冲突或异常时呈现可操作修复项；翻译浮窗移除底部提示词与冗余引擎胶囊；
+  - 修复关闭非释放主窗口时快捷键录制本地 `NSEvent` 监听残留风险（抽离独立 `ShortcutCaptureSession` 同步释放）；修复进入翻译设置或修改 Endpoint 后 300ms 防抖回填覆盖用户刚输入 API Key 的竞态与密钥框回车未同步端点草稿问题；补齐窄窗英文 `ViewThatFits` 换行与全控件 VoiceOver 无障碍标签（AX）。
+
+---
+
 ## [1.2.1] - 2026-12-03
 
 ### Fixed / 修复

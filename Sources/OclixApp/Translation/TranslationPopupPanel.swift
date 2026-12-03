@@ -420,16 +420,13 @@ private struct TranslationCardView: View {
                     .font(.system(size: 13, weight: .semibold))
 
                 Text("\(displayLang(result.sourceLanguageCode)) → \(displayLang(result.targetLanguageCode))")
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
 
-                Text(result.engineUsed)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.accentColor.opacity(0.12), in: Capsule())
-                    .foregroundStyle(Color.accentColor)
+                Text("· \(result.engineUsed)")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
                     .lineLimit(1)
                     .fixedSize()
 
@@ -636,12 +633,6 @@ private struct TranslationCardView: View {
 
             // Footer actions
             HStack(spacing: 8) {
-                if !model.cachedWords.isEmpty {
-                    Text(L10n.tr("trans.popup.click_word_hint", language: language))
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                }
                 Spacer(minLength: 4)
                 Button {
                     copyToClipboard(result.sourceText)

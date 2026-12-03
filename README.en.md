@@ -53,7 +53,7 @@
 ### 3. Visual & Hover Translation (Oculus · Translate)
 - **Three Interaction Modes**: Region screenshot translate, standalone-modifier cursor hover lookup (tracks full modifier + ordinary key release cycles; online engines wait for clean standalone release to prevent accidental chord uploads), and selection translate (authoritative `AXUIElement` extraction with zero clipboard mutation; seamlessly falls back to region translate when an app does not expose AX selection).
 - **Offline-First + Optional Online/AI**: Default macOS 15 Apple Offline Translation (end-to-end deadline, warm session reuse & one-click language pack download) + local Dictionary phonetics & POS-grouped senses; optional OpenAI-compatible (DeepSeek / GPT / Claude / keyless local Ollama with custom System Prompt), DeepL (explicitly rejects unsupported language pairs), and Google providers with pooled Keep-Alive HTTP/2 sessions, concurrent boundary-preserving chunking, origin-bound Keychain credentials, and a 200-entry LRU translation cache.
-- **Live Environment Diagnostics & Learning Tools**: Built-in Permissions & Runtime Diagnostics card (auto-detects macOS build, native `arm64` vs Rosetta 2, app location, IPC health, and registered `pluginkit` extension paths), auto ZH ↔ EN direction detection, language-aware offline TTS pronunciation (with Stop button & US/UK accents), pinnable translucent cards (`ESC` to dismiss), clickable word chips + double-click lookup, and Vocabulary export to **TXT / CSV (formula-safe) / Anki TSV (HTML-escaped)**.
+- **Minimal Native Sidebar & Live Diagnostics**: Single-level macOS native grouped sidebar (`Overview`, `History`, `Vocabulary`, `Permissions` + `General`, `Right-Click`, `OCR`, `Translation`, `Shortcuts`, `Updates & Backup`) with unified transparent titlebar and full `720×500` responsive bilingual layout; built-in live Permissions & Environment diagnostics (macOS build, native `arm64` vs Rosetta 2, app location, IPC health, and registered `pluginkit` extension paths), auto ZH ↔ EN direction detection, language-aware offline TTS pronunciation (with Stop button & US/UK accents), pinnable translucent cards (`ESC` to dismiss), clickable word chips + double-click lookup, and Vocabulary export to **TXT / CSV (formula-safe) / Anki TSV (HTML-escaped)**.
 
 ---
 
@@ -69,7 +69,7 @@ Download from [GitHub Releases](https://github.com/6667084/Oclix/releases):
 
 Verify checksum:
 ```bash
-shasum -a 256 -c Oclix-1.2.1-arm64.dmg.sha256
+shasum -a 256 -c Oclix-1.2.2-arm64.dmg.sha256
 ```
 
 If opening an ad-hoc signed community release for the first time, clear the quarantine flag once:
@@ -77,7 +77,7 @@ If opening an ad-hoc signed community release for the first time, clear the quar
 xattr -cr /Applications/Oclix.app
 ```
 
-**Updating Later**: Click **Check for Updates…** (or **Update Available — Install & Restart**) in the menu bar, dashboard, or `Settings → Backup & About`. Oclix enforces per-hop official HTTPS + download size caps, verifies SHA-256, an Ed25519 v2 signed manifest (`.sig`, pinning both the DMG SHA-256 and exact embedded `Oclix.app` slice CDHashes), and deep `codesign`, stages onto the target volume, executes a journaled `renamex_np(RENAME_SWAP)` via the currently installed trusted CLI helper (CDHash-verified after staging; zero root elevation scripts), waits for a transaction-bound startup health ACK, terminates unhealthy candidates and rolls back atomically on failure, and cleans up genuinely interrupted journals on subsequent normal launch (optional launch checks can be disabled in General Settings).
+**Updating Later**: Click **Check for Updates…** (or **Update to v…**) in the menu bar, Overview, or `Settings → Updates & Backup`. Oclix enforces per-hop official HTTPS + download size caps, verifies SHA-256, an Ed25519 v2 signed manifest (`.sig`, pinning both the DMG SHA-256 and exact embedded `Oclix.app` slice CDHashes), and deep `codesign`, stages onto the target volume, executes a journaled `renamex_np(RENAME_SWAP)` via the currently installed trusted CLI helper (CDHash-verified after staging; zero root elevation scripts), waits for a transaction-bound startup health ACK, terminates unhealthy candidates and rolls back atomically on failure, and cleans up genuinely interrupted journals on subsequent normal launch (optional launch checks can be disabled in General Settings).
 
 ### Option 2: Homebrew Cask (Tap)
 
@@ -95,8 +95,8 @@ git clone https://github.com/6667084/Oclix.git
 cd Oclix
 
 swift test
-bash scripts/build_app.sh --arch arm64 --version 1.2.1
-bash scripts/build_app.sh --arch universal --version 1.2.1
+bash scripts/build_app.sh --arch arm64 --version 1.2.2
+bash scripts/build_app.sh --arch universal --version 1.2.2
 ```
 
 ---

@@ -64,7 +64,7 @@ macOS 日常高频工作流里，我们常常要同时安装 3～4 个菜单栏�
 
 ### 4. 一键自动更新、菜单栏主控台与权限体检
 - **一键自动更新并自动重启**：启动时可选自动静默检查 GitHub Releases，或随时在菜单栏/主控台/设置页/CLI（`oclix update`）手动检查；发现新版本后逐跳校验官方 HTTPS 并限制下载体积上限 → 校验 `.sha256` 与 **固定 Ed25519 发布者公钥签名清单（`.sig`，同时绑定 DMG 哈希与内部 `Oclix.app` 全架构 CDHash 精确集合）** → 只读挂载校验 Bundle ID / 版本号 / `codesign --verify --deep --strict` / 签名清单 CDHash（Developer ID 签名版同时强制 Team ID 一致）→ 在目标同卷暂存并由当前已安装受信任原生二进制（复制后复核 CDHash）执行事务日志化的单系统调用 `renamex_np(RENAME_SWAP)` 原子替换 → 清除隔离属性并重新注册 FinderSync 扩展（如有提示持久保留至下次展示）→ **自动重启并校验绑定本次事务 ID 与进程身份的启动健康 ACK，超时未通过则终止候选进程并原子回滚至旧版；异常中断的残留事务会在下次正常启动时自动清理**（注：只读 DMG 映像、不支持 `RENAME_SWAP` 的卷或当前用户不可写目录会安全提示手动下载，不以管理员权限执行临时脚本）。
-- **菜单栏 + 可选主控台与实时环境诊断**：支持切换 **Dock 图标**，包含总览、历史记录、生词本、**权限与运行环境体检**（自动识别 macOS 版本/Build、原生 arm64 或 Rosetta 架构、安装位置、IPC 通信服务状态及系统已登记的访达扩展副本路径，一键修复多副本冲突）与 7 大偏好设置面板（含独立模块开关）。
+- **极简原生侧边栏主控台与实时环境诊断**：采用 Apple Notes / Linear 风格的透明融合标题栏与单层分组侧边栏（工作区：总览 / 历史 / 生词本 / 权限；偏好设置：通用 / 右键菜单 / OCR / 翻译 / 快捷键 / 更新与备份），彻底消除多级横向标签裁切，支持切换 **Dock 图标**，最低 `720×500` 窗口下中英双语零遮挡；内置实时权限与运行环境诊断（自动识别 macOS 版本/Build、原生 arm64 或 Rosetta 架构、安装位置、IPC 通信服务状态及已登记的访达扩展副本路径，一键修复多副本冲突）。
 - **安全备份迁移**：支持一键导出 / 导入 JSON 配置与生词本（严格校验格式拒绝任意 JSON 与空模板、自动排除密钥并清洗异常 Endpoint、纯设置导入不改动生词本、导入前弹窗展示完整应用与目录清单、先保留原文件安全副本并按原始字节事务式回滚，导入时将在线引擎重置为离线 Apple 翻译并默认停用导入的外部应用、常用目录、Shell 动作与自定义模板路径待审阅；配置文件损坏时普通设置改动绝不覆盖原损坏文件，仅用户明确导入或恢复出厂默认后才恢复写入）。
 
 ---
@@ -85,7 +85,7 @@ macOS 日常高频工作流里，我们常常要同时安装 3～4 个菜单栏�
 打开 `.dmg` 后将 **Oclix.app** 拖入「应用程序」文件夹即可。验证下载完整性：
 
 ```bash
-shasum -a 256 -c Oclix-1.2.1-arm64.dmg.sha256
+shasum -a 256 -c Oclix-1.2.2-arm64.dmg.sha256
 ```
 
 > **关于开源免签版本的首次打开提示**：  
@@ -163,10 +163,10 @@ cd Oclix
 swift test
 
 # 构建 Apple Silicon 原生版 .app 与 .dmg
-bash scripts/build_app.sh --arch arm64 --version 1.2.1
+bash scripts/build_app.sh --arch arm64 --version 1.2.2
 
 # 构建 Universal (arm64 + x86_64) 通用版 .app 与 .dmg
-bash scripts/build_app.sh --arch universal --version 1.2.1
+bash scripts/build_app.sh --arch universal --version 1.2.2
 ```
 
 如需在 Xcode 中打开工程，可使用仓库内置的 `project.yml` 执行 `xcodegen generate`（采用只读引用 `INFOPLIST_FILE` 与 `CODE_SIGN_ENTITLEMENTS`，不会覆盖仓库配置文件，并自动内置签名 CLI）。

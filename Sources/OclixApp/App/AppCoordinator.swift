@@ -46,8 +46,7 @@ public final class AppCoordinator: ObservableObject {
     }
 
     public var onMenuRefreshNeeded: (() -> Void)?
-    public var onOpenDashboardTab: ((DashboardTab) -> Void)?
-    public var onOpenSettingsTab: ((SettingsTab) -> Void)?
+    public var onOpenRoute: ((AppRoute) -> Void)?
     public var onHandoffURLsReceived: (([URL]) -> Void)?
     public var onActivateDashboardRequested: (() -> Void)?
 
@@ -638,7 +637,7 @@ public final class AppCoordinator: ObservableObject {
 
         guard ScreenCaptureEngine.shared.hasPermission() else {
             PermissionManager.shared.openScreenRecordingSettings()
-            onOpenDashboardTab?(.permissions)
+            onOpenRoute?(.permissions)
             return
         }
 
@@ -1563,7 +1562,7 @@ public final class AppCoordinator: ObservableObject {
         guard let cmd = URLSchemeHandler.parse(url) else { return }
 
         if cmd.isSensitiveExternalAction && !settings.allowExternalSensitiveURLActions {
-            onOpenSettingsTab?(.general)
+            onOpenRoute?(.general)
             toastController.showMessage(
                 L10n.tr("general.external_automation_blocked", language: settings.language),
                 style: .error
@@ -1587,17 +1586,17 @@ public final class AppCoordinator: ObservableObject {
         case .toggleHover:
             toggleHoverWithFeedback()
         case .openDashboard:
-            onOpenDashboardTab?(.overview)
+            onOpenRoute?(.overview)
         case .openSettings:
-            onOpenSettingsTab?(.general)
+            onOpenRoute?(.general)
         case .openHistory:
-            onOpenDashboardTab?(.history)
+            onOpenRoute?(.history)
         case .openVocabulary:
-            onOpenDashboardTab?(.vocabulary)
+            onOpenRoute?(.vocabulary)
         case .openPermissions:
-            onOpenDashboardTab?(.permissions)
+            onOpenRoute?(.permissions)
         case .checkUpdate:
-            onOpenSettingsTab?(.backup)
+            onOpenRoute?(.backup)
             Task { @MainActor in
                 await UpdateManager.shared.checkForUpdates(userInitiated: true, language: settings.language)
             }
@@ -1677,7 +1676,7 @@ public final class AppCoordinator: ObservableObject {
             self?.startFileTranslation(fileURLs: urls)
         }
         finderExecutor.onOpenSettings = { [weak self] in
-            self?.onOpenSettingsTab?(.rightClick)
+            self?.onOpenRoute?(.rightClick)
         }
         finderExecutor.onToastMessage = { [weak self] msg, isError in
             self?.toastController.showMessage(msg, style: isError ? .error : .success)

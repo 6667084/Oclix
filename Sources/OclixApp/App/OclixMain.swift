@@ -84,7 +84,7 @@ final class OclixAppDelegate: NSObject, NSApplicationDelegate {
             self.dispatchIncomingURLs(urls, coordinator: coord)
         }
         coord.onActivateDashboardRequested = { [weak winRouter] in
-            winRouter?.openDashboard(tab: nil)
+            winRouter?.open(route: nil)
         }
 
         coord.bootstrap(launchedPostUpdate: isPostUpdate)
@@ -106,13 +106,11 @@ final class OclixAppDelegate: NSObject, NSApplicationDelegate {
         // Show onboarding on first run ONLY when settings are healthy AND no legacy key migration warning is pending;
         // jump directly to the relevant recovery tab if config corruption or legacy key warning is active!
         if coord.hasUnrecoveredCorruptedSettings {
-            winRouter.selectedSettingsTab = .backup
-            winRouter.openDashboard(tab: .settings)
+            winRouter.open(route: .backup)
         } else if coord.legacyMigrationWarning != nil {
-            winRouter.selectedSettingsTab = .translation
-            winRouter.openDashboard(tab: .settings)
+            winRouter.open(route: .translation)
         } else if !coord.settings.hasCompletedOnboarding {
-            winRouter.openDashboard(tab: .permissions)
+            winRouter.open(route: .permissions)
             coord.updateSettings { $0.hasCompletedOnboarding = true }
         }
     }
@@ -153,7 +151,7 @@ final class OclixAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag {
-            router?.openDashboard(tab: nil)
+            router?.open(route: nil)
         }
         return true
     }
@@ -222,7 +220,7 @@ final class OclixAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func handleMenuOpenSettings() {
-        router?.openDashboard(tab: .settings)
+        router?.open(route: .general)
     }
 
     private func dispatchIncomingURLs(_ urls: [URL], coordinator: AppCoordinator) {

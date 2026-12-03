@@ -33,11 +33,12 @@ public struct HistoryView: View {
     public var body: some View {
         let items = filtered
         VStack(spacing: 0) {
-            // Top toolbar permanently anchored at top
             HStack(spacing: 10) {
                 TextField(L10n.tr("history.search", language: lang), text: $query)
                     .textFieldStyle(.roundedBorder)
+                    .frame(minWidth: 120)
                     .accessibilityLabel(L10n.tr("history.search", language: lang))
+                    .accessibilityIdentifier("history.search")
 
                 Picker("", selection: $filterKind) {
                     Text(L10n.tr("history.all", language: lang)).tag(HistoryRecordKind?.none)
@@ -47,17 +48,23 @@ public struct HistoryView: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
-                .frame(minWidth: 210, maxWidth: 260)
+                .frame(minWidth: 220, maxWidth: 280)
                 .accessibilityLabel(L10n.tr("history.filter_label", language: lang))
+                .accessibilityIdentifier("history.filter")
 
-                Button(L10n.tr("history.clear", language: lang), role: .destructive) {
+                Button(role: .destructive) {
                     confirmingClearAll = true
+                } label: {
+                    Image(systemName: "trash")
                 }
-                .fixedSize()
+                .buttonStyle(.bordered)
                 .disabled(coordinator.history.isEmpty && !coordinator.hasUnrecoveredCorruptedHistory)
+                .accessibilityLabel(L10n.tr("history.clear", language: lang))
+                .accessibilityIdentifier("history.clear")
+                .help(L10n.tr("history.clear", language: lang))
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.vertical, 10)
 
             Divider()
 
@@ -67,8 +74,6 @@ public struct HistoryView: View {
                         .foregroundStyle(.orange)
                     Text(L10n.tr("history.corrupted_banner", language: lang))
                         .font(.caption)
-                        .foregroundStyle(.primary)
-                        .fixedSize(horizontal: false, vertical: true)
                     Spacer()
                     if let backupURL = coordinator.corruptedHistoryBackupURL {
                         Button(L10n.tr("history.reveal_backup", language: lang)) {
@@ -84,8 +89,8 @@ public struct HistoryView: View {
                     .fixedSize()
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(Color.orange.opacity(0.1))
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.08))
 
                 Divider()
             }
@@ -95,8 +100,6 @@ public struct HistoryView: View {
                     if !coordinator.history.isEmpty && hasActiveFilter {
                         ContentUnavailableView {
                             Label(L10n.tr("history.no_matches", language: lang), systemImage: "magnifyingglass")
-                        } description: {
-                            Text(L10n.tr("history.no_matches_desc", language: lang))
                         } actions: {
                             Button(L10n.tr("history.clear_filter", language: lang)) {
                                 query = ""
@@ -107,7 +110,7 @@ public struct HistoryView: View {
                     } else {
                         ContentUnavailableView(
                             L10n.tr("menu.no_history", language: lang),
-                            systemImage: "clock.arrow.circlepath"
+                            systemImage: "clock"
                         )
                     }
                 }
@@ -139,24 +142,59 @@ public struct HistoryView: View {
     private func historyRow(_ item: HistoryRecord) -> some View {
         let isExpanded = expandedRecordIDs.contains(item.id)
         let isCopied = copiedRecordID == item.id
+        let isLongSource = item.sourceText.count > 180 || item.sourceText.components(separatedBy: .newlines).count > 4
+        let isLongResult = (item.resultText?.count ?? 0) > 180 || (item.resultText?.components(separatedBy: .newlines).count ?? 0) > 4
+
         return VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Label(
-                    localizedKindLabel(for: item),
-                    systemImage: item.kind == .translation ? "translate" : (item.kind == .qrCode ? "qrcode" : "text.viewfinder")
-                )
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Color.accentColor)
+            HStack(spacing: 6) {
+                Text("\(localizedKindLabel(for: item)) · \(item.createdAt.formatted(date: .abbreviated, time: .shortened))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
 
                 Spacer()
 
-                Text(item.createdAt.formatted(date: .abbreviated, time: .shortened))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
+                Button {
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    pb.setString(item.resultText ?? item.sourceText, forType: .string)
+                    copiedRecordID = item.id
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(1.5))
+                        if copiedRecordID == item.id { copiedRecordID = nil }
+                    }
+                } label: {
+                    Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                        .foregroundStyle(isCopied ? .green : .secondary)
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .accessibilityLabel(L10n.tr(isCopied ? "common.copied" : "common.copy", language: lang))
+                .help(L10n.tr(isCopied ? "common.copied" : "common.copy", language: lang))
 
-            let isLongSource = item.sourceText.count > 180 || item.sourceText.components(separatedBy: .newlines).count > 4
-            let isLongResult = (item.resultText?.count ?? 0) > 180 || (item.resultText?.components(separatedBy: .newlines).count ?? 0) > 4
+                if coordinator.settings.enableTranslationModule {
+                    Button {
+                        coordinator.startTextTranslation(item.sourceText, near: NSEvent.mouseLocation)
+                    } label: {
+                        Image(systemName: "translate")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                    .accessibilityLabel(L10n.tr("ocr.send_translate", language: lang))
+                    .help(L10n.tr("ocr.send_translate", language: lang))
+                }
+
+                Button(role: .destructive) {
+                    coordinator.removeHistoryItem(item.id)
+                } label: {
+                    Image(systemName: "trash")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .accessibilityLabel(L10n.tr("common.delete", language: lang))
+                .help(L10n.tr("common.delete", language: lang))
+            }
 
             Text(item.sourceText)
                 .font(.system(size: 13))
@@ -164,16 +202,15 @@ public struct HistoryView: View {
                 .lineLimit(isExpanded ? nil : 4)
 
             if let result = item.resultText, !result.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(result)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(isExpanded ? nil : 4)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
-                }
-                .padding(8)
-                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                Text(result)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(isExpanded ? nil : 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
             }
 
             if isLongSource || isLongResult {
@@ -186,45 +223,6 @@ public struct HistoryView: View {
                 }
                 .buttonStyle(.link)
                 .font(.caption)
-            }
-
-            HStack(spacing: 8) {
-                Button {
-                    let pb = NSPasteboard.general
-                    pb.clearContents()
-                    pb.setString(item.resultText ?? item.sourceText, forType: .string)
-                    copiedRecordID = item.id
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .seconds(1.5))
-                        if copiedRecordID == item.id {
-                            copiedRecordID = nil
-                        }
-                    }
-                } label: {
-                    Label(
-                        L10n.tr(isCopied ? "common.copied" : "common.copy", language: lang),
-                        systemImage: isCopied ? "checkmark" : "doc.on.doc"
-                    )
-                }
-                .controlSize(.small)
-
-                Button(L10n.tr("ocr.send_translate", language: lang)) {
-                    coordinator.startTextTranslation(item.sourceText, near: NSEvent.mouseLocation)
-                }
-                .controlSize(.small)
-                .disabled(!coordinator.settings.enableTranslationModule)
-
-                Spacer()
-
-                Button(role: .destructive) {
-                    coordinator.removeHistoryItem(item.id)
-                } label: {
-                    Image(systemName: "trash")
-                }
-                .buttonStyle(.borderless)
-                .controlSize(.small)
-                .accessibilityLabel(L10n.tr("common.delete", language: lang))
-                .help(L10n.tr("common.delete", language: lang))
             }
         }
         .padding(.vertical, 6)
@@ -281,33 +279,32 @@ public struct VocabularyView: View {
     public var body: some View {
         let items = filtered
         VStack(spacing: 0) {
-            // Top toolbar permanently anchored at top (fixes centered toolbar bug in empty state!)
             HStack(spacing: 10) {
                 TextField(L10n.tr("vocab.search", language: lang), text: $query)
                     .textFieldStyle(.roundedBorder)
+                    .frame(minWidth: 140)
                     .accessibilityLabel(L10n.tr("vocab.search", language: lang))
+                    .accessibilityIdentifier("vocab.search")
 
-                Button(L10n.tr("vocab.export_txt", language: lang)) {
-                    coordinator.exportVocabulary(format: .txt)
+                Menu {
+                    Button(L10n.tr("vocab.export_txt", language: lang)) {
+                        coordinator.exportVocabulary(format: .txt)
+                    }
+                    Button(L10n.tr("vocab.export_csv", language: lang)) {
+                        coordinator.exportVocabulary(format: .csv)
+                    }
+                    Button(L10n.tr("vocab.export_anki", language: lang)) {
+                        coordinator.exportVocabulary(format: .ankiTSV)
+                    }
+                } label: {
+                    Label(L10n.tr("vocab.export", language: lang), systemImage: "square.and.arrow.up")
                 }
                 .fixedSize()
                 .disabled(coordinator.vocabulary.isEmpty)
-
-                Button(L10n.tr("vocab.export_csv", language: lang)) {
-                    coordinator.exportVocabulary(format: .csv)
-                }
-                .fixedSize()
-                .disabled(coordinator.vocabulary.isEmpty)
-
-                Button(L10n.tr("vocab.export_anki", language: lang)) {
-                    coordinator.exportVocabulary(format: .ankiTSV)
-                }
-                .buttonStyle(.borderedProminent)
-                .fixedSize()
-                .disabled(coordinator.vocabulary.isEmpty)
+                .accessibilityIdentifier("vocab.export")
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.vertical, 10)
 
             Divider()
 
@@ -316,8 +313,6 @@ public struct VocabularyView: View {
                     if !coordinator.vocabulary.isEmpty && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         ContentUnavailableView {
                             Label(L10n.tr("history.no_matches", language: lang), systemImage: "magnifyingglass")
-                        } description: {
-                            Text(L10n.tr("history.no_matches_desc", language: lang))
                         } actions: {
                             Button(L10n.tr("history.clear_filter", language: lang)) {
                                 query = ""
@@ -327,7 +322,7 @@ public struct VocabularyView: View {
                     } else {
                         ContentUnavailableView(
                             L10n.tr("vocab.empty", language: lang),
-                            systemImage: "star.square.on.square"
+                            systemImage: "star"
                         )
                     }
                 }
@@ -338,10 +333,10 @@ public struct VocabularyView: View {
                         let isThisSpeaking = speech.isSpeaking && speakingItemID == item.id
                         let isCopied = copiedItemID == item.id
                         HStack(alignment: .top, spacing: 12) {
-                            VStack(alignment: .leading, spacing: 4) {
+                            VStack(alignment: .leading, spacing: 3) {
                                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                                     Text(item.word)
-                                        .font(.system(size: 15, weight: .bold))
+                                        .font(.system(size: 14.5, weight: .semibold))
                                         .textSelection(.enabled)
                                     if let phonetic = item.phonetic, !phonetic.isEmpty {
                                         Text(phonetic)
@@ -350,7 +345,7 @@ public struct VocabularyView: View {
                                     }
                                 }
                                 Text(item.translation)
-                                    .font(.system(size: 13.5, weight: .medium))
+                                    .font(.system(size: 13))
                                     .textSelection(.enabled)
                                 if !item.definitionSummary.isEmpty {
                                     Text(item.definitionSummary)
@@ -372,8 +367,9 @@ public struct VocabularyView: View {
                                 }
                             } label: {
                                 Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                                    .foregroundStyle(isCopied ? .green : .secondary)
                             }
-                            .buttonStyle(.bordered)
+                            .buttonStyle(.borderless)
                             .controlSize(.small)
                             .accessibilityLabel(L10n.tr("common.copy", language: lang))
                             .help(L10n.tr("common.copy", language: lang))
@@ -393,8 +389,9 @@ public struct VocabularyView: View {
                                 }
                             } label: {
                                 Image(systemName: isThisSpeaking ? "stop.fill" : "speaker.wave.2")
+                                    .foregroundStyle(isThisSpeaking ? Color.accentColor : .secondary)
                             }
-                            .buttonStyle(.bordered)
+                            .buttonStyle(.borderless)
                             .controlSize(.small)
                             .accessibilityLabel(L10n.tr(isThisSpeaking ? "trans.popup.stop_speak" : "trans.popup.speak", language: lang))
                             .help(L10n.tr(isThisSpeaking ? "trans.popup.stop_speak" : "trans.popup.speak", language: lang))
@@ -403,13 +400,14 @@ public struct VocabularyView: View {
                                 coordinator.removeVocabulary(item.id)
                             } label: {
                                 Image(systemName: "trash")
+                                    .foregroundStyle(.secondary)
                             }
                             .buttonStyle(.borderless)
                             .controlSize(.small)
                             .accessibilityLabel(L10n.tr("common.delete", language: lang))
                             .help(L10n.tr("common.delete", language: lang))
                         }
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 5)
                     }
                 }
                 .listStyle(.inset)
