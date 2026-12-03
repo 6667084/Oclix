@@ -39,6 +39,8 @@ public final class HoverLookupMonitor {
     private var lastPermissionNoticeAt: Date = .distantPast
     private var activeHoverSessionID: UUID?
     private var hoverDebounceTask: Task<Void, Never>?
+    private var holdDismissTask: Task<Void, Never>?
+    private var isAwaitingDelayedHoldDismiss = false
 
     // Double-tap modifier capture-translate tracking
     private var isDoubleTapCandidateDown = false
@@ -55,6 +57,7 @@ public final class HoverLookupMonitor {
     public var hoverEnabled: Bool = false
     public var triggerKey: HoverTriggerKey = .control
     public var triggerMode: HoverTriggerMode = .holdContinuous
+    public var hoverDismissDelaySeconds: TimeInterval = 2.0
     public var doubleTapCaptureKey: DoubleTapModifierKey = .control
     public var preferredOCRLanguages: [String] = ["zh-Hans", "en-US"]
     public var preferSelectedText: Bool = true
@@ -80,6 +83,7 @@ public final class HoverLookupMonitor {
         hoverEnabled = settings.enableTranslationModule && settings.translation.hoverEnabled
         triggerKey = settings.translation.hoverTriggerKey
         triggerMode = settings.translation.hoverTriggerMode
+        hoverDismissDelaySeconds = min(10.0, max(0.0, settings.translation.hoverDismissDelaySeconds))
         doubleTapCaptureKey = settings.enableTranslationModule ? settings.translation.captureTranslateDoubleTapKey : .disabled
         preferredOCRLanguages = settings.ocr.preferredLanguages
         preferSelectedText = settings.translation.selectionTranslateEnabled
@@ -117,6 +121,9 @@ public final class HoverLookupMonitor {
     /// Called when the translation popup is dismissed externally (ESC / click outside) so sticky mouse monitors
     /// detach immediately and the user can immediately re-lookup the same word.
     public func notifyPopupDismissedExternally() {
+        holdDismissTask?.cancel()
+        holdDismissTask = nil
+        isAwaitingDelayedHoldDismiss = false
         activeHoverSessionID = nil
         lastLookedUpText = ""
         syncMouseMoveMonitors()
@@ -224,6 +231,9 @@ public final class HoverLookupMonitor {
         isMonitoringActive = false
         hoverDebounceTask?.cancel()
         hoverDebounceTask = nil
+        holdDismissTask?.cancel()
+        holdDismissTask = nil
+        isAwaitingDelayedHoldDismiss = false
         let sidToDismiss = activeHoverSessionID
         activeHoverSessionID = nil
         detachMouseMoveMonitors()
@@ -257,6 +267,7 @@ public final class HoverLookupMonitor {
         let needsMove = isMonitoringActive && hoverEnabled && (
             (isTriggerDown && triggerMode == .holdContinuous)
             || (!isTriggerDown && triggerMode == .shortPressSticky && activeHoverSessionID != nil)
+            || (!isTriggerDown && isAwaitingDelayedHoldDismiss && activeHoverSessionID != nil)
         )
         if needsMove {
             if globalMoveMonitor == nil {
@@ -296,6 +307,9 @@ public final class HoverLookupMonitor {
         lastLookedUpText = ""
         hoverDebounceTask?.cancel()
         hoverDebounceTask = nil
+        holdDismissTask?.cancel()
+        holdDismissTask = nil
+        isAwaitingDelayedHoldDismiss = false
         if let sid = activeHoverSessionID {
             activeHoverSessionID = nil
             onHoverDismissRequested?(sid)
@@ -450,9 +464,12 @@ public final class HoverLookupMonitor {
             }
 
             if isOnlyHoverKey && !isTriggerDown {
-                // Cancel any pending tapSingle delayed lookup from a first tap before starting tap 2 / new press
+                // Cancel any pending tapSingle delayed lookup or delayed hold-dismiss before starting new press
                 hoverDebounceTask?.cancel()
                 hoverDebounceTask = nil
+                holdDismissTask?.cancel()
+                holdDismissTask = nil
+                isAwaitingDelayedHoldDismiss = false
 
                 isTriggerDown = true
                 triggerPhysicalKeyCode = physicalCode
@@ -526,12 +543,51 @@ public final class HoverLookupMonitor {
         gestureDirty = false
         hoverDebounceTask?.cancel()
         hoverDebounceTask = nil
+        holdDismissTask?.cancel()
+        holdDismissTask = nil
+        isAwaitingDelayedHoldDismiss = false
         lastLookedUpText = ""
         if let sid = activeHoverSessionID {
             activeHoverSessionID = nil
             onHoverDismissRequested?(sid)
         }
         syncMouseMoveMonitors()
+    }
+
+    private func scheduleHoldDismiss(for sessionID: UUID) {
+        holdDismissTask?.cancel()
+        holdDismissTask = nil
+        let delay = hoverDismissDelaySeconds
+        guard delay > 0.01 else {
+            isAwaitingDelayedHoldDismiss = false
+            if activeHoverSessionID == sessionID {
+                activeHoverSessionID = nil
+                onHoverDismissRequested?(sessionID)
+            }
+            syncMouseMoveMonitors()
+            return
+        }
+        if isPointInsideActivePopup?(NSEvent.mouseLocation) == true {
+            // Cursor is already inside the translation card (e.g. saving vocabulary): keep visible until cursor leaves
+            return
+        }
+        holdDismissTask = Task { @MainActor [weak self] in
+            let ms = Int((delay * 1000.0).rounded())
+            try? await Task.sleep(for: .milliseconds(ms))
+            guard !Task.isCancelled, let self else { return }
+            guard !self.isTriggerDown, self.isAwaitingDelayedHoldDismiss, self.activeHoverSessionID == sessionID else {
+                return
+            }
+            if self.isPointInsideActivePopup?(NSEvent.mouseLocation) == true {
+                self.holdDismissTask = nil
+                return
+            }
+            self.holdDismissTask = nil
+            self.isAwaitingDelayedHoldDismiss = false
+            self.activeHoverSessionID = nil
+            self.syncMouseMoveMonitors()
+            self.onHoverDismissRequested?(sessionID)
+        }
     }
 
     private func handleTriggerRelease() {
@@ -547,9 +603,18 @@ public final class HoverLookupMonitor {
             hoverDebounceTask = nil
             lastLookedUpText = ""
             if let sid = activeHoverSessionID {
-                activeHoverSessionID = nil
-                onHoverDismissRequested?(sid)
+                if hoverDismissDelaySeconds <= 0.01 {
+                    holdDismissTask?.cancel()
+                    holdDismissTask = nil
+                    isAwaitingDelayedHoldDismiss = false
+                    activeHoverSessionID = nil
+                    onHoverDismissRequested?(sid)
+                } else {
+                    isAwaitingDelayedHoldDismiss = true
+                    scheduleHoldDismiss(for: sid)
+                }
             }
+            syncMouseMoveMonitors()
 
         case .tapSingle:
             if !wasDirty && heldDuration <= 0.55 {
@@ -587,6 +652,14 @@ public final class HoverLookupMonitor {
             let moveDebounceMs = isOnlineEngine ? 280 : 160
             if moved > moveThreshold {
                 scheduleHoverLookup(at: current, delayMs: moveDebounceMs)
+            }
+        } else if hoverEnabled && !isTriggerDown && isAwaitingDelayedHoldDismiss, let sid = activeHoverSessionID {
+            if isPointInsideActivePopup?(current) == true {
+                // Pause auto-dismiss while pointer interacts with the card (e.g. clicking Save Vocabulary / Speak / Copy)
+                holdDismissTask?.cancel()
+                holdDismissTask = nil
+            } else if holdDismissTask == nil {
+                scheduleHoldDismiss(for: sid)
             }
         } else if hoverEnabled && !isTriggerDown && triggerMode == .shortPressSticky, let sid = activeHoverSessionID {
             if isPointInsideActivePopup?(current) == true {

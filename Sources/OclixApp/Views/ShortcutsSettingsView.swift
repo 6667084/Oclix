@@ -211,7 +211,7 @@ public struct ShortcutsSettingsView: View {
             case .captureTranslate, .selectionTranslate, .toggleHoverTranslate:
                 if coordinator.settings.enableTranslationModule { active[action] = combo }
             case .unifiedCapture:
-                if coordinator.settings.enableOCRModule || coordinator.settings.enableTranslationModule { active[action] = combo }
+                active[action] = combo
             }
         }
         return active

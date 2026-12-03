@@ -6,6 +6,7 @@ public struct BackupAndUpdateView: View {
     @ObservedObject public var coordinator: AppCoordinator
     @ObservedObject private var updater = UpdateManager.shared
     @State private var confirmingResetDefaults = false
+    @State private var mirrorPrefixDraft: String = ""
 
     public init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
@@ -89,8 +90,44 @@ public struct BackupAndUpdateView: View {
                     }
 
                     updateStatusView
+
+                    Divider()
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Text(L10n.tr("update.mirror_prefix", language: lang))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button(L10n.tr("update.mirror_reset", language: lang)) {
+                                mirrorPrefixDraft = "https://gh-proxy.com/"
+                                coordinator.updateSettings { $0.updateMirrorPrefix = "https://gh-proxy.com/" }
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption)
+                        }
+                        HStack(spacing: 8) {
+                            TextField("https://gh-proxy.com/", text: $mirrorPrefixDraft)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12, design: .monospaced))
+                                .onSubmit { commitMirrorPrefix() }
+                            Button(L10n.tr("common.ok", language: lang)) {
+                                commitMirrorPrefix()
+                            }
+                            .controlSize(.small)
+                        }
+                        Text(L10n.tr("update.mirror_hint", language: lang))
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
                 }
                 .padding(.vertical, 2)
+                .onAppear {
+                    mirrorPrefixDraft = coordinator.settings.updateMirrorPrefix
+                }
+                .onDisappear {
+                    commitMirrorPrefix()
+                }
             }
 
             Section(L10n.tr("settings.section.backup", language: lang)) {
@@ -211,7 +248,11 @@ public struct BackupAndUpdateView: View {
                 }
 
                 Button {
-                    updater.installUpdateAndRestart(info, language: lang)
+                    updater.installUpdateAndRestart(
+                        info,
+                        language: lang,
+                        mirrorPrefix: coordinator.settings.updateMirrorPrefix
+                    )
                 } label: {
                     Label(
                         L10n.tr("update.install_restart", language: lang, info.version.description),
@@ -274,20 +315,63 @@ public struct BackupAndUpdateView: View {
             }
 
         case .failed(let msg, let retryInfo):
-            HStack(spacing: 10) {
-                Label(L10n.tr("update.failed", language: lang, msg), systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                Spacer()
-                Button(L10n.tr("common.retry", language: lang)) {
-                    if let retryInfo {
-                        updater.installUpdateAndRestart(retryInfo, language: lang)
-                    } else {
-                        Task { await updater.checkForUpdates(userInitiated: true, language: lang) }
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    Label(L10n.tr("update.failed", language: lang, msg), systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button(L10n.tr("common.retry", language: lang)) {
+                        if let retryInfo {
+                            updater.installUpdateAndRestart(
+                                retryInfo,
+                                language: lang,
+                                mirrorPrefix: coordinator.settings.updateMirrorPrefix
+                            )
+                        } else {
+                            Task { await updater.checkForUpdates(userInitiated: true, language: lang) }
+                        }
+                    }
+                    .controlSize(.small)
+                }
+                if let retryInfo {
+                    HStack(spacing: 12) {
+                        Link(
+                            L10n.tr("update.download_via_mirror", language: lang),
+                            destination: updater.preferredManualDownloadURL(
+                                for: retryInfo,
+                                mirrorPrefix: coordinator.settings.updateMirrorPrefix
+                            )
+                        )
+                        .font(.caption.weight(.medium))
+
+                        Link(
+                            L10n.tr("update.view_release", language: lang),
+                            destination: retryInfo.releasePageURL
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     }
                 }
-                .controlSize(.small)
             }
+        }
+    }
+
+    private func commitMirrorPrefix() {
+        let trimmed = mirrorPrefixDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized: String
+        if trimmed.isEmpty {
+            normalized = ""
+        } else if let valid = UpdateTrustPolicy.normalizedMirrorPrefix(trimmed) {
+            normalized = valid
+        } else {
+            mirrorPrefixDraft = coordinator.settings.updateMirrorPrefix
+            return
+        }
+        mirrorPrefixDraft = normalized
+        if coordinator.settings.updateMirrorPrefix != normalized {
+            coordinator.updateSettings { $0.updateMirrorPrefix = normalized }
         }
     }
 

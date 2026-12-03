@@ -29,6 +29,8 @@ public struct OCRSettings: Codable, Equatable, Sendable {
     public var formattingMode: TextFormattingMode
     public var normalizeCJKSpacing: Bool
     public var freezeScreenOnCapture: Bool
+    public var captureAutoSnapEnabled: Bool
+    public var captureSnapHoverSeconds: Double
     public var detectBarcodesAndQR: Bool
     public var promptOpenQRLinks: Bool
     public var preferredLanguages: [String]
@@ -40,6 +42,8 @@ public struct OCRSettings: Codable, Equatable, Sendable {
         formattingMode: TextFormattingMode = .smartParagraph,
         normalizeCJKSpacing: Bool = true,
         freezeScreenOnCapture: Bool = true,
+        captureAutoSnapEnabled: Bool = true,
+        captureSnapHoverSeconds: Double = 0.5,
         detectBarcodesAndQR: Bool = true,
         promptOpenQRLinks: Bool = true,
         preferredLanguages: [String] = ["zh-Hans", "en-US", "zh-Hant", "ja-JP", "ko-KR"],
@@ -50,6 +54,8 @@ public struct OCRSettings: Codable, Equatable, Sendable {
         self.formattingMode = formattingMode
         self.normalizeCJKSpacing = normalizeCJKSpacing
         self.freezeScreenOnCapture = freezeScreenOnCapture
+        self.captureAutoSnapEnabled = captureAutoSnapEnabled
+        self.captureSnapHoverSeconds = min(2.0, max(0.1, captureSnapHoverSeconds))
         self.detectBarcodesAndQR = detectBarcodesAndQR
         self.promptOpenQRLinks = promptOpenQRLinks
         self.preferredLanguages = preferredLanguages
@@ -59,6 +65,7 @@ public struct OCRSettings: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case feedbackMode, formattingMode, normalizeCJKSpacing, freezeScreenOnCapture
+        case captureAutoSnapEnabled, captureSnapHoverSeconds
         case detectBarcodesAndQR, promptOpenQRLinks, preferredLanguages, customWords, playCaptureSound
     }
 
@@ -68,6 +75,9 @@ public struct OCRSettings: Codable, Equatable, Sendable {
         formattingMode = try c.decodeIfPresent(TextFormattingMode.self, forKey: .formattingMode) ?? .smartParagraph
         normalizeCJKSpacing = try c.decodeIfPresent(Bool.self, forKey: .normalizeCJKSpacing) ?? true
         freezeScreenOnCapture = try c.decodeIfPresent(Bool.self, forKey: .freezeScreenOnCapture) ?? true
+        captureAutoSnapEnabled = try c.decodeIfPresent(Bool.self, forKey: .captureAutoSnapEnabled) ?? true
+        let decodedSnap = try c.decodeIfPresent(Double.self, forKey: .captureSnapHoverSeconds) ?? 0.5
+        captureSnapHoverSeconds = min(2.0, max(0.1, decodedSnap))
         detectBarcodesAndQR = try c.decodeIfPresent(Bool.self, forKey: .detectBarcodesAndQR) ?? true
         promptOpenQRLinks = try c.decodeIfPresent(Bool.self, forKey: .promptOpenQRLinks) ?? true
         preferredLanguages = try c.decodeIfPresent([String].self, forKey: .preferredLanguages)
@@ -96,6 +106,7 @@ public struct TranslationSettings: Codable, Equatable, Sendable {
     public var hoverEnabled: Bool
     public var hoverTriggerKey: HoverTriggerKey
     public var hoverTriggerMode: HoverTriggerMode
+    public var hoverDismissDelaySeconds: Double
     public var captureTranslateDoubleTapKey: DoubleTapModifierKey
     public var selectionTranslateEnabled: Bool
     public var showDictionaryDefinitions: Bool
@@ -112,6 +123,7 @@ public struct TranslationSettings: Codable, Equatable, Sendable {
         hoverEnabled: Bool = true,
         hoverTriggerKey: HoverTriggerKey = .control,
         hoverTriggerMode: HoverTriggerMode = .holdContinuous,
+        hoverDismissDelaySeconds: Double = 2.0,
         captureTranslateDoubleTapKey: DoubleTapModifierKey = .control,
         selectionTranslateEnabled: Bool = true,
         showDictionaryDefinitions: Bool = true,
@@ -128,6 +140,7 @@ public struct TranslationSettings: Codable, Equatable, Sendable {
         self.hoverEnabled = hoverEnabled
         self.hoverTriggerKey = hoverTriggerKey
         self.hoverTriggerMode = hoverTriggerMode
+        self.hoverDismissDelaySeconds = min(10.0, max(0.0, hoverDismissDelaySeconds))
         self.captureTranslateDoubleTapKey = captureTranslateDoubleTapKey
         self.selectionTranslateEnabled = selectionTranslateEnabled
         self.showDictionaryDefinitions = showDictionaryDefinitions
@@ -138,7 +151,7 @@ public struct TranslationSettings: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case engine, enabledEngines, directionMode, fixedSourceLanguage, fixedTargetLanguage
-        case hoverEnabled, hoverTriggerKey, hoverTriggerMode, captureTranslateDoubleTapKey
+        case hoverEnabled, hoverTriggerKey, hoverTriggerMode, hoverDismissDelaySeconds, captureTranslateDoubleTapKey
         case selectionTranslateEnabled, showDictionaryDefinitions, autoSpeakWords, speechAccent, onlineConfig
     }
 
@@ -155,6 +168,8 @@ public struct TranslationSettings: Codable, Equatable, Sendable {
         hoverEnabled = try c.decodeIfPresent(Bool.self, forKey: .hoverEnabled) ?? true
         hoverTriggerKey = try c.decodeIfPresent(HoverTriggerKey.self, forKey: .hoverTriggerKey) ?? .control
         hoverTriggerMode = try c.decodeIfPresent(HoverTriggerMode.self, forKey: .hoverTriggerMode) ?? .holdContinuous
+        let decodedDelay = try c.decodeIfPresent(Double.self, forKey: .hoverDismissDelaySeconds) ?? 2.0
+        hoverDismissDelaySeconds = min(10.0, max(0.0, decodedDelay))
         captureTranslateDoubleTapKey = try c.decodeIfPresent(DoubleTapModifierKey.self, forKey: .captureTranslateDoubleTapKey) ?? .control
         selectionTranslateEnabled = try c.decodeIfPresent(Bool.self, forKey: .selectionTranslateEnabled) ?? true
         showDictionaryDefinitions = try c.decodeIfPresent(Bool.self, forKey: .showDictionaryDefinitions) ?? true
@@ -227,6 +242,7 @@ public struct OclixSettings: Codable, Equatable, Sendable {
 
     // Auto-updates & External Automation Safety
     public var autoCheckUpdates: Bool
+    public var updateMirrorPrefix: String
     public var allowExternalSensitiveURLActions: Bool
 
     // Independent module toggles
@@ -254,6 +270,7 @@ public struct OclixSettings: Codable, Equatable, Sendable {
         launchAtLogin: Bool = false,
         hasCompletedOnboarding: Bool = false,
         autoCheckUpdates: Bool = true,
+        updateMirrorPrefix: String = "https://gh-proxy.com/",
         allowExternalSensitiveURLActions: Bool = false,
         enableRightClickModule: Bool = true,
         enableOCRModule: Bool = true,
@@ -272,6 +289,7 @@ public struct OclixSettings: Codable, Equatable, Sendable {
         self.launchAtLogin = launchAtLogin
         self.hasCompletedOnboarding = hasCompletedOnboarding
         self.autoCheckUpdates = autoCheckUpdates
+        self.updateMirrorPrefix = updateMirrorPrefix
         self.allowExternalSensitiveURLActions = allowExternalSensitiveURLActions
         self.enableRightClickModule = enableRightClickModule
         self.enableOCRModule = enableOCRModule
@@ -286,7 +304,7 @@ public struct OclixSettings: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case version, language, appearance, showDockIcon, launchAtLogin, hasCompletedOnboarding
-        case autoCheckUpdates, allowExternalSensitiveURLActions
+        case autoCheckUpdates, updateMirrorPrefix, allowExternalSensitiveURLActions
         case enableRightClickModule, enableOCRModule, enableTranslationModule
         case saveHistory, historyRetentionDays, shortcuts, rightClick, ocr, translation
     }
@@ -300,6 +318,7 @@ public struct OclixSettings: Codable, Equatable, Sendable {
         launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
         hasCompletedOnboarding = try c.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding) ?? false
         autoCheckUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
+        updateMirrorPrefix = try c.decodeIfPresent(String.self, forKey: .updateMirrorPrefix) ?? "https://gh-proxy.com/"
         allowExternalSensitiveURLActions = try c.decodeIfPresent(Bool.self, forKey: .allowExternalSensitiveURLActions) ?? false
         enableRightClickModule = try c.decodeIfPresent(Bool.self, forKey: .enableRightClickModule) ?? true
         enableOCRModule = try c.decodeIfPresent(Bool.self, forKey: .enableOCRModule) ?? true
@@ -329,6 +348,7 @@ public struct OclixSettings: Codable, Equatable, Sendable {
             enableTranslateBridge: enableTranslationModule,
             language: language,
             iconStyle: rightClick.iconStyle,
+            sectionOrder: RightClickSectionKind.normalize(rightClick.sectionOrder),
             newFilePlacement: rightClick.newFilePlacement,
             quickFoldersPlacement: rightClick.quickFoldersPlacement,
             customShellPlacement: rightClick.customShellPlacement,

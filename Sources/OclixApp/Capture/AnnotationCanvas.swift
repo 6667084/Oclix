@@ -1,11 +1,27 @@
 import AppKit
+import CoreImage
 import Foundation
 
 public enum AnnotationTool: String, CaseIterable, Sendable {
     case none
     case rectangle
+    case ellipse
     case arrow
+    case line
+    case pen
+    case highlighter
+    case number
+    case text
+    case emoji
     case mosaic
+}
+
+public enum MosaicStyle: String, CaseIterable, Codable, Sendable, Identifiable {
+    case pixelate
+    case blur
+    case solidPrivacy
+
+    public var id: String { rawValue }
 }
 
 public enum AnnotationRenderError: LocalizedError, Sendable {
@@ -25,33 +41,134 @@ public enum AnnotationRenderError: LocalizedError, Sendable {
     }
 }
 
-public struct AnnotationElement: Identifiable, Sendable {
+public struct AnnotationElement: Identifiable, Sendable, Equatable {
     public let id: UUID
     public let tool: AnnotationTool
     /// Coordinates normalized in [0, 1] relative to the selected screenshot region (AppKit bottom-left origin).
     public var startNormalized: CGPoint
     public var endNormalized: CGPoint
+    /// Normalized path points for freehand `.pen` and `.highlighter`.
+    public var pointsNormalized: [CGPoint]
     public var strokeHex: String
     public var lineWidth: CGFloat
+    /// Text content for `.text` or Emoji string for `.emoji`.
+    public var text: String
+    /// System font family name for `.text` (empty string means macOS system default font).
+    public var fontFamily: String
+    /// Logical point size for `.text` or `.emoji`.
+    public var fontSize: CGFloat
+    /// Underline styling for `.text`.
+    public var isUnderlined: Bool
+    /// Ordinal label for `.number`.
+    public var sequenceNumber: Int
+    /// Mosaic mode & block size for `.mosaic`.
+    public var mosaicStyle: MosaicStyle
+    public var mosaicBlockSize: CGFloat
 
     public init(
         id: UUID = UUID(),
         tool: AnnotationTool,
         startNormalized: CGPoint,
         endNormalized: CGPoint,
+        pointsNormalized: [CGPoint] = [],
         strokeHex: String = "#FF3B30",
-        lineWidth: CGFloat = 3.0
+        lineWidth: CGFloat = 3.0,
+        text: String = "",
+        fontFamily: String = "",
+        fontSize: CGFloat = 20.0,
+        isUnderlined: Bool = false,
+        sequenceNumber: Int = 1,
+        mosaicStyle: MosaicStyle = .pixelate,
+        mosaicBlockSize: CGFloat = 14.0
     ) {
         self.id = id
         self.tool = tool
         self.startNormalized = startNormalized
         self.endNormalized = endNormalized
+        self.pointsNormalized = pointsNormalized
         self.strokeHex = strokeHex
         self.lineWidth = lineWidth
+        self.text = text
+        self.fontFamily = fontFamily
+        self.fontSize = fontSize
+        self.isUnderlined = isUnderlined
+        self.sequenceNumber = sequenceNumber
+        self.mosaicStyle = mosaicStyle
+        self.mosaicBlockSize = mosaicBlockSize
     }
 }
 
 public enum AnnotationRenderer {
+    // CIContext is documented by Apple as thread-safe for concurrent rendering
+    nonisolated(unsafe) private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+
+    public static let colorPresets: [String] = [
+        "#FF3B30", // Red
+        "#FF9500", // Orange
+        "#FFCC00", // Yellow
+        "#34C759", // Green
+        "#007AFF", // Blue
+        "#AF52DE", // Purple
+        "#FFFFFF", // White
+        "#1C1C1E"  // Near-Black
+    ]
+
+    public static let emojiPresets: [String] = [
+        "😀", "😂", "😍", "🤔", "😎", "😭",
+        "👍", "👎", "👏", "🙏", "👌", "✍️",
+        "🔥", "✨", "⭐", "❤️", "💡", "📌",
+        "✅", "❌", "⚠️", "🚀", "👀", "🎉"
+    ]
+
+    public static func color(fromHex hex: String, alpha: CGFloat = 1.0) -> NSColor {
+        let cleaned = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        var rgb: UInt64 = 0
+        guard cleaned.count == 6, Scanner(string: cleaned).scanHexInt64(&rgb) else {
+            return NSColor(red: 1.0, green: 0.23, blue: 0.19, alpha: alpha)
+        }
+        let r = CGFloat((rgb >> 16) & 0xFF) / 255.0
+        let g = CGFloat((rgb >> 8) & 0xFF) / 255.0
+        let b = CGFloat(rgb & 0xFF) / 255.0
+        return NSColor(srgbRed: r, green: g, blue: b, alpha: alpha)
+    }
+
+    public static func resolveFont(family: String, size: CGFloat, weight: NSFont.Weight = .medium) -> NSFont {
+        let clampedSize = max(8, size)
+        let trimmed = family.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            if let font = NSFontManager.shared.font(withFamily: trimmed, traits: [], weight: 5, size: clampedSize) {
+                return font
+            }
+            if let font = NSFont(name: trimmed, size: clampedSize) {
+                return font
+            }
+        }
+        return NSFont.systemFont(ofSize: clampedSize, weight: weight)
+    }
+
+    public static func textAttributes(
+        for item: AnnotationElement,
+        pixelScale: CGFloat
+    ) -> [NSAttributedString.Key: Any] {
+        let font = resolveFont(family: item.fontFamily, size: item.fontSize * pixelScale, weight: .semibold)
+        let color = color(fromHex: item.strokeHex)
+        let shadow = NSShadow()
+        shadow.shadowOffset = NSSize(width: 0, height: -1 * pixelScale)
+        shadow.shadowBlurRadius = 2.0 * pixelScale
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.45)
+
+        var attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: color,
+            .shadow: shadow
+        ]
+        if item.isUnderlined {
+            attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+            attrs[.underlineColor] = color
+        }
+        return attrs
+    }
+
     /// Renders ONLY privacy redactions (`.mosaic`) as 100% opaque solid blocks (zero derived pixels)
     /// so redacted content can NEVER leak into Vision OCR or online translation engines.
     public static func renderPrivacyRedactedOnly(
@@ -76,12 +193,12 @@ public enum AnnotationRenderer {
         return result
     }
 
-    /// Composites rectangles, arrows, and 100% irreversible opaque solid privacy redactions onto a cropped CGImage.
-    /// NEVER retains pixelated original-image data in redacted regions, NEVER skips degenerate redactions silently,
-    /// and NEVER silently falls back to the unredacted base image if compositing fails.
+    /// Composites all screenshot annotations (shapes, pen, highlighter, text with system font & underline,
+    /// emojis, sequence badges, and mosaic/blur/privacy redactions) onto a cropped CGImage.
     public static func renderComposite(
         baseImage: CGImage,
-        annotations: [AnnotationElement]
+        annotations: [AnnotationElement],
+        logicalSelectionSize: CGSize? = nil
     ) throws -> CGImage {
         guard !annotations.isEmpty else { return baseImage }
 
@@ -89,36 +206,341 @@ public enum AnnotationRenderer {
         let fullRect = CGRect(x: 0, y: 0, width: width, height: height)
         ctx.draw(baseImage, in: fullRect)
 
-        let hasRedaction = annotations.contains(where: { $0.tool == .mosaic })
-        let scaleFactor = max(1.0, CGFloat(width) / 600.0)
+        let hasPrivacyRedaction = annotations.contains(where: { $0.tool == .mosaic && $0.mosaicStyle == .solidPrivacy })
+        let pixelScale: CGFloat
+        if let logical = logicalSelectionSize, logical.width > 1 {
+            pixelScale = max(1.0, CGFloat(width) / logical.width)
+        } else {
+            pixelScale = max(1.0, CGFloat(width) / 600.0)
+        }
 
         for item in annotations {
-            let p1 = CGPoint(x: item.startNormalized.x * CGFloat(width), y: item.startNormalized.y * CGFloat(height))
-            let p2 = CGPoint(x: item.endNormalized.x * CGFloat(width), y: item.endNormalized.y * CGFloat(height))
-
-            switch item.tool {
-            case .none:
-                break
-            case .mosaic:
-                let rect = try outwardRedactionPixelRect(for: item, width: width, height: height)
-                drawOpaqueRedactionBlock(in: ctx, rect: rect)
-            case .rectangle:
-                let rect = pixelRect(for: item, width: width, height: height)
-                ctx.saveGState()
-                ctx.setStrokeColor(CGColor(red: 1.0, green: 0.23, blue: 0.19, alpha: 1.0))
-                ctx.setLineWidth(item.lineWidth * scaleFactor)
-                ctx.setLineJoin(.round)
-                ctx.stroke(rect)
-                ctx.restoreGState()
-            case .arrow:
-                drawArrow(in: ctx, from: p1, to: p2, lineWidth: item.lineWidth * scaleFactor)
-            }
+            try drawElement(
+                item,
+                in: ctx,
+                canvasRect: fullRect,
+                baseImage: baseImage,
+                pixelScale: pixelScale,
+                strictPrivacyRedaction: true
+            )
         }
 
         guard let output = ctx.makeImage() else {
-            throw hasRedaction ? AnnotationRenderError.redactionFailed : AnnotationRenderError.imageExportFailed
+            throw hasPrivacyRedaction ? AnnotationRenderError.redactionFailed : AnnotationRenderError.imageExportFailed
         }
         return output
+    }
+
+    /// Draws an annotation element inside either an offscreen pixel CGContext (export) or live NSView CGContext (preview).
+    public static func drawElement(
+        _ item: AnnotationElement,
+        in ctx: CGContext,
+        canvasRect: CGRect,
+        baseImage: CGImage?,
+        pixelScale: CGFloat,
+        strictPrivacyRedaction: Bool
+    ) throws {
+        let p1 = CGPoint(
+            x: canvasRect.minX + item.startNormalized.x * canvasRect.width,
+            y: canvasRect.minY + item.startNormalized.y * canvasRect.height
+        )
+        let p2 = CGPoint(
+            x: canvasRect.minX + item.endNormalized.x * canvasRect.width,
+            y: canvasRect.minY + item.endNormalized.y * canvasRect.height
+        )
+        let rect = CGRect(
+            x: min(p1.x, p2.x),
+            y: min(p1.y, p2.y),
+            width: abs(p2.x - p1.x),
+            height: abs(p2.y - p1.y)
+        )
+        let strokeColor = color(fromHex: item.strokeHex).cgColor
+        let lw = max(1.0, item.lineWidth * pixelScale)
+
+        switch item.tool {
+        case .none:
+            break
+
+        case .mosaic:
+            switch item.mosaicStyle {
+            case .solidPrivacy:
+                if strictPrivacyRedaction {
+                    let redactionRect = try outwardRedactionPixelRect(
+                        for: item,
+                        width: Int(canvasRect.width),
+                        height: Int(canvasRect.height)
+                    )
+                    drawOpaqueRedactionBlock(in: ctx, rect: redactionRect)
+                } else {
+                    ctx.saveGState()
+                    ctx.setFillColor(NSColor(red: 0.06, green: 0.06, blue: 0.07, alpha: 1.0).cgColor)
+                    ctx.fill(rect)
+                    ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.75).cgColor)
+                    ctx.setLineDash(phase: 0, lengths: [4, 4])
+                    ctx.stroke(rect)
+                    ctx.restoreGState()
+                }
+
+            case .pixelate:
+                guard rect.width >= 2, rect.height >= 2 else {
+                    if strictPrivacyRedaction { throw AnnotationRenderError.redactionFailed }
+                    return
+                }
+                if let base = baseImage,
+                   let pixelated = makeFilteredRegion(
+                    baseImage: base,
+                    normalizedRect: normalizedRect(for: item),
+                    style: .pixelate,
+                    intensity: max(6.0, item.mosaicBlockSize * pixelScale)
+                   ) {
+                    ctx.saveGState()
+                    ctx.interpolationQuality = .none
+                    ctx.draw(pixelated, in: rect)
+                    ctx.restoreGState()
+                } else {
+                    drawCheckerboardFallback(in: ctx, rect: rect, cellSize: max(6, item.mosaicBlockSize * pixelScale * 0.6))
+                }
+
+            case .blur:
+                guard rect.width >= 2, rect.height >= 2 else {
+                    if strictPrivacyRedaction { throw AnnotationRenderError.redactionFailed }
+                    return
+                }
+                if let base = baseImage,
+                   let blurred = makeFilteredRegion(
+                    baseImage: base,
+                    normalizedRect: normalizedRect(for: item),
+                    style: .blur,
+                    intensity: max(6.0, item.mosaicBlockSize * pixelScale * 0.9)
+                   ) {
+                    ctx.saveGState()
+                    ctx.draw(blurred, in: rect)
+                    ctx.restoreGState()
+                } else {
+                    ctx.saveGState()
+                    ctx.setFillColor(NSColor.gray.withAlphaComponent(0.65).cgColor)
+                    ctx.fill(rect)
+                    ctx.restoreGState()
+                }
+            }
+
+        case .rectangle:
+            ctx.saveGState()
+            ctx.setStrokeColor(strokeColor)
+            ctx.setLineWidth(lw)
+            ctx.setLineJoin(.round)
+            ctx.stroke(rect)
+            ctx.restoreGState()
+
+        case .ellipse:
+            ctx.saveGState()
+            ctx.setStrokeColor(strokeColor)
+            ctx.setLineWidth(lw)
+            ctx.strokeEllipse(in: rect)
+            ctx.restoreGState()
+
+        case .line:
+            ctx.saveGState()
+            ctx.setStrokeColor(strokeColor)
+            ctx.setLineWidth(lw)
+            ctx.setLineCap(.round)
+            ctx.beginPath()
+            ctx.move(to: p1)
+            ctx.addLine(to: p2)
+            ctx.strokePath()
+            ctx.restoreGState()
+
+        case .arrow:
+            drawArrow(in: ctx, from: p1, to: p2, lineWidth: lw, color: strokeColor)
+
+        case .pen:
+            let pts = item.pointsNormalized.map {
+                CGPoint(
+                    x: canvasRect.minX + $0.x * canvasRect.width,
+                    y: canvasRect.minY + $0.y * canvasRect.height
+                )
+            }
+            drawSmoothStroke(in: ctx, points: pts, color: strokeColor, lineWidth: lw)
+
+        case .highlighter:
+            let pts = item.pointsNormalized.map {
+                CGPoint(
+                    x: canvasRect.minX + $0.x * canvasRect.width,
+                    y: canvasRect.minY + $0.y * canvasRect.height
+                )
+            }
+            let hiColor = color(fromHex: item.strokeHex, alpha: 0.36).cgColor
+            drawSmoothStroke(in: ctx, points: pts, color: hiColor, lineWidth: max(12.0 * pixelScale, lw * 4.2))
+
+        case .number:
+            let radius = max(12.0 * pixelScale, (11.0 + item.lineWidth * 1.4) * pixelScale)
+            let circleRect = CGRect(x: p1.x - radius, y: p1.y - radius, width: radius * 2, height: radius * 2)
+            ctx.saveGState()
+            ctx.setFillColor(strokeColor)
+            ctx.fillEllipse(in: circleRect)
+            ctx.setStrokeColor(NSColor.white.cgColor)
+            ctx.setLineWidth(max(1.5, 1.8 * pixelScale))
+            ctx.strokeEllipse(in: circleRect)
+            ctx.restoreGState()
+
+            let label = "\(item.sequenceNumber)" as NSString
+            let numAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: radius * 1.15, weight: .bold),
+                .foregroundColor: item.strokeHex.uppercased() == "#FFFFFF" ? NSColor.black : NSColor.white
+            ]
+            let sz = label.size(withAttributes: numAttrs)
+            let drawPt = CGPoint(x: p1.x - sz.width / 2, y: p1.y - sz.height / 2)
+            drawNSString(label, at: drawPt, attributes: numAttrs, in: ctx)
+
+        case .text:
+            let trimmed = item.text
+            guard !trimmed.isEmpty else { return }
+            let attrs = textAttributes(for: item, pixelScale: pixelScale)
+            let nsText = trimmed as NSString
+            let drawPt = CGPoint(x: p1.x, y: p1.y)
+            drawNSString(nsText, at: drawPt, attributes: attrs, in: ctx)
+
+        case .emoji:
+            let emojiStr = item.text
+            guard !emojiStr.isEmpty else { return }
+            let font = NSFont.systemFont(ofSize: max(14, item.fontSize * pixelScale))
+            let attrs: [NSAttributedString.Key: Any] = [.font: font]
+            let nsEmoji = emojiStr as NSString
+            let sz = nsEmoji.size(withAttributes: attrs)
+            let drawPt = CGPoint(x: p1.x - sz.width / 2, y: p1.y - sz.height / 2)
+            drawNSString(nsEmoji, at: drawPt, attributes: attrs, in: ctx)
+        }
+    }
+
+    private static func drawNSString(
+        _ text: NSString,
+        at point: CGPoint,
+        attributes: [NSAttributedString.Key: Any],
+        in ctx: CGContext
+    ) {
+        NSGraphicsContext.saveGraphicsState()
+        let prev = NSGraphicsContext.current
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        text.draw(at: point, withAttributes: attributes)
+        NSGraphicsContext.current = prev
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
+    private static func drawSmoothStroke(
+        in ctx: CGContext,
+        points: [CGPoint],
+        color: CGColor,
+        lineWidth: CGFloat
+    ) {
+        guard !points.isEmpty else { return }
+        ctx.saveGState()
+        ctx.setStrokeColor(color)
+        ctx.setFillColor(color)
+        ctx.setLineWidth(lineWidth)
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+
+        if points.count == 1 {
+            let r = lineWidth / 2
+            ctx.fillEllipse(in: CGRect(x: points[0].x - r, y: points[0].y - r, width: r * 2, height: r * 2))
+            ctx.restoreGState()
+            return
+        }
+
+        ctx.beginPath()
+        ctx.move(to: points[0])
+        if points.count == 2 {
+            ctx.addLine(to: points[1])
+        } else {
+            for i in 1..<(points.count - 1) {
+                let mid = CGPoint(
+                    x: (points[i].x + points[i + 1].x) * 0.5,
+                    y: (points[i].y + points[i + 1].y) * 0.5
+                )
+                ctx.addQuadCurve(to: mid, control: points[i])
+            }
+            if let last = points.last {
+                ctx.addLine(to: last)
+            }
+        }
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+
+    private static func normalizedRect(for item: AnnotationElement) -> CGRect {
+        CGRect(
+            x: min(item.startNormalized.x, item.endNormalized.x),
+            y: min(item.startNormalized.y, item.endNormalized.y),
+            width: abs(item.endNormalized.x - item.startNormalized.x),
+            height: abs(item.endNormalized.y - item.startNormalized.y)
+        )
+    }
+
+    private static func makeFilteredRegion(
+        baseImage: CGImage,
+        normalizedRect: CGRect,
+        style: MosaicStyle,
+        intensity: CGFloat
+    ) -> CGImage? {
+        let imgW = CGFloat(baseImage.width)
+        let imgH = CGFloat(baseImage.height)
+        // CGImage.cropping uses TOP-LEFT origin; normalizedRect uses AppKit BOTTOM-LEFT origin
+        let topLeftCrop = CGRect(
+            x: floor(normalizedRect.minX * imgW),
+            y: floor((1.0 - normalizedRect.maxY) * imgH),
+            width: ceil(normalizedRect.width * imgW),
+            height: ceil(normalizedRect.height * imgH)
+        ).intersection(CGRect(x: 0, y: 0, width: imgW, height: imgH))
+
+        guard !topLeftCrop.isNull, topLeftCrop.width >= 2, topLeftCrop.height >= 2,
+              let cropped = baseImage.cropping(to: topLeftCrop) else {
+            return nil
+        }
+
+        let ciInput = CIImage(cgImage: cropped)
+        let extent = ciInput.extent
+        let output: CIImage?
+
+        switch style {
+        case .pixelate:
+            let filter = CIFilter(name: "CIPixellate")
+            filter?.setValue(ciInput.clampedToExtent(), forKey: kCIInputImageKey)
+            filter?.setValue(max(4.0, intensity), forKey: kCIInputScaleKey)
+            filter?.setValue(CIVector(x: extent.midX, y: extent.midY), forKey: kCIInputCenterKey)
+            output = filter?.outputImage?.cropped(to: extent)
+        case .blur:
+            let filter = CIFilter(name: "CIGaussianBlur")
+            filter?.setValue(ciInput.clampedToExtent(), forKey: kCIInputImageKey)
+            filter?.setValue(max(4.0, intensity), forKey: kCIInputRadiusKey)
+            output = filter?.outputImage?.cropped(to: extent)
+        case .solidPrivacy:
+            return nil
+        }
+
+        guard let finalCI = output else { return nil }
+        return ciContext.createCGImage(finalCI, from: extent)
+    }
+
+    private static func drawCheckerboardFallback(in ctx: CGContext, rect: CGRect, cellSize: CGFloat) {
+        ctx.saveGState()
+        ctx.clip(to: rect)
+        let step = max(6, cellSize)
+        var row = 0
+        var y = rect.minY
+        while y < rect.maxY {
+            var col = 0
+            var x = rect.minX
+            while x < rect.maxX {
+                let isLight = (row + col) % 2 == 0
+                ctx.setFillColor(isLight ? NSColor(white: 0.72, alpha: 0.88).cgColor : NSColor(white: 0.42, alpha: 0.88).cgColor)
+                ctx.fill(CGRect(x: x, y: y, width: step, height: step))
+                x += step
+                col += 1
+            }
+            y += step
+            row += 1
+        }
+        ctx.restoreGState()
     }
 
     private static func drawOpaqueRedactionBlock(in ctx: CGContext, rect: CGRect) {
@@ -151,7 +573,13 @@ public enum AnnotationRenderer {
         return CGRect(x: minX, y: minY, width: w, height: h)
     }
 
-    public static func drawArrow(in ctx: CGContext, from start: CGPoint, to end: CGPoint, lineWidth: CGFloat) {
+    public static func drawArrow(
+        in ctx: CGContext,
+        from start: CGPoint,
+        to end: CGPoint,
+        lineWidth: CGFloat,
+        color: CGColor = CGColor(red: 1.0, green: 0.23, blue: 0.19, alpha: 1.0)
+    ) {
         let dx = end.x - start.x
         let dy = end.y - start.y
         let length = hypot(dx, dy)
@@ -167,9 +595,8 @@ public enum AnnotationRenderer {
         )
 
         ctx.saveGState()
-        let red = CGColor(red: 1.0, green: 0.23, blue: 0.19, alpha: 1.0)
-        ctx.setStrokeColor(red)
-        ctx.setFillColor(red)
+        ctx.setStrokeColor(color)
+        ctx.setFillColor(color)
         ctx.setLineWidth(lineWidth)
         ctx.setLineCap(.round)
 
@@ -214,16 +641,5 @@ public enum AnnotationRenderer {
             throw AnnotationRenderError.contextCreationFailed
         }
         return (ctx, width, height)
-    }
-
-    private static func pixelRect(for item: AnnotationElement, width: Int, height: Int) -> CGRect {
-        let p1 = CGPoint(x: item.startNormalized.x * CGFloat(width), y: item.startNormalized.y * CGFloat(height))
-        let p2 = CGPoint(x: item.endNormalized.x * CGFloat(width), y: item.endNormalized.y * CGFloat(height))
-        return CGRect(
-            x: min(p1.x, p2.x),
-            y: min(p1.y, p2.y),
-            width: abs(p2.x - p1.x),
-            height: abs(p2.y - p1.y)
-        )
     }
 }

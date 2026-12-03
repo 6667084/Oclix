@@ -1106,4 +1106,77 @@ struct OclixCoreTests {
         #expect(imported.settings.translation.onlineConfig.proxyMode == .system)
         #expect(imported.settings.translation.onlineConfig.customProxyURL == "")
     }
+
+    @Test("UpdateTrustPolicy builds ordered GitHub -> Mirror fallback candidates and rejects untrusted prefixes")
+    func updateMirrorFallbackPolicy() {
+        #expect(UpdateTrustPolicy.normalizedMirrorPrefix("https://gh-proxy.com") == "https://gh-proxy.com/")
+        #expect(UpdateTrustPolicy.normalizedMirrorPrefix("https://gh-proxy.com/") == "https://gh-proxy.com/")
+        #expect(UpdateTrustPolicy.normalizedMirrorPrefix("http://insecure.example.com/") == nil)
+        #expect(UpdateTrustPolicy.normalizedMirrorPrefix("") == nil)
+
+        let dmgURL = URL(string: "https://github.com/6667084/Oclix/releases/download/v1.4.0/Oclix-1.4.0-arm64.dmg")!
+        let candidates = UpdateTrustPolicy.candidateDownloadSources(
+            for: dmgURL,
+            customMirrorPrefix: "https://mirror.example.org",
+            includeBuiltInMirrors: true
+        )
+        #expect(candidates.count >= 3)
+        #expect(candidates[0].url == dmgURL)
+        #expect(candidates[0].mirrorHost == nil)
+        #expect(candidates[1].url.absoluteString == "https://mirror.example.org/\(dmgURL.absoluteString)")
+        #expect(candidates[1].mirrorHost == "mirror.example.org")
+        #expect(candidates[2].url.absoluteString == "https://gh-proxy.com/\(dmgURL.absoluteString)")
+        #expect(UpdateTrustPolicy.isTrustedDownloadURL(candidates[1].url, allowedMirrorHost: "mirror.example.org") == true)
+        #expect(UpdateTrustPolicy.isTrustedDownloadURL(candidates[1].url, allowedMirrorHost: nil) == false)
+
+        let evilURL = URL(string: "https://github.com/other/repo/releases/download/v1.0/bad.dmg")!
+        #expect(UpdateTrustPolicy.candidateDownloadSources(for: evilURL).isEmpty)
+    }
+
+    @Test("RightClickSettings supports section ordering, preserves custom order in snapshot, and migrates newFolder action")
+    func rightClickOrderingAndNewFolderMigration() throws {
+        // Legacy JSON without sectionOrder and without newFolder in builtInActions
+        let legacyJSON = """
+        {
+          "iconStyle": "original",
+          "newFilePlacement": "topLevel",
+          "quickFoldersPlacement": "submenu",
+          "customShellPlacement": "submenu",
+          "builtInActions": [
+            { "kind": "copyPath", "isEnabled": true, "placement": "topLevel" }
+          ]
+        }
+        """
+        let decoded = try JSONDecoder().decode(RightClickSettings.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.sectionOrder == RightClickSectionKind.defaultOrder)
+        #expect(decoded.builtInActions.contains(where: { $0.kind == .newFolder }))
+        #expect(decoded.builtInActions.first?.kind == .newFolder)
+
+        var settings = OclixSettings()
+        settings.rightClick.sectionOrder = [.newFile, .builtInActions, .externalApps]
+        let snap = settings.makeFinderSnapshot()
+        #expect(snap.sectionOrder.prefix(3) == [.newFile, .builtInActions, .externalApps])
+        #expect(snap.sectionOrder.count == RightClickSectionKind.allCases.count)
+    }
+
+    @Test("Hover linger delay and screenshot auto-snap settings default cleanly and clamp out-of-range values")
+    func hoverDelayAndAutoSnapSettings() throws {
+        let defaults = OclixSettings()
+        #expect(defaults.translation.hoverDismissDelaySeconds == 2.0)
+        #expect(defaults.ocr.captureAutoSnapEnabled == true)
+        #expect(defaults.ocr.captureSnapHoverSeconds == 0.5)
+        #expect(defaults.updateMirrorPrefix == "https://gh-proxy.com/")
+
+        let clampedTrans = try JSONDecoder().decode(
+            TranslationSettings.self,
+            from: Data(#"{"hoverDismissDelaySeconds": 99.0}"#.utf8)
+        )
+        #expect(clampedTrans.hoverDismissDelaySeconds == 10.0)
+
+        let clampedOCR = try JSONDecoder().decode(
+            OCRSettings.self,
+            from: Data(#"{"captureSnapHoverSeconds": 0.01}"#.utf8)
+        )
+        #expect(clampedOCR.captureSnapHoverSeconds == 0.1)
+    }
 }

@@ -51,8 +51,17 @@ public final class FinderActionExecutor {
             createNewFile(template: template, in: dir, language: settings.language)
             return (true, nil)
 
+        case .createNewFolder:
+            guard isBuiltInEnabled(.newFolder, in: settings), let dir = directoryURL else {
+                return (false, "New folder action disabled or directory missing")
+            }
+            createNewFolder(in: dir, language: settings.language)
+            return (true, nil)
+
         case .copyPath:
-            guard isBuiltInEnabled(.copyPath, in: settings) else { return (false, "Action disabled") }
+            guard isBuiltInEnabled(.copyPath, in: settings), request.isFromItemSelection, !urls.isEmpty else {
+                return (false, "Action disabled or no items selected")
+            }
             copyPaths(urls, fileNameOnly: false, language: settings.language)
             return (true, nil)
 
@@ -301,6 +310,40 @@ public final class FinderActionExecutor {
         }
     }
 
+    private func createNewFolder(in directory: URL, language: AppLanguage) {
+        let baseName = L10n.tr("rc.new_folder.default_name", language: language)
+        var createdURL: URL?
+
+        for attempt in 1...500 {
+            let folderName = attempt == 1 ? baseName : "\(baseName) \(attempt)"
+            let candidate = directory.appendingPathComponent(folderName, isDirectory: true)
+            if Darwin.mkdir(candidate.path, 0o755) == 0 {
+                createdURL = candidate
+                break
+            } else if errno == EEXIST {
+                continue
+            } else {
+                onToastMessage?(L10n.tr("common.save_failed", language: language, String(cString: strerror(errno))), true)
+                return
+            }
+        }
+
+        guard let finalURL = createdURL else {
+            onToastMessage?(L10n.tr("common.save_failed", language: language, "Too many identically named folders (>500)"), true)
+            return
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([finalURL])
+        if AXIsProcessTrusted() {
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(300))
+                guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder" else {
+                    return
+                }
+                self.triggerFinderRenameKeystroke()
+            }
+        }
+    }
+
     private func triggerFinderRenameKeystroke() {
         let src = CGEventSource(stateID: .combinedSessionState)
         if let down = CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: true),
@@ -314,7 +357,12 @@ public final class FinderActionExecutor {
 
     private func copyPaths(_ urls: [URL], fileNameOnly: Bool, language: AppLanguage) {
         guard !urls.isEmpty else { return }
-        let text = urls.map { fileNameOnly ? $0.lastPathComponent : $0.path }.joined(separator: "\n")
+        let text = urls
+            .map { url in
+                let std = url.standardizedFileURL
+                return fileNameOnly ? std.lastPathComponent : std.path
+            }
+            .joined(separator: "\n")
         let pb = NSPasteboard.general
         pb.clearContents()
         let ok = pb.setString(text, forType: .string)

@@ -23,7 +23,7 @@ public struct OverviewView: View {
                         title: L10n.tr("menu.unified_capture", language: lang),
                         shortcut: coordinator.settings.shortcuts[.unifiedCapture]?.displayString ?? "",
                         symbol: "viewfinder",
-                        disabled: !(coordinator.settings.enableOCRModule || coordinator.settings.enableTranslationModule)
+                        disabled: false
                     ) {
                         coordinator.triggerCapture(mode: .unifiedToolbar)
                     }
@@ -197,7 +197,11 @@ public struct OverviewView: View {
                     Spacer()
                     Button(L10n.tr("common.retry", language: lang)) {
                         if let retryInfo {
-                            updater.installUpdateAndRestart(retryInfo, language: lang)
+                            updater.installUpdateAndRestart(
+                                retryInfo,
+                                language: lang,
+                                mirrorPrefix: coordinator.settings.updateMirrorPrefix
+                            )
                         } else {
                             Task { await updater.checkForUpdates(userInitiated: true, language: lang) }
                         }
@@ -244,7 +248,11 @@ public struct OverviewView: View {
                         switch updater.state {
                         case .updateAvailable:
                             Button(L10n.tr("update.install_restart", language: lang, update.version.description)) {
-                                updater.installUpdateAndRestart(update, language: lang)
+                                updater.installUpdateAndRestart(
+                                    update,
+                                    language: lang,
+                                    mirrorPrefix: coordinator.settings.updateMirrorPrefix
+                                )
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)

@@ -115,10 +115,71 @@ public enum UpdateTrustPolicy {
     public static let latestReleaseAPIURL = URL(string: "https://api.github.com/repos/6667084/Oclix/releases/latest")!
     public static let releasesPageURL = URL(string: "https://github.com/6667084/Oclix/releases")!
 
+    /// Built-in public GitHub Release mirror prefixes used strictly as automatic fallback when direct
+    /// GitHub CDN connections fail or time out. Every downloaded artifact MUST still pass local pinned
+    /// Ed25519 v2 manifest verification (DMG SHA-256 + embedded Oclix.app Mach-O CDHashes).
+    public static let defaultGitHubMirrorPrefixes: [String] = [
+        "https://gh-proxy.com/",
+        "https://ghfast.top/",
+        "https://ghproxy.net/"
+    ]
+
     /// Pinned Ed25519 publisher public key (raw 32-byte Curve25519 signing public key, base64).
     /// Authenticates BOTH the DMG SHA-256 AND the exact embedded `Oclix.app` bundle CDHash(es),
     /// eliminating any TOCTOU window between DMG download and mounted bundle installation.
     public static let pinnedEd25519PublicKeyBase64 = "5N7qpSytdb0efnCem9WCReCZFRElClzIOyynrnNJLZY="
+
+    public static func normalizedMirrorPrefix(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              url.scheme?.lowercased() == "https",
+              let host = url.host, !host.isEmpty else {
+            return nil
+        }
+        return trimmed.hasSuffix("/") ? trimmed : "\(trimmed)/"
+    }
+
+    public static func mirroredDownloadURL(for originalURL: URL, mirrorPrefix: String) -> URL? {
+        guard isTrustedDownloadURL(originalURL),
+              let prefix = normalizedMirrorPrefix(mirrorPrefix) else {
+            return nil
+        }
+        return URL(string: "\(prefix)\(originalURL.absoluteString)")
+    }
+
+    /// Returns ordered download candidates: direct GitHub URL first, followed by custom user mirror prefix (if any)
+    /// and built-in GitHub mirror prefixes (deduplicated).
+    public static func candidateDownloadSources(
+        for originalURL: URL,
+        customMirrorPrefix: String = "",
+        includeBuiltInMirrors: Bool = true
+    ) -> [(url: URL, mirrorHost: String?, label: String)] {
+        guard isTrustedDownloadURL(originalURL) else { return [] }
+        var result: [(url: URL, mirrorHost: String?, label: String)] = [
+            (originalURL, nil, "GitHub")
+        ]
+        var seenPrefixes = Set<String>()
+
+        var prefixes: [String] = []
+        if let custom = normalizedMirrorPrefix(customMirrorPrefix) {
+            prefixes.append(custom)
+        }
+        if includeBuiltInMirrors {
+            prefixes.append(contentsOf: defaultGitHubMirrorPrefixes)
+        }
+
+        for rawPrefix in prefixes {
+            guard let prefix = normalizedMirrorPrefix(rawPrefix),
+                  seenPrefixes.insert(prefix.lowercased()).inserted,
+                  let wrapped = mirroredDownloadURL(for: originalURL, mirrorPrefix: prefix),
+                  let host = wrapped.host?.lowercased() else {
+                continue
+            }
+            result.append((wrapped, host, host))
+        }
+        return result
+    }
 
     public static func isTrustedAPIURL(_ url: URL) -> Bool {
         guard url.scheme?.lowercased() == "https",
@@ -128,7 +189,7 @@ public enum UpdateTrustPolicy {
         return url.standardized.path.lowercased().hasPrefix("/repos/\(repositoryOwner)/\(repositoryName)/".lowercased())
     }
 
-    public static func isTrustedDownloadURL(_ url: URL) -> Bool {
+    public static func isTrustedDownloadURL(_ url: URL, allowedMirrorHost: String? = nil) -> Bool {
         guard url.scheme?.lowercased() == "https",
               let host = url.host?.lowercased() else {
             return false
@@ -137,12 +198,15 @@ public enum UpdateTrustPolicy {
             let prefix = "/\(repositoryOwner)/\(repositoryName)/releases/".lowercased()
             return url.standardized.path.lowercased().hasPrefix(prefix)
         }
-        let trustedCDNs = [
-            "objects.githubusercontent.com",
-            "release-assets.githubusercontent.com",
-            "github-releases.githubusercontent.com"
-        ]
-        return trustedCDNs.contains(host)
+        if host == "githubusercontent.com" || host.hasSuffix(".githubusercontent.com") {
+            return true
+        }
+        if let mirrorHost = allowedMirrorHost?.lowercased(), !mirrorHost.isEmpty {
+            if host == mirrorHost || host.hasSuffix(".\(mirrorHost)") {
+                return true
+            }
+        }
+        return false
     }
 
     public static func isTrustedReleasePageURL(_ url: URL) -> Bool {

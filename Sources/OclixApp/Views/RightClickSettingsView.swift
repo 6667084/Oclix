@@ -55,6 +55,61 @@ public struct RightClickSettingsView: View {
                 }
             }
 
+            // Menu Section Ordering
+            Section {
+                let sections = RightClickSectionKind.normalize(coordinator.settings.rightClick.sectionOrder)
+                ForEach(Array(sections.enumerated()), id: \.element.id) { idx, section in
+                    HStack(spacing: 10) {
+                        Text("\(idx + 1)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 16, alignment: .trailing)
+
+                        Image(systemName: section.symbolName)
+                            .frame(width: 18)
+                            .foregroundStyle(.secondary)
+
+                        Text(L10n.tr(section.localizationKey, language: lang))
+                            .font(.system(size: 13))
+
+                        Spacer()
+
+                        reorderButtons(
+                            index: idx,
+                            count: sections.count,
+                            onMoveUp: {
+                                coordinator.updateSettings { s in
+                                    var order = RightClickSectionKind.normalize(s.rightClick.sectionOrder)
+                                    guard idx > 0 && idx < order.count else { return }
+                                    order.swapAt(idx, idx - 1)
+                                    s.rightClick.sectionOrder = order
+                                }
+                            },
+                            onMoveDown: {
+                                coordinator.updateSettings { s in
+                                    var order = RightClickSectionKind.normalize(s.rightClick.sectionOrder)
+                                    guard idx >= 0 && idx + 1 < order.count else { return }
+                                    order.swapAt(idx, idx + 1)
+                                    s.rightClick.sectionOrder = order
+                                }
+                            }
+                        )
+                    }
+                }
+            } header: {
+                HStack(spacing: 8) {
+                    Text(L10n.tr("rc.section_order", language: lang))
+                    Spacer()
+                    Button(L10n.tr("rc.order_reset", language: lang)) {
+                        coordinator.updateSettings { s in
+                            s.rightClick.sectionOrder = RightClickSectionKind.defaultOrder
+                        }
+                    }
+                    .controlSize(.small)
+                    .fixedSize()
+                }
+            }
+
             // External Apps
             Section(L10n.tr("rc.open_with", language: lang)) {
                 let _ = iconCache.revision
@@ -64,7 +119,7 @@ public struct RightClickSettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(apps) { app in
+                    ForEach(Array(apps.enumerated()), id: \.element.id) { idx, app in
                         let existsOnDisk = FileManager.default.fileExists(atPath: app.appPath)
                         HStack(spacing: 10) {
                             Toggle("", isOn: Binding(
@@ -130,6 +185,23 @@ public struct RightClickSettingsView: View {
                             .fixedSize()
                             .accessibilityLabel("\(app.name) \(L10n.tr("rc.placement_label", language: lang))")
 
+                            reorderButtons(
+                                index: idx,
+                                count: apps.count,
+                                onMoveUp: {
+                                    coordinator.updateSettings { s in
+                                        guard idx > 0 && idx < s.rightClick.externalApps.count else { return }
+                                        s.rightClick.externalApps.swapAt(idx, idx - 1)
+                                    }
+                                },
+                                onMoveDown: {
+                                    coordinator.updateSettings { s in
+                                        guard idx >= 0 && idx + 1 < s.rightClick.externalApps.count else { return }
+                                        s.rightClick.externalApps.swapAt(idx, idx + 1)
+                                    }
+                                }
+                            )
+
                             Button {
                                 editingApp = app
                             } label: {
@@ -158,7 +230,8 @@ public struct RightClickSettingsView: View {
 
             // Built-in Actions
             Section(L10n.tr("rc.builtin_actions", language: lang)) {
-                ForEach(coordinator.settings.rightClick.builtInActions) { item in
+                let builtIns = coordinator.settings.rightClick.builtInActions
+                ForEach(Array(builtIns.enumerated()), id: \.element.id) { idx, item in
                     let itemTitle = L10n.tr(item.kind.localizationKey, language: lang)
                     HStack(spacing: 10) {
                         Toggle("", isOn: Binding(
@@ -206,43 +279,78 @@ public struct RightClickSettingsView: View {
                         .labelsHidden()
                         .fixedSize()
                         .accessibilityLabel("\(itemTitle) \(L10n.tr("rc.placement_label", language: lang))")
+
+                        reorderButtons(
+                            index: idx,
+                            count: builtIns.count,
+                            onMoveUp: {
+                                coordinator.updateSettings { s in
+                                    guard idx > 0 && idx < s.rightClick.builtInActions.count else { return }
+                                    s.rightClick.builtInActions.swapAt(idx, idx - 1)
+                                }
+                            },
+                            onMoveDown: {
+                                coordinator.updateSettings { s in
+                                    guard idx >= 0 && idx + 1 < s.rightClick.builtInActions.count else { return }
+                                    s.rightClick.builtInActions.swapAt(idx, idx + 1)
+                                }
+                            }
+                        )
                     }
                 }
             }
 
             // New File Templates
             Section {
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                    ForEach(coordinator.settings.rightClick.fileTemplates) { tpl in
-                        HStack {
-                            Toggle(tpl.localizedName(language: lang), isOn: Binding(
-                                get: {
-                                    coordinator.settings.rightClick.fileTemplates
-                                        .first(where: { $0.id == tpl.id })?.isEnabled ?? tpl.isEnabled
-                                },
-                                set: { val in
-                                    coordinator.updateSettings { s in
-                                        if let i = s.rightClick.fileTemplates.firstIndex(where: { $0.id == tpl.id }) {
-                                            s.rightClick.fileTemplates[i].isEnabled = val
-                                        }
+                let templates = coordinator.settings.rightClick.fileTemplates
+                ForEach(Array(templates.enumerated()), id: \.element.id) { idx, tpl in
+                    HStack(spacing: 10) {
+                        Toggle(tpl.localizedName(language: lang), isOn: Binding(
+                            get: {
+                                coordinator.settings.rightClick.fileTemplates
+                                    .first(where: { $0.id == tpl.id })?.isEnabled ?? tpl.isEnabled
+                            },
+                            set: { val in
+                                coordinator.updateSettings { s in
+                                    if let i = s.rightClick.fileTemplates.firstIndex(where: { $0.id == tpl.id }) {
+                                        s.rightClick.fileTemplates[i].isEnabled = val
                                     }
                                 }
-                            ))
-                            .toggleStyle(.checkbox)
-                            Spacer()
-                            if tpl.customTemplatePath != nil {
-                                Button(role: .destructive) {
-                                    coordinator.updateSettings { s in
-                                        s.rightClick.fileTemplates.removeAll { $0.id == tpl.id }
-                                    }
-                                } label: {
-                                    Image(systemName: "trash")
-                                        .foregroundStyle(.secondary)
-                                }
-                                .buttonStyle(.borderless)
-                                .accessibilityLabel(L10n.tr("common.delete", language: lang))
-                                .help(L10n.tr("common.delete", language: lang))
                             }
+                        ))
+                        .toggleStyle(.checkbox)
+
+                        Spacer()
+
+                        reorderButtons(
+                            index: idx,
+                            count: templates.count,
+                            onMoveUp: {
+                                coordinator.updateSettings { s in
+                                    guard idx > 0 && idx < s.rightClick.fileTemplates.count else { return }
+                                    s.rightClick.fileTemplates.swapAt(idx, idx - 1)
+                                }
+                            },
+                            onMoveDown: {
+                                coordinator.updateSettings { s in
+                                    guard idx >= 0 && idx + 1 < s.rightClick.fileTemplates.count else { return }
+                                    s.rightClick.fileTemplates.swapAt(idx, idx + 1)
+                                }
+                            }
+                        )
+
+                        if tpl.customTemplatePath != nil {
+                            Button(role: .destructive) {
+                                coordinator.updateSettings { s in
+                                    s.rightClick.fileTemplates.removeAll { $0.id == tpl.id }
+                                }
+                            } label: {
+                                Image(systemName: "trash")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel(L10n.tr("common.delete", language: lang))
+                            .help(L10n.tr("common.delete", language: lang))
                         }
                     }
                 }
@@ -272,12 +380,13 @@ public struct RightClickSettingsView: View {
 
             // Quick Access Folders
             Section {
-                if coordinator.settings.rightClick.quickFolders.isEmpty {
+                let folders = coordinator.settings.rightClick.quickFolders
+                if folders.isEmpty {
                     Text(L10n.tr("rc.empty_folders", language: lang))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(coordinator.settings.rightClick.quickFolders) { folder in
+                    ForEach(Array(folders.enumerated()), id: \.element.id) { idx, folder in
                         HStack(spacing: 10) {
                             Toggle("", isOn: Binding(
                                 get: {
@@ -303,6 +412,24 @@ public struct RightClickSettingsView: View {
                                 Text(folder.path).font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                             }
                             Spacer()
+
+                            reorderButtons(
+                                index: idx,
+                                count: folders.count,
+                                onMoveUp: {
+                                    coordinator.updateSettings { s in
+                                        guard idx > 0 && idx < s.rightClick.quickFolders.count else { return }
+                                        s.rightClick.quickFolders.swapAt(idx, idx - 1)
+                                    }
+                                },
+                                onMoveDown: {
+                                    coordinator.updateSettings { s in
+                                        guard idx >= 0 && idx + 1 < s.rightClick.quickFolders.count else { return }
+                                        s.rightClick.quickFolders.swapAt(idx, idx + 1)
+                                    }
+                                }
+                            )
+
                             Button(role: .destructive) {
                                 coordinator.updateSettings { s in
                                     s.rightClick.quickFolders.removeAll { $0.id == folder.id }
@@ -387,12 +514,13 @@ public struct RightClickSettingsView: View {
                     .padding(.vertical, 4)
                 }
 
-                if coordinator.settings.rightClick.customShellActions.isEmpty && !showingAddShell {
+                let shells = coordinator.settings.rightClick.customShellActions
+                if shells.isEmpty && !showingAddShell {
                     Text(L10n.tr("rc.empty_shells", language: lang))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(coordinator.settings.rightClick.customShellActions) { sh in
+                    ForEach(Array(shells.enumerated()), id: \.element.id) { idx, sh in
                         HStack(spacing: 10) {
                             Toggle("", isOn: Binding(
                                 get: {
@@ -416,6 +544,23 @@ public struct RightClickSettingsView: View {
                                 Text(sh.script).font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1)
                             }
                             Spacer()
+
+                            reorderButtons(
+                                index: idx,
+                                count: shells.count,
+                                onMoveUp: {
+                                    coordinator.updateSettings { s in
+                                        guard idx > 0 && idx < s.rightClick.customShellActions.count else { return }
+                                        s.rightClick.customShellActions.swapAt(idx, idx - 1)
+                                    }
+                                },
+                                onMoveDown: {
+                                    coordinator.updateSettings { s in
+                                        guard idx >= 0 && idx + 1 < s.rightClick.customShellActions.count else { return }
+                                        s.rightClick.customShellActions.swapAt(idx, idx + 1)
+                                    }
+                                }
+                            )
 
                             Button {
                                 editingShell = sh
@@ -484,6 +629,37 @@ public struct RightClickSettingsView: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func reorderButtons(
+        index: Int,
+        count: Int,
+        onMoveUp: @escaping () -> Void,
+        onMoveDown: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 2) {
+            Button(action: onMoveUp) {
+                Image(systemName: "chevron.up")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .frame(width: 18, height: 18)
+            }
+            .buttonStyle(.borderless)
+            .disabled(index <= 0)
+            .help(L10n.tr("rc.move_up", language: lang))
+            .accessibilityLabel(L10n.tr("rc.move_up", language: lang))
+
+            Button(action: onMoveDown) {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .frame(width: 18, height: 18)
+            }
+            .buttonStyle(.borderless)
+            .disabled(index >= count - 1)
+            .help(L10n.tr("rc.move_down", language: lang))
+            .accessibilityLabel(L10n.tr("rc.move_down", language: lang))
+        }
+        .foregroundStyle(.secondary)
     }
 
     private var scanAppsButton: some View {

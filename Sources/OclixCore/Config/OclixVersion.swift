@@ -4,8 +4,8 @@ import Foundation
 /// Single source of truth for Oclix versioning across the GUI app, CLI, backups, and auto-updater.
 public enum OclixVersion {
     /// Fallback semantic version updated cleanly with each release.
-    public static let fallbackVersion = "1.3.0"
-    public static let fallbackBuildNumber = "10300"
+    public static let fallbackVersion = "1.4.0"
+    public static let fallbackBuildNumber = "10400"
 
     /// Resolves the live bundle's CFBundleShortVersionString when running inside an `.app` or `.appex`,
     /// falling back to `fallbackVersion` when running via SwiftPM / CLI directly.

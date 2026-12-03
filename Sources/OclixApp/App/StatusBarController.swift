@@ -62,15 +62,13 @@ public final class StatusBarController: NSObject {
             menu.addItem(.separator())
         }
 
-        // Capture & Visual actions
-        if coordinator.settings.enableOCRModule || coordinator.settings.enableTranslationModule {
-            menu.addItem(makeItem(
-                title: L10n.tr("menu.unified_capture", language: lang),
-                symbol: "viewfinder",
-                shortcutHint: coordinator.settings.shortcuts[.unifiedCapture]?.displayString,
-                action: #selector(handleUnifiedCapture)
-            ))
-        }
+        // Screenshot (always available)
+        menu.addItem(makeItem(
+            title: L10n.tr("menu.unified_capture", language: lang),
+            symbol: "viewfinder",
+            shortcutHint: coordinator.settings.shortcuts[.unifiedCapture]?.displayString,
+            action: #selector(handleUnifiedCapture)
+        ))
 
         if coordinator.settings.enableOCRModule {
             menu.addItem(makeItem(
@@ -245,7 +243,11 @@ public final class StatusBarController: NSObject {
             alert.addButton(withTitle: L10n.tr("update.install_restart", language: lang, info.version.description))
             alert.addButton(withTitle: L10n.tr("common.cancel", language: lang))
             if alert.runModal() == .alertFirstButtonReturn {
-                UpdateManager.shared.installUpdateAndRestart(info, language: lang)
+                UpdateManager.shared.installUpdateAndRestart(
+                    info,
+                    language: lang,
+                    mirrorPrefix: coordinator.settings.updateMirrorPrefix
+                )
             }
         }
     }
@@ -295,7 +297,7 @@ private final class StatusBarDropView: NSView {
     }
 
     private func extractSupportedURLs(from info: NSDraggingInfo) -> [URL] {
-        let allowed = Set(["png", "jpg", "jpeg", "webp", "heic", "heif", "tiff", "tif", "bmp", "gif", "pdf"])
+        let allowed = VisionOCREngine.supportedImageExtensions
         let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
         return urls.filter { allowed.contains($0.pathExtension.lowercased()) }
     }

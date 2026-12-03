@@ -3,14 +3,14 @@ set -euo pipefail
 
 # Oclix Unified macOS Bundle & DMG Builder
 # Supports: --arch arm64 | x86_64 | universal
-#           --version 1.3.0
-#           --build-number 10300
+#           --version 1.4.0
+#           --build-number 10400
 #           --sign-identity "-" (default ad-hoc, or Developer ID Application: ...)
 #           --skip-dmg
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 ARCH="arm64"
-VERSION="1.3.0"
+VERSION="1.4.0"
 BUILD_NUMBER=""
 SIGN_IDENTITY="${OCLIX_SIGN_IDENTITY:--}"
 SKIP_DMG="false"

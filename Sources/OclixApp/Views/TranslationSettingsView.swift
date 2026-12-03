@@ -160,6 +160,37 @@ public struct TranslationSettingsView: View {
                     Text(L10n.tr("trans.hover.mode.sticky", language: lang)).tag(HoverTriggerMode.shortPressSticky)
                 }
 
+                if coordinator.settings.translation.hoverTriggerMode == .holdContinuous {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(L10n.tr("trans.hover.dismiss_delay", language: lang))
+                            Spacer()
+                            let delay = coordinator.settings.translation.hoverDismissDelaySeconds
+                            Text(delay <= 0.01
+                                ? L10n.tr("trans.hover.dismiss_delay.instant", language: lang)
+                                : L10n.tr("trans.hover.dismiss_delay.seconds", language: lang, String(format: "%.1f", delay))
+                            )
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                        }
+                        Slider(
+                            value: Binding(
+                                get: { coordinator.settings.translation.hoverDismissDelaySeconds },
+                                set: { val in
+                                    let snapped = (val * 2.0).rounded() / 2.0
+                                    coordinator.updateSettings { $0.translation.hoverDismissDelaySeconds = snapped }
+                                }
+                            ),
+                            in: 0.0...10.0,
+                            step: 0.5
+                        )
+                        Text(L10n.tr("trans.hover.dismiss_delay.hint", language: lang))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 2)
+                }
+
                 Picker(L10n.tr("trans.double_tap_capture", language: lang), selection: Binding(
                     get: { coordinator.settings.translation.captureTranslateDoubleTapKey },
                     set: { val in coordinator.updateSettings { $0.translation.captureTranslateDoubleTapKey = val } }

@@ -295,6 +295,7 @@ public enum PresetCatalog {
     ]
 
     public static let defaultBuiltInActions: [BuiltInActionConfig] = [
+        .init(kind: .newFolder, isEnabled: true, placement: .topLevel),
         .init(kind: .copyPath, isEnabled: true, placement: .topLevel),
         .init(kind: .copyFileName, isEnabled: true, placement: .submenu),
         .init(kind: .ocrImage, isEnabled: true, placement: .topLevel),

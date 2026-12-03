@@ -2,7 +2,6 @@ import AppKit
 import Foundation
 import ImageIO
 import OclixCore
-import PDFKit
 import Vision
 
 enum CLIError: LocalizedError {
@@ -14,7 +13,7 @@ enum CLIError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .usage(let msg): return msg
-        case .fileLoadFailed(let path): return "Cannot read image or PDF: \(path)"
+        case .fileLoadFailed(let path): return "Cannot read image: \(path) (only image files are supported)"
         case .noClipboardImage: return "Clipboard does not contain an image."
         case .schemeOpenFailed(let url): return "Failed to open Oclix URL scheme: \(url)"
         }
@@ -23,7 +22,9 @@ enum CLIError: LocalizedError {
 
 @main
 struct OclixCLIMain {
-    private static let maxPDFRenderDimension: CGFloat = 2400
+    private static let supportedImageExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "webp", "heic", "heif", "tiff", "tif", "bmp", "gif"
+    ]
 
     static func main() {
         let args = Array(CommandLine.arguments.dropFirst())
@@ -151,65 +152,29 @@ struct OclixCLIMain {
         }
 
         guard let path = filePath else {
-            throw CLIError.usage("Usage: oclix ocr <image-or-pdf> [--smart|--preserve|--single] [--lang zh-Hans,en-US] [--copy]")
+            throw CLIError.usage("Usage: oclix ocr <image> [--smart|--preserve|--single] [--lang zh-Hans,en-US] [--copy]")
         }
 
         let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
-        let rawText: String
-        if url.pathExtension.lowercased() == "pdf" {
-            guard let pdf = PDFDocument(url: url) else {
-                throw CLIError.fileLoadFailed(url.path)
-            }
-            var chunks: [String] = []
-            for p in 0..<pdf.pageCount {
-                let pageText: String? = try autoreleasepool {
-                    guard let page = pdf.page(at: p) else { return nil }
-                    if !userOCR.detectBarcodesAndQR,
-                       let native = page.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       native.count >= 4 {
-                        return native
-                    }
-                    let bounds = page.bounds(for: .mediaBox)
-                    guard bounds.width > 0, bounds.height > 0 else { return nil }
-                    let maxDim = max(bounds.width, bounds.height)
-                    let scale = max(0.5, min(2.0, maxPDFRenderDimension / maxDim))
-                    let targetSize = CGSize(
-                        width: max(1, (bounds.width * scale).rounded()),
-                        height: max(1, (bounds.height * scale).rounded())
-                    )
-                    let thumb = page.thumbnail(of: targetSize, for: .mediaBox)
-                    if let cg = thumb.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-                        let text = try recognizeCGImage(
-                            cg,
-                            languages: languages,
-                            customWords: userOCR.customWords,
-                            detectBarcodes: userOCR.detectBarcodesAndQR
-                        )
-                        return text.isEmpty ? nil : text
-                    }
-                    return nil
-                }
-                if let pageText { chunks.append(pageText) }
-            }
-            rawText = chunks.joined(separator: "\n\n")
-        } else {
-            let cgImage: CGImage
-            if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-               let cg = CGImageSourceCreateImageAtIndex(source, 0, nil) {
-                cgImage = cg
-            } else if let img = NSImage(contentsOf: url),
-                      let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-                cgImage = cg
-            } else {
-                throw CLIError.fileLoadFailed(url.path)
-            }
-            rawText = try recognizeCGImage(
-                cgImage,
-                languages: languages,
-                customWords: userOCR.customWords,
-                detectBarcodes: userOCR.detectBarcodesAndQR
-            )
+        guard supportedImageExtensions.contains(url.pathExtension.lowercased()) else {
+            throw CLIError.fileLoadFailed(url.path)
         }
+        let cgImage: CGImage
+        if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+           let cg = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+            cgImage = cg
+        } else if let img = NSImage(contentsOf: url),
+                  let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            cgImage = cg
+        } else {
+            throw CLIError.fileLoadFailed(url.path)
+        }
+        let rawText = try recognizeCGImage(
+            cgImage,
+            languages: languages,
+            customWords: userOCR.customWords,
+            detectBarcodes: userOCR.detectBarcodesAndQR
+        )
 
         let formatted = TextFormatting.format(
             rawText,
@@ -258,14 +223,49 @@ struct OclixCLIMain {
 
         let pb = NSPasteboard.general
         let cgImage: CGImage?
-        if let pngData = pb.data(forType: .png), let img = NSImage(data: pngData) {
-            cgImage = img.cgImage(forProposedRect: nil, context: nil, hints: nil)
-        } else if let tiffData = pb.data(forType: .tiff), let img = NSImage(data: tiffData) {
-            cgImage = img.cgImage(forProposedRect: nil, context: nil, hints: nil)
-        } else if let nsImage = NSImage(pasteboard: pb) {
-            cgImage = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        if let fileURLs = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           !fileURLs.isEmpty {
+            if let firstImage = fileURLs.first(where: { supportedImageExtensions.contains($0.pathExtension.lowercased()) }) {
+                if let source = CGImageSourceCreateWithURL(firstImage as CFURL, nil),
+                   let cg = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+                    cgImage = cg
+                } else if let img = NSImage(contentsOf: firstImage) {
+                    cgImage = img.cgImage(forProposedRect: nil, context: nil, hints: nil)
+                } else {
+                    cgImage = nil
+                }
+            } else {
+                // Only non-image files in pasteboard; do NOT OCR Finder file icon TIFF
+                cgImage = nil
+            }
         } else {
-            cgImage = nil
+            let imageTypes: [NSPasteboard.PasteboardType] = [
+                .png,
+                NSPasteboard.PasteboardType("public.jpeg"),
+                NSPasteboard.PasteboardType("public.heic"),
+                NSPasteboard.PasteboardType("org.webmproject.webp"),
+                .tiff,
+                NSPasteboard.PasteboardType("com.compuserve.gif"),
+                NSPasteboard.PasteboardType("com.microsoft.bmp")
+            ]
+            var decoded: CGImage? = nil
+            for type in imageTypes {
+                guard let data = pb.data(forType: type), !data.isEmpty else { continue }
+                if let source = CGImageSourceCreateWithData(data as CFData, nil),
+                   let cg = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+                    decoded = cg
+                    break
+                }
+                if let img = NSImage(data: data),
+                   let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                    decoded = cg
+                    break
+                }
+            }
+            if decoded == nil, let nsImage = NSImage(pasteboard: pb) {
+                decoded = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            }
+            cgImage = decoded
         }
 
         guard let cg = cgImage else {

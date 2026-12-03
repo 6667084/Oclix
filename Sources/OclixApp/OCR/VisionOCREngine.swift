@@ -3,17 +3,19 @@ import CoreGraphics
 import Foundation
 import ImageIO
 import OclixCore
-import PDFKit
 import Vision
 
 public enum OCREngineError: LocalizedError {
     case unreadableFile(String)
+    case unsupportedFileType(String)
     case emptyImage
 
     public var errorDescription: String? {
         switch self {
         case .unreadableFile(let path):
-            return "Unable to load image or PDF at path: \(path)"
+            return "Unable to load image at path: \(path)"
+        case .unsupportedFileType(let ext):
+            return "Unsupported file format for OCR: .\(ext) (only image files are supported)"
         case .emptyImage:
             return "No valid image data provided for OCR."
         }
@@ -23,10 +25,12 @@ public enum OCREngineError: LocalizedError {
 public final class VisionOCREngine: OCREngine, @unchecked Sendable {
     public static let shared = VisionOCREngine()
 
+    public static let supportedImageExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "webp", "heic", "heif", "tiff", "tif", "bmp", "gif"
+    ]
+
     public let identifier = "apple.vision"
     public let displayName = "Apple Vision"
-
-    private static let maxPDFRenderDimension: CGFloat = 2400
 
     public init() {}
 
@@ -61,8 +65,8 @@ public final class VisionOCREngine: OCREngine, @unchecked Sendable {
         onProgress: (@Sendable (Int, Int) -> Void)?
     ) async throws -> OCROutput {
         let ext = url.pathExtension.lowercased()
-        if ext == "pdf" {
-            return try await recognizePDF(at: url, settings: settings, onProgress: onProgress)
+        guard Self.supportedImageExtensions.contains(ext) else {
+            throw OCREngineError.unsupportedFileType(ext.isEmpty ? "unknown" : ext)
         }
         // Decode image completely off the main thread using CGImageSource with cancellation propagation
         let cgImage: CGImage = try await Self.runDetachedCancellable {
@@ -77,169 +81,6 @@ public final class VisionOCREngine: OCREngine, @unchecked Sendable {
             throw OCREngineError.unreadableFile(url.path)
         }
         return try await recognize(image: cgImage, settings: settings)
-    }
-
-    /// Recognizes all pages of a PDF document off the main thread with bounded streaming memory:
-    /// - Serialized on-demand PDF page rasterization + up to 3 concurrent Vision workers (at most 3 page bitmaps in memory at once!).
-    /// - Fast-path extracts clean digital text layer directly when barcode scanning is disabled.
-    /// - Cancellation propagates cleanly across both rasterization and Vision inference.
-    public func recognizePDF(
-        at url: URL,
-        settings: OCRSettings,
-        onProgress: (@Sendable (Int, Int) -> Void)? = nil
-    ) async throws -> OCROutput {
-        enum PageWorkItem: @unchecked Sendable {
-            case nativeText(String)
-            case rasterImage(CGImage)
-            case failed
-        }
-
-        final class LockedPDFReader: @unchecked Sendable {
-            private let lock = NSLock()
-            private let document: PDFDocument
-            let pageCount: Int
-
-            init(document: PDFDocument) {
-                self.document = document
-                self.pageCount = document.pageCount
-            }
-
-            func renderOrExtractPage(at idx: Int, detectBarcodes: Bool) -> PageWorkItem {
-                lock.lock()
-                defer { lock.unlock() }
-                return autoreleasepool {
-                    guard let page = document.page(at: idx) else {
-                        return .failed
-                    }
-                    if !detectBarcodes,
-                       let native = page.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       VisionOCREngine.isUsableNativePDFText(native) {
-                        return .nativeText(native)
-                    }
-                    let bounds = page.bounds(for: .mediaBox)
-                    guard bounds.width > 0, bounds.height > 0 else { return .failed }
-                    let maxDim = max(bounds.width, bounds.height)
-                    let renderScale = max(0.5, min(2.0, VisionOCREngine.maxPDFRenderDimension / maxDim))
-                    let targetSize = CGSize(
-                        width: max(1, (bounds.width * renderScale).rounded()),
-                        height: max(1, (bounds.height * renderScale).rounded())
-                    )
-                    let thumbnail = page.thumbnail(of: targetSize, for: .mediaBox)
-                    if let cg = thumbnail.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-                        return .rasterImage(cg)
-                    }
-                    if let native = page.string?.trimmingCharacters(in: .whitespacesAndNewlines), !native.isEmpty {
-                        return .nativeText(native)
-                    }
-                    return .failed
-                }
-            }
-        }
-
-        let reader: LockedPDFReader = try await Self.runDetachedCancellable {
-            guard let document = PDFDocument(url: url) else {
-                throw OCREngineError.unreadableFile(url.path)
-            }
-            return LockedPDFReader(document: document)
-        }
-
-        struct PageOutcome: Sendable {
-            let index: Int
-            let rawText: String
-            let lines: [OCRObservationLine]
-            let barcodes: [OCRBarcodeResult]
-            let skipped: Bool
-        }
-
-        let pageCount = reader.pageCount
-        let maxConcurrency = 3
-        var outcomes: [PageOutcome] = []
-        outcomes.reserveCapacity(pageCount)
-        var completedCount = 0
-
-        try await withThrowingTaskGroup(of: PageOutcome.self) { group in
-            var nextPageIndex = 0
-            func enqueueNext() {
-                guard nextPageIndex < pageCount else { return }
-                let pageIndex = nextPageIndex
-                nextPageIndex += 1
-                group.addTask {
-                    try Task.checkCancellation()
-                    let item = reader.renderOrExtractPage(at: pageIndex, detectBarcodes: settings.detectBarcodesAndQR)
-                    try Task.checkCancellation()
-                    switch item {
-                    case .nativeText(let text):
-                        return PageOutcome(index: pageIndex, rawText: text, lines: [], barcodes: [], skipped: false)
-                    case .failed:
-                        return PageOutcome(index: pageIndex, rawText: "", lines: [], barcodes: [], skipped: true)
-                    case .rasterImage(let cg):
-                        do {
-                            let out = try Self.performRecognition(image: cg, settings: settings)
-                            return PageOutcome(
-                                index: pageIndex,
-                                rawText: out.rawText,
-                                lines: out.lines,
-                                barcodes: out.barcodes,
-                                skipped: false
-                            )
-                        } catch is CancellationError {
-                            throw CancellationError()
-                        } catch {
-                            return PageOutcome(index: pageIndex, rawText: "", lines: [], barcodes: [], skipped: true)
-                        }
-                    }
-                }
-            }
-
-            for _ in 0..<min(maxConcurrency, pageCount) {
-                enqueueNext()
-            }
-
-            while let result = try await group.next() {
-                outcomes.append(result)
-                completedCount += 1
-                onProgress?(completedCount, pageCount)
-                enqueueNext()
-            }
-        }
-
-        outcomes.sort { $0.index < $1.index }
-
-        var pageTexts: [String] = []
-        var allLines: [OCRObservationLine] = []
-        var allBarcodes: [OCRBarcodeResult] = []
-        var skippedPages = 0
-
-        for o in outcomes {
-            if o.skipped {
-                skippedPages += 1
-            } else {
-                if !o.rawText.isEmpty { pageTexts.append(o.rawText) }
-                allLines.append(contentsOf: o.lines)
-                allBarcodes.append(contentsOf: o.barcodes)
-            }
-        }
-
-        let combinedRaw = pageTexts.joined(separator: "\n\n")
-        let formatted = TextFormatting.format(
-            combinedRaw,
-            mode: settings.formattingMode,
-            normalizeCJKSpacing: settings.normalizeCJKSpacing
-        )
-        return OCROutput(
-            rawText: combinedRaw,
-            formattedText: formatted,
-            lines: allLines,
-            barcodes: allBarcodes,
-            engineName: displayName,
-            skippedPagesCount: skippedPages
-        )
-    }
-
-    private static func isUsableNativePDFText(_ text: String) -> Bool {
-        guard text.count >= 16 else { return false }
-        let replacementCount = text.unicodeScalars.filter { $0.value == 0xFFFD }.count
-        return Double(replacementCount) / Double(max(1, text.unicodeScalars.count)) < 0.05
     }
 
     /// Detects the word and full line/sentence closest to the cursor inside a localized screen capture.

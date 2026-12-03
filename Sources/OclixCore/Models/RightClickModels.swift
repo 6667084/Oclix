@@ -196,6 +196,7 @@ public struct CustomShellAction: Codable, Identifiable, Equatable, Sendable {
 }
 
 public enum BuiltInActionKind: String, Codable, CaseIterable, Sendable, Identifiable {
+    case newFolder
     case copyPath
     case copyFileName
     case directDelete
@@ -208,6 +209,7 @@ public enum BuiltInActionKind: String, Codable, CaseIterable, Sendable, Identifi
 
     public var localizationKey: String {
         switch self {
+        case .newFolder: return "rc.action.new_folder"
         case .copyPath: return "rc.action.copy_path"
         case .copyFileName: return "rc.action.copy_filename"
         case .directDelete: return "rc.action.direct_delete"
@@ -220,6 +222,7 @@ public enum BuiltInActionKind: String, Codable, CaseIterable, Sendable, Identifi
 
     public var symbolName: String {
         switch self {
+        case .newFolder: return "folder.badge.plus"
         case .copyPath: return "doc.on.clipboard"
         case .copyFileName: return "textformat.abc"
         case .directDelete: return "trash.slash"
@@ -228,6 +231,60 @@ public enum BuiltInActionKind: String, Codable, CaseIterable, Sendable, Identifi
         case .ocrImage: return "text.viewfinder"
         case .translateImage: return "translate"
         }
+    }
+}
+
+public enum RightClickSectionKind: String, Codable, CaseIterable, Sendable, Identifiable {
+    case visualBridge
+    case externalApps
+    case newFile
+    case builtInActions
+    case quickFolders
+    case customShell
+
+    public var id: String { rawValue }
+
+    public static let defaultOrder: [RightClickSectionKind] = [
+        .visualBridge,
+        .externalApps,
+        .newFile,
+        .builtInActions,
+        .quickFolders,
+        .customShell
+    ]
+
+    public var localizationKey: String {
+        switch self {
+        case .visualBridge: return "rc.section.visual_bridge"
+        case .externalApps: return "rc.open_with"
+        case .newFile: return "rc.new_file"
+        case .builtInActions: return "rc.builtin_actions"
+        case .quickFolders: return "rc.quick_folders"
+        case .customShell: return "rc.custom_shell"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .visualBridge: return "text.viewfinder"
+        case .externalApps: return "app.badge"
+        case .newFile: return "doc.badge.plus"
+        case .builtInActions: return "bolt.circle"
+        case .quickFolders: return "folder.badge.gearshape"
+        case .customShell: return "terminal"
+        }
+    }
+
+    public static func normalize(_ raw: [RightClickSectionKind]) -> [RightClickSectionKind] {
+        var seen = Set<RightClickSectionKind>()
+        var result: [RightClickSectionKind] = []
+        for item in raw where seen.insert(item).inserted {
+            result.append(item)
+        }
+        for item in defaultOrder where seen.insert(item).inserted {
+            result.append(item)
+        }
+        return result
     }
 }
 
@@ -246,6 +303,7 @@ public struct BuiltInActionConfig: Codable, Identifiable, Equatable, Sendable {
 
 public struct RightClickSettings: Codable, Equatable, Sendable {
     public var iconStyle: MenuIconStyle
+    public var sectionOrder: [RightClickSectionKind]
     public var newFilePlacement: MenuPlacement
     public var quickFoldersPlacement: MenuPlacement
     public var customShellPlacement: MenuPlacement
@@ -258,6 +316,7 @@ public struct RightClickSettings: Codable, Equatable, Sendable {
 
     public init(
         iconStyle: MenuIconStyle = .original,
+        sectionOrder: [RightClickSectionKind] = RightClickSectionKind.defaultOrder,
         newFilePlacement: MenuPlacement = .topLevel,
         quickFoldersPlacement: MenuPlacement = .submenu,
         customShellPlacement: MenuPlacement = .submenu,
@@ -269,6 +328,7 @@ public struct RightClickSettings: Codable, Equatable, Sendable {
         builtInActions: [BuiltInActionConfig] = PresetCatalog.defaultBuiltInActions
     ) {
         self.iconStyle = iconStyle
+        self.sectionOrder = RightClickSectionKind.normalize(sectionOrder)
         self.newFilePlacement = newFilePlacement
         self.quickFoldersPlacement = quickFoldersPlacement
         self.customShellPlacement = customShellPlacement
@@ -277,11 +337,11 @@ public struct RightClickSettings: Codable, Equatable, Sendable {
         self.fileTemplates = fileTemplates
         self.quickFolders = quickFolders
         self.customShellActions = customShellActions
-        self.builtInActions = builtInActions
+        self.builtInActions = Self.ensureAllBuiltInActions(builtInActions)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case iconStyle, newFilePlacement, quickFoldersPlacement, customShellPlacement
+        case iconStyle, sectionOrder, newFilePlacement, quickFoldersPlacement, customShellPlacement
         case hasScannedInitialApps, externalApps, fileTemplates, quickFolders
         case customShellActions, builtInActions
     }
@@ -289,6 +349,8 @@ public struct RightClickSettings: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         iconStyle = try c.decodeIfPresent(MenuIconStyle.self, forKey: .iconStyle) ?? .original
+        let decodedOrder = try c.decodeIfPresent([RightClickSectionKind].self, forKey: .sectionOrder) ?? RightClickSectionKind.defaultOrder
+        sectionOrder = RightClickSectionKind.normalize(decodedOrder)
         newFilePlacement = try c.decodeIfPresent(MenuPlacement.self, forKey: .newFilePlacement) ?? .topLevel
         quickFoldersPlacement = try c.decodeIfPresent(MenuPlacement.self, forKey: .quickFoldersPlacement) ?? .submenu
         customShellPlacement = try c.decodeIfPresent(MenuPlacement.self, forKey: .customShellPlacement) ?? .submenu
@@ -297,7 +359,24 @@ public struct RightClickSettings: Codable, Equatable, Sendable {
         fileTemplates = try c.decodeIfPresent([FileTemplateItem].self, forKey: .fileTemplates) ?? PresetCatalog.defaultFileTemplates
         quickFolders = try c.decodeIfPresent([QuickFolderItem].self, forKey: .quickFolders) ?? PresetCatalog.defaultQuickFolders
         customShellActions = try c.decodeIfPresent([CustomShellAction].self, forKey: .customShellActions) ?? PresetCatalog.defaultShellActions
-        builtInActions = try c.decodeIfPresent([BuiltInActionConfig].self, forKey: .builtInActions) ?? PresetCatalog.defaultBuiltInActions
+        let decodedBuiltIns = try c.decodeIfPresent([BuiltInActionConfig].self, forKey: .builtInActions) ?? PresetCatalog.defaultBuiltInActions
+        builtInActions = Self.ensureAllBuiltInActions(decodedBuiltIns)
+    }
+
+    public static func ensureAllBuiltInActions(_ existing: [BuiltInActionConfig]) -> [BuiltInActionConfig] {
+        var result: [BuiltInActionConfig] = []
+        var seen = Set<BuiltInActionKind>()
+        for item in existing where seen.insert(item.kind).inserted {
+            result.append(item)
+        }
+        for def in PresetCatalog.defaultBuiltInActions where seen.insert(def.kind).inserted {
+            if def.kind == .newFolder {
+                result.insert(def, at: 0)
+            } else {
+                result.append(def)
+            }
+        }
+        return result
     }
 }
 
@@ -337,6 +416,7 @@ public struct FinderMenuSnapshot: Codable, Equatable, Sendable {
     public var enableTranslateBridge: Bool
     public var language: AppLanguage
     public var iconStyle: MenuIconStyle
+    public var sectionOrder: [RightClickSectionKind]
     public var newFilePlacement: MenuPlacement
     public var quickFoldersPlacement: MenuPlacement
     public var customShellPlacement: MenuPlacement
@@ -353,6 +433,7 @@ public struct FinderMenuSnapshot: Codable, Equatable, Sendable {
         enableTranslateBridge: Bool,
         language: AppLanguage,
         iconStyle: MenuIconStyle,
+        sectionOrder: [RightClickSectionKind] = RightClickSectionKind.defaultOrder,
         newFilePlacement: MenuPlacement,
         quickFoldersPlacement: MenuPlacement,
         customShellPlacement: MenuPlacement,
@@ -368,6 +449,7 @@ public struct FinderMenuSnapshot: Codable, Equatable, Sendable {
         self.enableTranslateBridge = enableTranslateBridge
         self.language = language
         self.iconStyle = iconStyle
+        self.sectionOrder = RightClickSectionKind.normalize(sectionOrder)
         self.newFilePlacement = newFilePlacement
         self.quickFoldersPlacement = quickFoldersPlacement
         self.customShellPlacement = customShellPlacement
@@ -379,6 +461,32 @@ public struct FinderMenuSnapshot: Codable, Equatable, Sendable {
         self.updatedAt = updatedAt
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case isEnabled, enableOCRBridge, enableTranslateBridge, language, iconStyle, sectionOrder
+        case newFilePlacement, quickFoldersPlacement, customShellPlacement
+        case externalApps, fileTemplates, quickFolders, customShellActions, builtInActions, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        isEnabled = try c.decode(Bool.self, forKey: .isEnabled)
+        enableOCRBridge = try c.decode(Bool.self, forKey: .enableOCRBridge)
+        enableTranslateBridge = try c.decode(Bool.self, forKey: .enableTranslateBridge)
+        language = try c.decode(AppLanguage.self, forKey: .language)
+        iconStyle = try c.decode(MenuIconStyle.self, forKey: .iconStyle)
+        let rawOrder = try c.decodeIfPresent([RightClickSectionKind].self, forKey: .sectionOrder) ?? RightClickSectionKind.defaultOrder
+        sectionOrder = RightClickSectionKind.normalize(rawOrder)
+        newFilePlacement = try c.decode(MenuPlacement.self, forKey: .newFilePlacement)
+        quickFoldersPlacement = try c.decode(MenuPlacement.self, forKey: .quickFoldersPlacement)
+        customShellPlacement = try c.decode(MenuPlacement.self, forKey: .customShellPlacement)
+        externalApps = try c.decode([FinderMenuAppDescriptor].self, forKey: .externalApps)
+        fileTemplates = try c.decode([FinderMenuSimpleDescriptor].self, forKey: .fileTemplates)
+        quickFolders = try c.decode([FinderMenuSimpleDescriptor].self, forKey: .quickFolders)
+        customShellActions = try c.decode([FinderMenuSimpleDescriptor].self, forKey: .customShellActions)
+        builtInActions = try c.decode([BuiltInActionConfig].self, forKey: .builtInActions)
+        updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+    }
+
     /// Fail-closed minimal default snapshot used ONLY before the extension receives an authenticated
     /// snapshot from the host app: disables destructive/script actions by default.
     public static func failClosedDefault() -> FinderMenuSnapshot {
@@ -388,6 +496,7 @@ public struct FinderMenuSnapshot: Codable, Equatable, Sendable {
             enableTranslateBridge: false,
             language: .system,
             iconStyle: .monochrome,
+            sectionOrder: RightClickSectionKind.defaultOrder,
             newFilePlacement: .submenu,
             quickFoldersPlacement: .submenu,
             customShellPlacement: .submenu,

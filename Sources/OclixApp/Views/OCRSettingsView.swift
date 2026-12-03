@@ -53,6 +53,35 @@ public struct OCRSettingsView: View {
                     set: { val in coordinator.updateSettings { $0.ocr.freezeScreenOnCapture = val } }
                 ))
 
+                Toggle(L10n.tr("capture.auto_snap.enable", language: lang), isOn: Binding(
+                    get: { coordinator.settings.ocr.captureAutoSnapEnabled },
+                    set: { val in coordinator.updateSettings { $0.ocr.captureAutoSnapEnabled = val } }
+                ))
+
+                if coordinator.settings.ocr.captureAutoSnapEnabled {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(L10n.tr("capture.auto_snap.delay", language: lang))
+                            Spacer()
+                            Text(L10n.tr("trans.hover.dismiss_delay.seconds", language: lang, String(format: "%.1f", coordinator.settings.ocr.captureSnapHoverSeconds)))
+                                .font(.system(size: 12.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(
+                            value: Binding(
+                                get: { coordinator.settings.ocr.captureSnapHoverSeconds },
+                                set: { val in
+                                    let snapped = (val * 10.0).rounded() / 10.0
+                                    coordinator.updateSettings { $0.ocr.captureSnapHoverSeconds = snapped }
+                                }
+                            ),
+                            in: 0.1...2.0,
+                            step: 0.1
+                        )
+                    }
+                    .padding(.vertical, 2)
+                }
+
                 Toggle(L10n.tr("ocr.play_sound", language: lang), isOn: Binding(
                     get: { coordinator.settings.ocr.playCaptureSound },
                     set: { val in coordinator.updateSettings { $0.ocr.playCaptureSound = val } }

@@ -1,6 +1,7 @@
 import AppKit
 import CoreFoundation
 import Foundation
+import ImageIO
 import OclixCore
 import SwiftUI
 import UniformTypeIdentifiers
@@ -389,6 +390,7 @@ public final class AppCoordinator: ObservableObject {
             || previous.translation.hoverEnabled != current.translation.hoverEnabled
             || previous.translation.hoverTriggerKey != current.translation.hoverTriggerKey
             || previous.translation.hoverTriggerMode != current.translation.hoverTriggerMode
+            || previous.translation.hoverDismissDelaySeconds != current.translation.hoverDismissDelaySeconds
             || previous.translation.captureTranslateDoubleTapKey != current.translation.captureTranslateDoubleTapKey
             || previous.translation.selectionTranslateEnabled != current.translation.selectionTranslateEnabled
             || previous.ocr.preferredLanguages != current.ocr.preferredLanguages
@@ -593,7 +595,7 @@ public final class AppCoordinator: ObservableObject {
             case .captureTranslate, .selectionTranslate, .toggleHoverTranslate:
                 if settings.enableTranslationModule { active[action] = combo }
             case .unifiedCapture:
-                if settings.enableOCRModule || settings.enableTranslationModule { active[action] = combo }
+                active[action] = combo
             }
         }
         GlobalShortcutManager.shared.register(shortcuts: active)
@@ -639,10 +641,8 @@ public final class AppCoordinator: ObservableObject {
                 return
             }
         case .unifiedToolbar:
-            guard settings.enableOCRModule || settings.enableTranslationModule else {
-                toastController.showMessage(L10n.tr("ocr.module_disabled", language: settings.language), style: .error)
-                return
-            }
+            // Screenshot mode is always available regardless of OCR/Translation module toggles
+            break
         }
 
         guard ScreenCaptureEngine.shared.hasPermission() else {
@@ -656,7 +656,9 @@ public final class AppCoordinator: ObservableObject {
             freezeScreen: settings.ocr.freezeScreenOnCapture,
             language: settings.language,
             enableOCR: settings.enableOCRModule,
-            enableTranslate: settings.enableTranslationModule
+            enableTranslate: settings.enableTranslationModule,
+            autoSnapEnabled: settings.ocr.captureAutoSnapEnabled,
+            snapHoverSeconds: settings.ocr.captureSnapHoverSeconds
         ) { [weak self] finalAction in
             guard let self else { return }
             switch finalAction {
@@ -691,6 +693,45 @@ public final class AppCoordinator: ObservableObject {
                 }
             case .saveImage(let image):
                 self.saveImageWithPanel(image)
+            case .scrollCaptureFinished(let image, let rect):
+                let scale = NSScreen.screens.first(where: { $0.frame.intersects(rect) })?.backingScaleFactor ?? 2.0
+                let logicalSize = CGSize(
+                    width: max(1, CGFloat(image.width) / max(1.0, scale)),
+                    height: max(1, CGFloat(image.height) / max(1.0, scale))
+                )
+                let ns = NSImage(cgImage: image, size: logicalSize)
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                _ = pb.writeObjects([ns])
+
+                // Fit tall stitched image comfortably into visible screen height while preserving full-res CGImage for copy/save/OCR
+                let visibleH = (NSScreen.screens.first(where: { $0.frame.intersects(rect) }) ?? NSScreen.main)?.visibleFrame.height ?? 800
+                let maxDisplayH = max(240, visibleH * 0.78)
+                let aspect = logicalSize.width / max(1, logicalSize.height)
+                let dispH = min(logicalSize.height, maxDisplayH)
+                let dispW = max(120, dispH * aspect)
+                let pinRect = CGRect(
+                    x: rect.midX - dispW / 2,
+                    y: max(60, rect.midY - dispH / 2),
+                    width: dispW,
+                    height: dispH
+                )
+                self.pinController.pin(
+                    image: image,
+                    initialRect: pinRect,
+                    language: self.settings.language,
+                    onOCR: { [weak self] img in
+                        guard let self else { return }
+                        self.startOCRTask { reqID in await self.performOCR(image: img, origin: "scroll-capture", requestID: reqID) }
+                    },
+                    onTranslate: { [weak self] img, winRect in
+                        self?.startVisualTranslation(image: img, anchor: CGPoint(x: winRect.midX, y: winRect.midY))
+                    },
+                    onStatusMessage: { [weak self] msg, isError in
+                        self?.toastController.showMessage(msg, style: isError ? .error : .success)
+                    }
+                )
+                self.toastController.showMessage(L10n.tr("capture.scroll.done_copied", language: self.settings.language), style: .success)
             case .failed(let message):
                 self.toastController.showMessage(message, style: .error)
             case .cancelled:
@@ -706,32 +747,57 @@ public final class AppCoordinator: ObservableObject {
         }
 
         let pb = NSPasteboard.general
-        let imageTypes: [NSPasteboard.PasteboardType] = [.png, .tiff]
-        for type in imageTypes {
-            if let data = pb.data(forType: type),
-               let nsImg = NSImage(data: data),
-               let cgImage = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-                startOCRTask { reqID in await self.performOCR(image: cgImage, origin: "clipboard", requestID: reqID) }
+
+        // 1. Check copied file URLs FIRST! When copying a file in Finder (⌘C), macOS also writes
+        //    the file's icon thumbnail as `.tiff` onto the pasteboard (which literally shows "PNG"/"JPG"/"PDF").
+        //    Reading file URLs first ensures we OCR the real image file and NEVER the Finder icon thumbnail.
+        if let fileURLs = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           !fileURLs.isEmpty {
+            let imageFiles = fileURLs.filter { VisionOCREngine.supportedImageExtensions.contains($0.pathExtension.lowercased()) }
+            if !imageFiles.isEmpty {
+                startFileOCR(fileURLs: imageFiles)
                 return
             }
+            // Clipboard contains only non-image files (e.g. PDF, document, folder): do NOT fall back to icon TIFF!
+            toastController.showMessage(L10n.tr("ocr.clipboard_no_image", language: settings.language), style: .info)
+            return
         }
 
-        let allowed = Set(["png", "jpg", "jpeg", "webp", "heic", "heif", "tiff", "tif", "bmp", "gif", "pdf"])
-        if let fileURLs = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
-            let visualFiles = fileURLs.filter { allowed.contains($0.pathExtension.lowercased()) }
-            if !visualFiles.isEmpty {
-                startFileOCR(fileURLs: visualFiles)
-                return
-            }
-        }
-
-        if let nsImage = NSImage(pasteboard: pb),
-           let cgImage = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+        // 2. Direct bitmap image on pasteboard (screenshots, browser/WeChat "Copy Image", etc.)
+        if let cgImage = Self.decodeClipboardImage(from: pb) {
             startOCRTask { reqID in await self.performOCR(image: cgImage, origin: "clipboard", requestID: reqID) }
             return
         }
 
         toastController.showMessage(L10n.tr("ocr.clipboard_no_image", language: settings.language), style: .info)
+    }
+
+    private static func decodeClipboardImage(from pb: NSPasteboard) -> CGImage? {
+        let imageTypes: [NSPasteboard.PasteboardType] = [
+            .png,
+            NSPasteboard.PasteboardType("public.jpeg"),
+            NSPasteboard.PasteboardType("public.heic"),
+            NSPasteboard.PasteboardType("org.webmproject.webp"),
+            .tiff,
+            NSPasteboard.PasteboardType("com.compuserve.gif"),
+            NSPasteboard.PasteboardType("com.microsoft.bmp")
+        ]
+        for type in imageTypes {
+            guard let data = pb.data(forType: type), !data.isEmpty else { continue }
+            if let source = CGImageSourceCreateWithData(data as CFData, nil),
+               let cg = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+                return cg
+            }
+            if let nsImg = NSImage(data: data),
+               let cg = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                return cg
+            }
+        }
+        if let nsImage = NSImage(pasteboard: pb),
+           let cg = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            return cg
+        }
+        return nil
     }
 
     /// Authoritative async Accessibility selection translation (off main thread, zero synthetic Cmd+C).
@@ -785,38 +851,18 @@ public final class AppCoordinator: ObservableObject {
         var allLines: [OCRObservationLine] = []
         var allBarcodes: [OCRBarcodeResult] = []
         var failedFiles: [String] = []
-        var totalSkippedPages = 0
 
         for url in fileURLs {
             if Task.isCancelled || activeOCRRequestID != requestID || !settings.enableOCRModule { return }
-            let isPDF = url.pathExtension.lowercased() == "pdf"
-            let fileName = url.lastPathComponent
-            let progressCallback: (@Sendable (Int, Int) -> Void)?
-            if isPDF {
-                progressCallback = { [weak self] (done: Int, total: Int) in
-                    guard total > 1 else { return }
-                    Task { @MainActor [weak self] in
-                        guard let self, self.activeOCRRequestID == requestID else { return }
-                        self.toastController.showMessage(
-                            L10n.tr("ocr.pdf_progress", language: self.settings.language, fileName, done, total),
-                            style: .info,
-                            duration: 3.0
-                        )
-                    }
-                }
-            } else {
-                progressCallback = nil
-            }
             do {
                 let out = try await VisionOCREngine.shared.recognizeFile(
                     at: url,
                     settings: settings.ocr,
-                    onProgress: progressCallback
+                    onProgress: nil
                 )
                 if !out.rawText.isEmpty { combinedRaw.append(out.rawText) }
                 allLines.append(contentsOf: out.lines)
                 allBarcodes.append(contentsOf: out.barcodes)
-                totalSkippedPages += out.skippedPagesCount
             } catch is CancellationError {
                 return
             } catch {
@@ -841,8 +887,6 @@ public final class AppCoordinator: ObservableObject {
                 failedFiles.count,
                 failedFiles.prefix(2).joined(separator: "; ")
             )
-        } else if totalSkippedPages > 0 {
-            warningMessage = L10n.tr("ocr.pdf_partial_pages", language: settings.language, totalSkippedPages)
         }
 
         if formatted.isEmpty && warningMessage != nil {
@@ -855,8 +899,7 @@ public final class AppCoordinator: ObservableObject {
             formattedText: formatted,
             lines: allLines,
             barcodes: allBarcodes,
-            engineName: "Apple Vision",
-            skippedPagesCount: totalSkippedPages
+            engineName: "Apple Vision"
         )
         handleOCROutput(merged, origin: "file", warningMessage: warningMessage)
     }

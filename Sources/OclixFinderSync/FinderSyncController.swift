@@ -24,7 +24,7 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
     private var dncObservers: [NSObjectProtocol] = []
 
     private static let visualExtensions: Set<String> = [
-        "png", "jpg", "jpeg", "webp", "heic", "heif", "tiff", "tif", "bmp", "gif", "pdf"
+        "png", "jpg", "jpeg", "webp", "heic", "heif", "tiff", "tif", "bmp", "gif"
     ]
 
     override init() {
@@ -172,6 +172,7 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
         a.isEnabled == b.isEnabled
             && a.language == b.language
             && a.iconStyle == b.iconStyle
+            && a.sectionOrder == b.sectionOrder
             && a.enableOCRBridge == b.enableOCRBridge
             && a.enableTranslateBridge == b.enableTranslateBridge
             && a.externalApps == b.externalApps
@@ -248,6 +249,11 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
         let containerTargets: [URL] = !selectedURLs.isEmpty ? selectedURLs : (targetedURL.map { [$0] } ?? [])
         let directoryPath = targetedURL?.path
 
+        // Classify selected items: pure folders vs pure files vs mixed (packages like .app count as files)
+        let folderCount = explicitItems.filter { Self.isRegularDirectory($0) }.count
+        let allSelectedAreFolders = hasExplicitItems && folderCount == explicitItems.count
+        let allSelectedAreFiles = hasExplicitItems && folderCount == 0
+
         let lang = snap.language
         let hasVisualTargets = hasExplicitItems && explicitItems.contains {
             Self.visualExtensions.contains($0.pathExtension.lowercased())
@@ -264,191 +270,223 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
             }
         }
 
-        // 1. Visual OCR & Translate bridge items (explicitly selected images/PDFs only)
-        if hasVisualTargets {
-            let visualPaths = explicitItems
-                .filter { Self.visualExtensions.contains($0.pathExtension.lowercased()) }
-                .map(\.path)
-
-            if snap.enableOCRBridge,
-               let cfg = snap.builtInActions.first(where: { $0.kind == .ocrImage }), cfg.isEnabled {
-                addItem(makeActionItem(
-                    title: L10n.tr("rc.action.ocr_image", language: lang),
-                    symbol: "text.viewfinder",
-                    command: .ocrFiles,
-                    targetPaths: visualPaths,
-                    directoryPath: directoryPath,
-                    isFromItemSelection: true,
-                    iconStyle: snap.iconStyle
-                ), placement: cfg.placement)
-            }
-            if snap.enableTranslateBridge,
-               let cfg = snap.builtInActions.first(where: { $0.kind == .translateImage }), cfg.isEnabled {
-                addItem(makeActionItem(
-                    title: L10n.tr("rc.action.translate_image", language: lang),
-                    symbol: "translate",
-                    command: .translateFiles,
-                    targetPaths: visualPaths,
-                    directoryPath: directoryPath,
-                    isFromItemSelection: true,
-                    iconStyle: snap.iconStyle
-                ), placement: cfg.placement)
-            }
-        }
-
-        // 2. External Apps (Open With)
         let openTargetPaths = containerTargets.map(\.path)
-        for app in snap.externalApps {
-            addItem(makeActionItem(
-                title: app.name,
-                symbol: app.symbolName,
-                appIconPath: app.appPath,
-                command: .openWithApp,
-                itemId: app.id,
-                targetPaths: openTargetPaths,
-                directoryPath: directoryPath,
-                isFromItemSelection: hasExplicitItems,
-                iconStyle: snap.iconStyle
-            ), placement: app.placement)
-        }
-
-        // 3. New File Templates submenu (container / folder context)
-        if !snap.fileTemplates.isEmpty && directoryPath != nil {
-            let newFileParent = NSMenuItem(title: L10n.tr("rc.new_file", language: lang), action: nil, keyEquivalent: "")
-            applyIcon(to: newFileParent, symbol: "doc.badge.plus", appPath: nil, style: snap.iconStyle)
-            let tplMenu = NSMenu()
-            for tpl in snap.fileTemplates {
-                tplMenu.addItem(makeActionItem(
-                    title: tpl.title,
-                    symbol: "doc",
-                    command: .createNewFile,
-                    itemId: tpl.id,
-                    targetPaths: [],
-                    directoryPath: directoryPath,
-                    isFromItemSelection: false,
-                    iconStyle: snap.iconStyle
-                ))
-            }
-            newFileParent.submenu = tplMenu
-            addItem(newFileParent, placement: snap.newFilePlacement)
-        }
-
-        // 4. Built-in file actions
         let explicitPaths = explicitItems.map(\.path)
-        for cfg in snap.builtInActions where cfg.isEnabled {
-            if cfg.kind == .ocrImage || cfg.kind == .translateImage { continue }
-            switch cfg.kind {
-            case .copyPath:
-                if !openTargetPaths.isEmpty {
+
+        for section in RightClickSectionKind.normalize(snap.sectionOrder) {
+            switch section {
+            case .visualBridge:
+                // Visual OCR & Translate bridge items (explicitly selected images only)
+                if hasVisualTargets {
+                    let visualPaths = explicitItems
+                        .filter { Self.visualExtensions.contains($0.pathExtension.lowercased()) }
+                        .map(\.path)
+
+                    for cfg in snap.builtInActions where cfg.isEnabled {
+                        if cfg.kind == .ocrImage && snap.enableOCRBridge {
+                            addItem(makeActionItem(
+                                title: L10n.tr("rc.action.ocr_image", language: lang),
+                                symbol: "text.viewfinder",
+                                command: .ocrFiles,
+                                targetPaths: visualPaths,
+                                directoryPath: directoryPath,
+                                isFromItemSelection: true,
+                                iconStyle: snap.iconStyle
+                            ), placement: cfg.placement)
+                        } else if cfg.kind == .translateImage && snap.enableTranslateBridge {
+                            addItem(makeActionItem(
+                                title: L10n.tr("rc.action.translate_image", language: lang),
+                                symbol: "translate",
+                                command: .translateFiles,
+                                targetPaths: visualPaths,
+                                directoryPath: directoryPath,
+                                isFromItemSelection: true,
+                                iconStyle: snap.iconStyle
+                            ), placement: cfg.placement)
+                        }
+                    }
+                }
+
+            case .externalApps:
+                // External Apps (Open With) in user-defined order
+                for app in snap.externalApps {
                     addItem(makeActionItem(
-                        title: L10n.tr("rc.action.copy_path", language: lang),
-                        symbol: cfg.kind.symbolName,
-                        command: .copyPath,
+                        title: app.name,
+                        symbol: app.symbolName,
+                        appIconPath: app.appPath,
+                        command: .openWithApp,
+                        itemId: app.id,
                         targetPaths: openTargetPaths,
                         directoryPath: directoryPath,
                         isFromItemSelection: hasExplicitItems,
                         iconStyle: snap.iconStyle
-                    ), placement: cfg.placement)
+                    ), placement: app.placement)
                 }
 
-            case .copyFileName:
-                if hasExplicitItems {
-                    addItem(makeActionItem(
-                        title: L10n.tr("rc.action.copy_filename", language: lang),
-                        symbol: cfg.kind.symbolName,
-                        command: .copyFileName,
-                        targetPaths: explicitPaths,
-                        directoryPath: directoryPath,
-                        isFromItemSelection: true,
-                        iconStyle: snap.iconStyle
-                    ), placement: cfg.placement)
+            case .newFile:
+                // New File Templates submenu (container / folder context) in user-defined order
+                if !snap.fileTemplates.isEmpty && directoryPath != nil {
+                    let newFileParent = NSMenuItem(title: L10n.tr("rc.new_file", language: lang), action: nil, keyEquivalent: "")
+                    applyIcon(to: newFileParent, symbol: "doc.badge.plus", appPath: nil, style: snap.iconStyle)
+                    let tplMenu = NSMenu()
+                    for tpl in snap.fileTemplates {
+                        tplMenu.addItem(makeActionItem(
+                            title: tpl.title,
+                            symbol: "doc",
+                            command: .createNewFile,
+                            itemId: tpl.id,
+                            targetPaths: [],
+                            directoryPath: directoryPath,
+                            isFromItemSelection: false,
+                            iconStyle: snap.iconStyle
+                        ))
+                    }
+                    newFileParent.submenu = tplMenu
+                    addItem(newFileParent, placement: snap.newFilePlacement)
                 }
 
-            case .toggleHidden:
-                if hasExplicitItems {
-                    addItem(makeActionItem(
-                        title: L10n.tr("rc.action.toggle_hidden", language: lang),
-                        symbol: cfg.kind.symbolName,
-                        command: .toggleHidden,
-                        targetPaths: explicitPaths,
-                        directoryPath: directoryPath,
-                        isFromItemSelection: true,
-                        iconStyle: snap.iconStyle
-                    ), placement: cfg.placement)
+            case .builtInActions:
+                // Built-in file & folder actions in user-defined order
+                for cfg in snap.builtInActions where cfg.isEnabled {
+                    if cfg.kind == .ocrImage || cfg.kind == .translateImage { continue }
+                    switch cfg.kind {
+                    case .newFolder:
+                        if directoryPath != nil {
+                            addItem(makeActionItem(
+                                title: L10n.tr("rc.action.new_folder", language: lang),
+                                symbol: cfg.kind.symbolName,
+                                command: .createNewFolder,
+                                targetPaths: [],
+                                directoryPath: directoryPath,
+                                isFromItemSelection: false,
+                                iconStyle: snap.iconStyle
+                            ), placement: cfg.placement)
+                        }
+
+                    case .copyPath:
+                        // Only shown when right-clicking actual file(s) or folder(s); NEVER shown on empty container space!
+                        if hasExplicitItems {
+                            let copyPathTitle: String
+                            if allSelectedAreFolders {
+                                copyPathTitle = L10n.tr("rc.action.copy_folder_path", language: lang)
+                            } else if allSelectedAreFiles {
+                                copyPathTitle = L10n.tr("rc.action.copy_file_path", language: lang)
+                            } else {
+                                copyPathTitle = L10n.tr("rc.action.copy_path", language: lang)
+                            }
+                            addItem(makeActionItem(
+                                title: copyPathTitle,
+                                symbol: cfg.kind.symbolName,
+                                command: .copyPath,
+                                targetPaths: explicitPaths,
+                                directoryPath: directoryPath,
+                                isFromItemSelection: true,
+                                iconStyle: snap.iconStyle
+                            ), placement: cfg.placement)
+                        }
+
+                    case .copyFileName:
+                        if hasExplicitItems {
+                            addItem(makeActionItem(
+                                title: L10n.tr("rc.action.copy_filename", language: lang),
+                                symbol: cfg.kind.symbolName,
+                                command: .copyFileName,
+                                targetPaths: explicitPaths,
+                                directoryPath: directoryPath,
+                                isFromItemSelection: true,
+                                iconStyle: snap.iconStyle
+                            ), placement: cfg.placement)
+                        }
+
+                    case .toggleHidden:
+                        if hasExplicitItems {
+                            addItem(makeActionItem(
+                                title: L10n.tr("rc.action.toggle_hidden", language: lang),
+                                symbol: cfg.kind.symbolName,
+                                command: .toggleHidden,
+                                targetPaths: explicitPaths,
+                                directoryPath: directoryPath,
+                                isFromItemSelection: true,
+                                iconStyle: snap.iconStyle
+                            ), placement: cfg.placement)
+                        }
+
+                    case .airDrop:
+                        if hasExplicitItems {
+                            addItem(makeActionItem(
+                                title: L10n.tr("rc.action.airdrop", language: lang),
+                                symbol: cfg.kind.symbolName,
+                                command: .airDrop,
+                                targetPaths: explicitPaths,
+                                directoryPath: directoryPath,
+                                isFromItemSelection: true,
+                                iconStyle: snap.iconStyle
+                            ), placement: cfg.placement)
+                        }
+
+                    case .directDelete:
+                        // Strictly shown ONLY on explicitly selected items in an item menu; confirmation is always enforced by host.
+                        if hasExplicitItems {
+                            addItem(makeActionItem(
+                                title: L10n.tr("rc.action.direct_delete", language: lang),
+                                symbol: cfg.kind.symbolName,
+                                command: .directDelete,
+                                targetPaths: explicitPaths,
+                                directoryPath: directoryPath,
+                                isFromItemSelection: true,
+                                iconStyle: snap.iconStyle
+                            ), placement: cfg.placement)
+                        }
+
+                    case .ocrImage, .translateImage:
+                        break
+                    }
                 }
 
-            case .airDrop:
-                if hasExplicitItems {
-                    addItem(makeActionItem(
-                        title: L10n.tr("rc.action.airdrop", language: lang),
-                        symbol: cfg.kind.symbolName,
-                        command: .airDrop,
-                        targetPaths: explicitPaths,
-                        directoryPath: directoryPath,
-                        isFromItemSelection: true,
-                        iconStyle: snap.iconStyle
-                    ), placement: cfg.placement)
+            case .quickFolders:
+                // Quick Access Folders in user-defined order
+                if !snap.quickFolders.isEmpty {
+                    let folderParent = NSMenuItem(title: L10n.tr("rc.quick_folders", language: lang), action: nil, keyEquivalent: "")
+                    applyIcon(to: folderParent, symbol: "folder.badge.gearshape", appPath: nil, style: snap.iconStyle)
+                    let fMenu = NSMenu()
+                    for folder in snap.quickFolders {
+                        fMenu.addItem(makeActionItem(
+                            title: folder.title,
+                            symbol: "folder",
+                            command: .openQuickFolder,
+                            itemId: folder.id,
+                            targetPaths: [],
+                            directoryPath: directoryPath,
+                            isFromItemSelection: false,
+                            iconStyle: snap.iconStyle
+                        ))
+                    }
+                    folderParent.submenu = fMenu
+                    addItem(folderParent, placement: snap.quickFoldersPlacement)
                 }
 
-            case .directDelete:
-                // Strictly shown ONLY on explicitly selected items in an item menu; confirmation is always enforced by host.
-                if hasExplicitItems {
-                    addItem(makeActionItem(
-                        title: L10n.tr("rc.action.direct_delete", language: lang),
-                        symbol: cfg.kind.symbolName,
-                        command: .directDelete,
-                        targetPaths: explicitPaths,
-                        directoryPath: directoryPath,
-                        isFromItemSelection: true,
-                        iconStyle: snap.iconStyle
-                    ), placement: cfg.placement)
+            case .customShell:
+                // Custom Shell Actions in user-defined order
+                if !snap.customShellActions.isEmpty {
+                    let shellParent = NSMenuItem(title: L10n.tr("rc.custom_shell", language: lang), action: nil, keyEquivalent: "")
+                    applyIcon(to: shellParent, symbol: "terminal", appPath: nil, style: snap.iconStyle)
+                    let sMenu = NSMenu()
+                    for sh in snap.customShellActions {
+                        sMenu.addItem(makeActionItem(
+                            title: sh.title,
+                            symbol: "chevron.right.square",
+                            command: .runCustomShell,
+                            itemId: sh.id,
+                            targetPaths: openTargetPaths,
+                            directoryPath: directoryPath,
+                            isFromItemSelection: hasExplicitItems,
+                            iconStyle: snap.iconStyle
+                        ))
+                    }
+                    shellParent.submenu = sMenu
+                    addItem(shellParent, placement: snap.customShellPlacement)
                 }
-
-            case .ocrImage, .translateImage:
-                break
             }
-        }
-
-        // 5. Quick Access Folders
-        if !snap.quickFolders.isEmpty {
-            let folderParent = NSMenuItem(title: L10n.tr("rc.quick_folders", language: lang), action: nil, keyEquivalent: "")
-            applyIcon(to: folderParent, symbol: "folder.badge.gearshape", appPath: nil, style: snap.iconStyle)
-            let fMenu = NSMenu()
-            for folder in snap.quickFolders {
-                fMenu.addItem(makeActionItem(
-                    title: folder.title,
-                    symbol: "folder",
-                    command: .openQuickFolder,
-                    itemId: folder.id,
-                    targetPaths: [],
-                    directoryPath: directoryPath,
-                    isFromItemSelection: false,
-                    iconStyle: snap.iconStyle
-                ))
-            }
-            folderParent.submenu = fMenu
-            addItem(folderParent, placement: snap.quickFoldersPlacement)
-        }
-
-        // 6. Custom Shell Actions
-        if !snap.customShellActions.isEmpty {
-            let shellParent = NSMenuItem(title: L10n.tr("rc.custom_shell", language: lang), action: nil, keyEquivalent: "")
-            applyIcon(to: shellParent, symbol: "terminal", appPath: nil, style: snap.iconStyle)
-            let sMenu = NSMenu()
-            for sh in snap.customShellActions {
-                sMenu.addItem(makeActionItem(
-                    title: sh.title,
-                    symbol: "chevron.right.square",
-                    command: .runCustomShell,
-                    itemId: sh.id,
-                    targetPaths: openTargetPaths,
-                    directoryPath: directoryPath,
-                    isFromItemSelection: hasExplicitItems,
-                    iconStyle: snap.iconStyle
-                ))
-            }
-            shellParent.submenu = sMenu
-            addItem(shellParent, placement: snap.customShellPlacement)
         }
 
         if !subMenu.items.isEmpty {
@@ -521,8 +559,36 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
         }
     }
 
+    private static func isRegularDirectory(_ url: URL) -> Bool {
+        if let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey]) {
+            return (values.isDirectory == true) && (values.isPackage != true)
+        }
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) {
+            return isDir.boolValue && !NSWorkspace.shared.isFilePackage(atPath: url.path)
+        }
+        return url.hasDirectoryPath
+    }
+
     @objc private func handleMenuAction(_ sender: NSMenuItem) {
         guard let payload = sender.representedObject as? MenuActionPayload else { return }
+
+        // For copy-path / copy-filename, write directly to the general pasteboard synchronously on the main thread
+        // inside FinderSync so ⌘V works IMMEDIATELY (0ms) even if the host app is asleep, cold-starting, or IPC is busy.
+        // We still forward the action to the host app so it can show the confirmation toast.
+        if (payload.command == .copyPath || payload.command == .copyFileName),
+           payload.isFromItemSelection,
+           !payload.targetPaths.isEmpty {
+            let text = payload.targetPaths
+                .map { rawPath -> String in
+                    let standardized = URL(fileURLWithPath: rawPath).standardizedFileURL
+                    return payload.command == .copyFileName ? standardized.lastPathComponent : standardized.path
+                }
+                .joined(separator: "\n")
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            _ = pb.setString(text, forType: .string)
+        }
 
         // Frozen target paths captured when the context menu was constructed (never mutated if selection shifts)
         let request = FinderActionRequest(

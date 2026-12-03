@@ -245,51 +245,62 @@ public final class UpdateManager: ObservableObject {
         }
     }
 
-    public func installUpdateAndRestart(_ info: ReleaseUpdateInfo, language: AppLanguage) {
-        guard !state.isBusy, activeTask == nil else { return }
+    public func installUpdateAndRestart(
+        _ info: ReleaseUpdateInfo,
+        language: AppLanguage,
+        mirrorPrefix: String = "https://gh-proxy.com/"
+    ) {
+        switch state {
+        case .downloading, .verifying, .installingAndRestarting:
+            return
+        default:
+            break
+        }
+        // Cancel any lingering background check task so user click on "Install & Restart" is never silently dropped
+        activeTask?.cancel()
+        activeTask = nil
 
         let targetAppURL = Bundle.main.bundleURL.resolvingSymlinksInPath()
         let fm = FileManager.default
         guard targetAppURL.pathExtension.lowercased() == "app",
               fm.fileExists(atPath: targetAppURL.appendingPathComponent("Contents/Info.plist").path) else {
-            state = .failed(L10n.tr("update.dev_mode_unsupported", language: language))
+            state = .failed(L10n.tr("update.dev_mode_unsupported", language: language), retryInfo: info)
             return
         }
 
         if let vals = try? targetAppURL.resourceValues(forKeys: [.volumeIsReadOnlyKey]),
            vals.volumeIsReadOnly == true {
-            state = .failed(L10n.tr("update.read_only_volume", language: language))
+            state = .failed(L10n.tr("update.read_only_volume", language: language), retryInfo: info)
             return
         }
 
         let parentDir = targetAppURL.deletingLastPathComponent()
         guard fm.isWritableFile(atPath: parentDir.path) && fm.isWritableFile(atPath: targetAppURL.path) else {
-            state = .failed(L10n.tr("update.not_writable_location", language: language, parentDir.path))
+            state = .failed(L10n.tr("update.not_writable_location", language: language, parentDir.path), retryInfo: info)
             return
         }
 
         // Pre-check volume capability for kernel-atomic RENAME_SWAP before downloading
         guard AtomicBundleUpdater.volumeSupportsAtomicSwap(atDirectoryPath: parentDir.path) else {
-            state = .failed(L10n.tr("update.swap_unsupported_volume", language: language))
+            state = .failed(L10n.tr("update.swap_unsupported_volume", language: language), retryInfo: info)
             return
         }
 
         // Verify our currently installed trusted CLI updater helper exists before downloading
         let trustedCurrentCLI = targetAppURL.appendingPathComponent("Contents/MacOS/cli/oclix")
         guard fm.isExecutableFile(atPath: trustedCurrentCLI.path) else {
-            state = .failed(UpdateError.updaterHelperMissing.localizedDescription)
+            state = .failed(UpdateError.updaterHelperMissing.localizedDescription, retryInfo: info)
             return
         }
 
         // Fail-closed: require valid signing metadata of running installation
         guard let selfMeta = IPCPeerAuthenticator.currentProcessSigningMetadata() else {
-            state = .failed(UpdateError.selfIdentityUnavailable.localizedDescription)
+            state = .failed(UpdateError.selfIdentityUnavailable.localizedDescription, retryInfo: info)
             return
         }
 
         let opID = UUID()
         activeOperationID = opID
-        activeTask?.cancel()
         activeTask = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.runInstallPipeline(
@@ -298,9 +309,21 @@ public final class UpdateManager: ObservableObject {
                 targetAppURL: targetAppURL,
                 trustedCurrentCLI: trustedCurrentCLI,
                 selfTeamID: selfMeta.teamID,
+                mirrorPrefix: mirrorPrefix,
                 language: language
             )
         }
+    }
+
+    public func preferredManualDownloadURL(for info: ReleaseUpdateInfo, mirrorPrefix: String) -> URL {
+        if let mirrored = UpdateTrustPolicy.mirroredDownloadURL(for: info.dmgDownloadURL, mirrorPrefix: mirrorPrefix) {
+            return mirrored
+        }
+        if let firstBuiltIn = UpdateTrustPolicy.defaultGitHubMirrorPrefixes.first,
+           let mirrored = UpdateTrustPolicy.mirroredDownloadURL(for: info.dmgDownloadURL, mirrorPrefix: firstBuiltIn) {
+            return mirrored
+        }
+        return info.dmgDownloadURL
     }
 
     private func runInstallPipeline(
@@ -309,6 +332,7 @@ public final class UpdateManager: ObservableObject {
         targetAppURL: URL,
         trustedCurrentCLI: URL,
         selfTeamID: String?,
+        mirrorPrefix: String,
         language: AppLanguage
     ) async {
         let fm = FileManager.default
@@ -330,57 +354,57 @@ public final class UpdateManager: ObservableObject {
             try fm.createDirectory(at: stagingRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             let dmgLocalURL = stagingRoot.appendingPathComponent(info.dmgAssetName)
 
-            // 1. Download paired .sha256 and Ed25519 v2 manifest (.sig) with per-hop HTTPS validation & 1 MiB cap
+            // 1. Download paired .sha256 and Ed25519 v2 manifest (.sig) with automatic GitHub -> Mirror fallback.
+            //    Every candidate is cryptographically validated locally so mirror errors/HTML pages fail over cleanly.
             guard activeOperationID == opID else { return }
             state = .downloading(info: info, progress: 0.0, receivedBytes: 0, totalBytes: info.fileSize)
 
-            let shaContent = try await downloadTrustedText(from: info.sha256DownloadURL)
-            guard let expectedSHA = SHA256ChecksumParser.parseExpectedHex(
-                from: shaContent,
-                expectedAssetName: info.dmgAssetName
-            ) else {
-                throw UpdateError.checksumMissingOrMalformed
-            }
+            var preferredMirrorHost: String? = nil
 
-            let sigContent = try await downloadTrustedText(from: info.signatureDownloadURL)
-            guard let signedManifest = UpdateSignatureVerifier.verifyManifest(
-                rawContent: sigContent,
-                expectedVersion: info.version.description,
-                expectedAssetName: info.dmgAssetName,
-                expectedDMGSHA256Hex: expectedSHA
-            ) else {
-                throw UpdateError.signatureMissingOrInvalid
-            }
-            try Task.checkCancellation()
-            guard activeOperationID == opID else { return }
-
-            // 2. Download DMG with progress updates guarded by BOTH opID AND current `.downloading` phase!
-            let downloader = TrustedFileDownloader()
-            self.activeDownloader = downloader
-            try await downloader.download(from: info.dmgDownloadURL, to: dmgLocalURL) { [weak self] received, total in
-                Task { @MainActor [weak self] in
-                    guard let self,
-                          self.activeOperationID == opID,
-                          case .downloading = self.state else { return }
-                    let expectedTotal = total > 0 ? total : max(1, info.fileSize)
-                    let frac = min(1.0, max(0.0, Double(received) / Double(expectedTotal)))
-                    self.state = .downloading(info: info, progress: frac, receivedBytes: received, totalBytes: expectedTotal)
+            let (expectedSHA, shaMirrorHost): (String, String?) = try await downloadValidatedTextWithFallback(
+                originalURL: info.sha256DownloadURL,
+                customMirrorPrefix: mirrorPrefix,
+                preferredMirrorHost: preferredMirrorHost
+            ) { text in
+                guard let parsed = SHA256ChecksumParser.parseExpectedHex(
+                    from: text,
+                    expectedAssetName: info.dmgAssetName
+                ) else {
+                    throw UpdateError.checksumMissingOrMalformed
                 }
+                return parsed
             }
-            if activeOperationID == opID {
-                self.activeDownloader = nil
+            preferredMirrorHost = shaMirrorHost
+
+            let ((sigContent, signedManifest), sigMirrorHost): ((String, SignedReleaseManifest), String?) = try await downloadValidatedTextWithFallback(
+                originalURL: info.signatureDownloadURL,
+                customMirrorPrefix: mirrorPrefix,
+                preferredMirrorHost: preferredMirrorHost
+            ) { text in
+                guard let manifest = UpdateSignatureVerifier.verifyManifest(
+                    rawContent: text,
+                    expectedVersion: info.version.description,
+                    expectedAssetName: info.dmgAssetName,
+                    expectedDMGSHA256Hex: expectedSHA
+                ) else {
+                    throw UpdateError.signatureMissingOrInvalid
+                }
+                return (text, manifest)
             }
+            preferredMirrorHost = sigMirrorHost
             try Task.checkCancellation()
             guard activeOperationID == opID else { return }
 
-            // 3. Verify streaming SHA-256 of downloaded DMG and re-verify Ed25519 manifest against actual file digest
-            state = .verifying(info)
-            let actualSHA = try await Task.detached(priority: .userInitiated) {
-                try Self.computeFileSHA256Hex(at: dmgLocalURL)
-            }.value
-            guard actualSHA.lowercased() == expectedSHA.lowercased() else {
-                throw UpdateError.checksumMismatch(expected: expectedSHA, actual: actualSHA)
-            }
+            // 2 & 3. Download DMG with automatic GitHub -> Mirror fallback and immediate streaming SHA-256 verification.
+            //        If a mirror returns a truncated/corrupted payload, cleanly fall over to the next candidate source.
+            let actualSHA = try await downloadAndVerifyDMGWithFallback(
+                opID: opID,
+                info: info,
+                destinationURL: dmgLocalURL,
+                expectedSHA: expectedSHA,
+                customMirrorPrefix: mirrorPrefix,
+                preferredMirrorHost: preferredMirrorHost
+            )
             guard UpdateSignatureVerifier.verifyManifest(
                 rawContent: sigContent,
                 expectedVersion: info.version.description,
@@ -500,14 +524,138 @@ public final class UpdateManager: ObservableObject {
         return try JSONDecoder().decode(GitHubReleasePayload.self, from: data)
     }
 
-    private func downloadTrustedText(from url: URL) async throws -> String {
+    private func orderedCandidates(
+        for originalURL: URL,
+        customMirrorPrefix: String,
+        preferredMirrorHost: String?
+    ) -> [(url: URL, mirrorHost: String?, label: String)] {
+        var candidates = UpdateTrustPolicy.candidateDownloadSources(
+            for: originalURL,
+            customMirrorPrefix: customMirrorPrefix,
+            includeBuiltInMirrors: true
+        )
+        if let preferred = preferredMirrorHost?.lowercased(),
+           let idx = candidates.firstIndex(where: { $0.mirrorHost?.lowercased() == preferred }),
+           idx > 0 {
+            let chosen = candidates.remove(at: idx)
+            candidates.insert(chosen, at: 0)
+        }
+        return candidates
+    }
+
+    private func downloadValidatedTextWithFallback<T>(
+        originalURL: URL,
+        customMirrorPrefix: String,
+        preferredMirrorHost: String?,
+        validate: (String) throws -> T
+    ) async throws -> (value: T, mirrorHost: String?) {
+        let candidates = orderedCandidates(
+            for: originalURL,
+            customMirrorPrefix: customMirrorPrefix,
+            preferredMirrorHost: preferredMirrorHost
+        )
+        guard !candidates.isEmpty else {
+            throw UpdateError.invalidResponse
+        }
+        var lastError: Error = UpdateError.invalidResponse
+        for candidate in candidates {
+            try Task.checkCancellation()
+            do {
+                let text = try await downloadTrustedText(from: candidate.url, allowedMirrorHost: candidate.mirrorHost)
+                let parsed = try validate(text)
+                return (parsed, candidate.mirrorHost)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError
+    }
+
+    private func downloadAndVerifyDMGWithFallback(
+        opID: UUID,
+        info: ReleaseUpdateInfo,
+        destinationURL: URL,
+        expectedSHA: String,
+        customMirrorPrefix: String,
+        preferredMirrorHost: String?
+    ) async throws -> String {
+        let candidates = orderedCandidates(
+            for: info.dmgDownloadURL,
+            customMirrorPrefix: customMirrorPrefix,
+            preferredMirrorHost: preferredMirrorHost
+        )
+        guard !candidates.isEmpty else {
+            throw UpdateError.invalidResponse
+        }
+        let fm = FileManager.default
+        var lastError: Error = UpdateError.invalidResponse
+
+        for candidate in candidates {
+            try Task.checkCancellation()
+            guard activeOperationID == opID else { throw UpdateError.cancelled }
+
+            try? fm.removeItem(at: destinationURL)
+            state = .downloading(info: info, progress: 0.0, receivedBytes: 0, totalBytes: info.fileSize)
+
+            let downloader = TrustedFileDownloader()
+            self.activeDownloader = downloader
+            do {
+                try await downloader.download(
+                    from: candidate.url,
+                    to: destinationURL,
+                    allowedMirrorHost: candidate.mirrorHost
+                ) { [weak self] received, total in
+                    Task { @MainActor [weak self] in
+                        guard let self,
+                              self.activeOperationID == opID,
+                              case .downloading = self.state else { return }
+                        let expectedTotal = total > 0 ? total : max(1, info.fileSize)
+                        let frac = min(1.0, max(0.0, Double(received) / Double(expectedTotal)))
+                        self.state = .downloading(info: info, progress: frac, receivedBytes: received, totalBytes: expectedTotal)
+                    }
+                }
+                if activeOperationID == opID {
+                    self.activeDownloader = nil
+                }
+                try Task.checkCancellation()
+                guard activeOperationID == opID else { throw UpdateError.cancelled }
+
+                state = .verifying(info)
+                let actualSHA = try await Task.detached(priority: .userInitiated) {
+                    try Self.computeFileSHA256Hex(at: destinationURL)
+                }.value
+                if actualSHA.lowercased() == expectedSHA.lowercased() {
+                    return actualSHA
+                }
+                lastError = UpdateError.checksumMismatch(expected: expectedSHA, actual: actualSHA)
+                try? fm.removeItem(at: destinationURL)
+            } catch is CancellationError {
+                if activeOperationID == opID { self.activeDownloader = nil }
+                throw CancellationError()
+            } catch UpdateError.cancelled {
+                if activeOperationID == opID { self.activeDownloader = nil }
+                throw UpdateError.cancelled
+            } catch {
+                if activeOperationID == opID { self.activeDownloader = nil }
+                lastError = error
+                try? fm.removeItem(at: destinationURL)
+            }
+        }
+        throw lastError
+    }
+
+    private func downloadTrustedText(from url: URL, allowedMirrorHost: String? = nil) async throws -> String {
         var req = URLRequest(url: url)
-        req.timeoutInterval = 15
+        req.timeoutInterval = 18
         req.setValue("Oclix/\(OclixVersion.current)", forHTTPHeaderField: "User-Agent")
         let data = try await TrustedDataFetcher.fetch(
             request: req,
             maxBytes: 65_536,
-            urlValidator: UpdateTrustPolicy.isTrustedDownloadURL
+            urlValidator: { candidate in
+                UpdateTrustPolicy.isTrustedDownloadURL(candidate, allowedMirrorHost: allowedMirrorHost)
+            }
         )
         guard let text = String(data: data, encoding: .utf8) else {
             throw UpdateError.checksumMissingOrMalformed
@@ -828,6 +976,7 @@ private final class TrustedFileDownloader: NSObject, URLSessionDownloadDelegate,
     private var session: URLSession?
     private var task: URLSessionDownloadTask?
     private var destinationURL: URL?
+    private var allowedMirrorHost: String?
     private var onProgress: (@Sendable (Int64, Int64) -> Void)?
     private var continuation: CheckedContinuation<Void, Error>?
     private var settled = false
@@ -838,9 +987,10 @@ private final class TrustedFileDownloader: NSObject, URLSessionDownloadDelegate,
     func download(
         from url: URL,
         to destination: URL,
+        allowedMirrorHost: String? = nil,
         onProgress: @escaping @Sendable (Int64, Int64) -> Void
     ) async throws {
-        guard UpdateTrustPolicy.isTrustedDownloadURL(url) else {
+        guard UpdateTrustPolicy.isTrustedDownloadURL(url, allowedMirrorHost: allowedMirrorHost) else {
             throw UpdateError.invalidResponse
         }
 
@@ -854,12 +1004,13 @@ private final class TrustedFileDownloader: NSObject, URLSessionDownloadDelegate,
                     return
                 }
                 self.destinationURL = destination
+                self.allowedMirrorHost = allowedMirrorHost
                 self.onProgress = onProgress
                 self.continuation = cont
                 self.lastProgressEmitTime = 0
                 self.lastProgressFraction = -1.0
                 let cfg = URLSessionConfiguration.ephemeral
-                cfg.timeoutIntervalForRequest = 30
+                cfg.timeoutIntervalForRequest = 20
                 cfg.timeoutIntervalForResource = 600
                 let sess = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
                 self.session = sess
@@ -914,7 +1065,10 @@ private final class TrustedFileDownloader: NSObject, URLSessionDownloadDelegate,
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        if let nextURL = request.url, UpdateTrustPolicy.isTrustedDownloadURL(nextURL) {
+        lock.lock()
+        let mirrorHost = allowedMirrorHost
+        lock.unlock()
+        if let nextURL = request.url, UpdateTrustPolicy.isTrustedDownloadURL(nextURL, allowedMirrorHost: mirrorHost) {
             completionHandler(request)
         } else {
             completionHandler(nil)
@@ -931,6 +1085,18 @@ private final class TrustedFileDownloader: NSObject, URLSessionDownloadDelegate,
         totalBytesWritten: Int64,
         totalBytesExpectedToWrite: Int64
     ) {
+        if let http = downloadTask.response as? HTTPURLResponse {
+            if !(200...299).contains(http.statusCode) {
+                downloadTask.cancel()
+                finish(with: .failure(UpdateError.httpStatus(http.statusCode)))
+                return
+            }
+            if let mime = http.mimeType?.lowercased(), mime.contains("text/html") {
+                downloadTask.cancel()
+                finish(with: .failure(UpdateError.invalidResponse))
+                return
+            }
+        }
         if totalBytesWritten > Self.maxDMGBytes || totalBytesExpectedToWrite > Self.maxDMGBytes {
             downloadTask.cancel()
             finish(with: .failure(UpdateError.responseTooLarge))

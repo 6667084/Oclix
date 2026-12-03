@@ -138,7 +138,7 @@ public struct PermissionsView: View {
             note: note
         ) {
             HStack(spacing: 8) {
-                if extStatus != .notBundled {
+                if extStatus != .notBundled && !isReady {
                     Button {
                         Task {
                             let res = await permissions.attemptEnableFinderExtension()
