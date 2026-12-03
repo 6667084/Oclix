@@ -22,7 +22,7 @@ final class OclixAppDelegate: NSObject, NSApplicationDelegate {
     private var statusBarController: StatusBarController?
     private var pendingStartupURLs: [URL] = []
     private var awaitingSecondaryAppleEvent = false
-    private var secondaryFinalizeWorkItem: DispatchWorkItem?
+    private var secondaryFinalizeTask: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installStandardMainMenu()
@@ -57,13 +57,12 @@ final class OclixAppDelegate: NSObject, NSApplicationDelegate {
             // Wait briefly (0.30s) on the RunLoop so late-arriving AppleEvents (`application(_:open:)`)
             // are captured before forwarding or activating the primary instance's dashboard!
             awaitingSecondaryAppleEvent = true
-            let work = DispatchWorkItem { [weak self] in
-                Task { @MainActor [weak self] in
-                    self?.completeSecondaryHandoffAndExit()
-                }
+            secondaryFinalizeTask?.cancel()
+            secondaryFinalizeTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(300))
+                guard !Task.isCancelled else { return }
+                self?.completeSecondaryHandoffAndExit()
             }
-            secondaryFinalizeWorkItem = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.30, execute: work)
             return
         }
 
@@ -119,8 +118,8 @@ final class OclixAppDelegate: NSObject, NSApplicationDelegate {
 
     private func completeSecondaryHandoffAndExit() {
         awaitingSecondaryAppleEvent = false
-        secondaryFinalizeWorkItem?.cancel()
-        secondaryFinalizeWorkItem = nil
+        secondaryFinalizeTask?.cancel()
+        secondaryFinalizeTask = nil
 
         let urls = pendingStartupURLs
         pendingStartupURLs.removeAll()

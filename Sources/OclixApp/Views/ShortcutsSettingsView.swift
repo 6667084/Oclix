@@ -44,8 +44,10 @@ private final class ShortcutCaptureSession: ObservableObject {
             }
             self.invalidAttemptMessage = nil
             self.invalidAttemptAction = nil
+            // Detach monitor & update state before invoking callbacks to prevent re-entrancy
+            self.stop(notifyResume: false)
             onCaptured(candidate)
-            self.stop(notifyResume: true)
+            onDidEnd()
             return nil
         }
 
@@ -141,6 +143,9 @@ public struct ShortcutsSettingsView: View {
                             }
                         },
                         onClear: {
+                            if captureSession.recordingAction != nil {
+                                captureSession.stop(notifyResume: true)
+                            }
                             captureSession.clearInvalidMessage(for: action)
                             coordinator.updateSettings { $0.shortcuts.removeValue(forKey: action) }
                         }

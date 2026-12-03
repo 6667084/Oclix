@@ -1333,4 +1333,44 @@ struct OclixCoreTests {
         #expect(snap.externalApps[1].showsInFileContext == true && snap.externalApps[1].showsInFolderContext == true)
         #expect(snap.externalApps[2].showsInFileContext == true && snap.externalApps[2].showsInFolderContext == true)
     }
+
+    @Test("DebouncedSettingsPersister executes off-main without Swift 6 MainActor executor traps, coalesces rapid updates, and flushes cleanly")
+    @MainActor
+    func debouncedSettingsPersisterFromMainActor() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("oclix-persist-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let store = SharedConfigStore(baseDirectory: tmpDir, secretStore: InMemorySecretStore())
+        let persister = DebouncedSettingsPersister(store: store, debounceInterval: 0.03)
+
+        // Rapidly mutate disk access mode & shortcuts on @MainActor (exact pattern that triggered v1.4.2 SIGTRAP)
+        var settings = OclixSettings()
+        for step in 1...15 {
+            settings.diskAccessMode = (step % 2 == 0) ? .fullDiskAccess : .specificFolders
+            settings.shortcuts.removeValue(forKey: .captureOCR)
+            settings.historyRetentionDays = step
+            persister.schedule(settings)
+        }
+
+        // Wait past debounce interval so the background DispatchWorkItem executes on its serial queue
+        try await Task.sleep(for: .milliseconds(160))
+
+        let loadedAfterDebounce = store.loadSettings()
+        #expect(loadedAfterDebounce.diskAccessMode == .specificFolders)
+        #expect(loadedAfterDebounce.shortcuts[.captureOCR] == nil)
+        #expect(loadedAfterDebounce.historyRetentionDays == 15)
+
+        // Schedule another mutation and immediately flush synchronously from @MainActor
+        settings.diskAccessMode = .fullDiskAccess
+        settings.shortcuts[.captureOCR] = KeyCombo(keyCode: 31, modifiers: KeyModifiers.optionShift.rawValue)
+        settings.historyRetentionDays = 90
+        persister.schedule(settings)
+        persister.flush(allowPersist: true)
+
+        let loadedAfterFlush = store.loadSettings()
+        #expect(loadedAfterFlush.diskAccessMode == .fullDiskAccess)
+        #expect(loadedAfterFlush.shortcuts[.captureOCR]?.keyCode == 31)
+        #expect(loadedAfterFlush.historyRetentionDays == 90)
+    }
 }

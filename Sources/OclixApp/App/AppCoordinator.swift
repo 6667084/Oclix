@@ -60,9 +60,8 @@ public final class AppCoordinator: ObservableObject {
     private var wakeObserver: NSObjectProtocol?
     private var becomeActiveObserver: NSObjectProtocol?
     private let snapshotBox: LockedFinderSnapshotBox
-    private let settingsIOQueue = DispatchQueue(label: "io.github.6667084.oclix.settings-io", qos: .utility)
-    private var pendingSettingsSaveWork: DispatchWorkItem?
-    private var pendingSettingsToPersist: OclixSettings?
+    private let settingsPersister: DebouncedSettingsPersister
+    private nonisolated static let finderPingQueue = DispatchQueue(label: "io.github.6667084.oclix.finder-ping", qos: .utility)
     private var isShuttingDown = false
     private var hasLoadedInitialData = false
     private var pendingEarlyHistory: [HistoryRecord] = []
@@ -114,6 +113,7 @@ public final class AppCoordinator: ObservableObject {
 
         self.settings = loaded
         self.snapshotBox = LockedFinderSnapshotBox(initial: loaded.makeFinderSnapshot())
+        self.settingsPersister = DebouncedSettingsPersister(store: configStore, debounceInterval: 0.06)
 
         wireCallbacks()
         startAuthenticatedIPCServer()
@@ -475,40 +475,20 @@ public final class AppCoordinator: ObservableObject {
     }
 
     private func scheduleSettingsPersistence(_ snapshot: OclixSettings) {
-        pendingSettingsToPersist = snapshot
-        pendingSettingsSaveWork?.cancel()
-        let store = configStore
         let lang = snapshot.language
-        let work = DispatchWorkItem { [weak self] in
-            do {
-                try store.saveSettings(snapshot)
-            } catch {
-                let errDesc = error.localizedDescription
-                Task { @MainActor [weak self] in
-                    self?.toastController.showMessage(
-                        L10n.tr("common.save_failed", language: lang, errDesc),
-                        style: .error
-                    )
-                }
+        settingsPersister.schedule(snapshot) { [weak self] errDesc in
+            Task { @MainActor [weak self] in
+                self?.toastController.showMessage(
+                    L10n.tr("common.save_failed", language: lang, errDesc),
+                    style: .error
+                )
             }
         }
-        pendingSettingsSaveWork = work
-        settingsIOQueue.asyncAfter(deadline: .now() + 0.06, execute: work)
     }
 
     public func flushPendingSettingsSave() {
-        pendingSettingsSaveWork?.cancel()
-        pendingSettingsSaveWork = nil
-        let pending = pendingSettingsToPersist
-        pendingSettingsToPersist = nil
-        if let pending, !hasUnrecoveredCorruptedSettings, legacyMigrationWarning == nil {
-            let store = configStore
-            settingsIOQueue.sync {
-                try? store.saveSettings(pending)
-            }
-        } else {
-            settingsIOQueue.sync {}
-        }
+        let canPersist = !hasUnrecoveredCorruptedSettings && legacyMigrationWarning == nil
+        settingsPersister.flush(allowPersist: canPersist)
     }
 
     public func addAuthorizedFolders(_ entries: [AuthorizedFolderEntry]) {
@@ -541,16 +521,20 @@ public final class AppCoordinator: ObservableObject {
 
     public func pingFinderSnapshotChanged(showFeedback: Bool = false) {
         updateLatestFinderSnapshot(settings.makeFinderSnapshot())
-        settingsIOQueue.async {
+        Self.postFinderSnapshotPingOffMain()
+        if showFeedback {
+            toastController.showMessage(L10n.tr("rc.synced_toast", language: settings.language), style: .success)
+        }
+    }
+
+    private nonisolated static func postFinderSnapshotPingOffMain() {
+        finderPingQueue.async {
             DistributedNotificationCenter.default().postNotificationName(
                 OclixIPC.snapshotChangedPingNotification,
                 object: nil,
                 userInfo: nil,
                 deliverImmediately: true
             )
-        }
-        if showFeedback {
-            toastController.showMessage(L10n.tr("rc.synced_toast", language: settings.language), style: .success)
         }
     }
 
@@ -1322,6 +1306,8 @@ public final class AppCoordinator: ObservableObject {
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
+                    // Avoid triggering background permission/XPC probes mid-capture when the overlay activates Oclix
+                    guard !self.captureController.isCapturing else { return }
                     let pair = self.preferredTranslationCheckPair
                     await PermissionManager.shared.refreshAll(
                         force: false,
@@ -1759,8 +1745,16 @@ public final class AppCoordinator: ObservableObject {
             case .captureOCR: self.triggerCapture(mode: .directOCR)
             case .captureTranslate: self.triggerCapture(mode: .directTranslate)
             case .unifiedCapture: self.triggerCapture(mode: .unifiedToolbar)
-            case .clipboardOCR: self.triggerClipboardOCR()
-            case .selectionTranslate: self.triggerSelectionTranslate()
+            case .clipboardOCR:
+                if self.captureController.isCapturing {
+                    self.captureController.dismiss(restorePreviousApp: false)
+                }
+                self.triggerClipboardOCR()
+            case .selectionTranslate:
+                if self.captureController.isCapturing {
+                    self.captureController.dismiss(restorePreviousApp: false)
+                }
+                self.triggerSelectionTranslate()
             case .toggleHoverTranslate:
                 self.toggleHoverWithFeedback()
             }

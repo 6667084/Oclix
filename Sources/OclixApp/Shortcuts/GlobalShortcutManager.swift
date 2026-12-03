@@ -7,7 +7,7 @@ import OclixCore
 public final class GlobalShortcutManager: ObservableObject {
     public static let shared = GlobalShortcutManager()
 
-    private static let hotKeySignature = OSType(0x4F434C58) // 'OCLX'
+    private nonisolated static let hotKeySignature = OSType(0x4F434C58) // 'OCLX'
 
     private struct ActiveRegistration {
         let id: UInt32
@@ -158,15 +158,25 @@ public final class GlobalShortcutManager: ObservableObject {
     }
 
     private func installHandler() {
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        var ref: EventHandlerRef?
+        let status = Self.installCarbonHotKeyHandler(userData: selfPtr, outRef: &ref)
+        eventHandlerRef = ref
+        handlerInstallStatus = status
+    }
+
+    private nonisolated static func installCarbonHotKeyHandler(
+        userData: UnsafeMutableRawPointer,
+        outRef: inout EventHandlerRef?
+    ) -> OSStatus {
         var eventType = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
             eventKind: UInt32(kEventHotKeyPressed)
         )
-        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-        let status = InstallEventHandler(
+        return InstallEventHandler(
             GetApplicationEventTarget(),
-            { _, eventRef, userData -> OSStatus in
-                guard let eventRef, let userData else { return noErr }
+            { _, eventRef, rawUserData -> OSStatus in
+                guard let eventRef, let rawUserData else { return noErr }
                 var hotKeyID = EventHotKeyID()
                 let status = GetEventParameter(
                     eventRef,
@@ -178,22 +188,25 @@ public final class GlobalShortcutManager: ObservableObject {
                     &hotKeyID
                 )
                 if status == noErr, hotKeyID.signature == GlobalShortcutManager.hotKeySignature {
-                    let manager = Unmanaged<GlobalShortcutManager>.fromOpaque(userData).takeUnretainedValue()
+                    let manager = Unmanaged<GlobalShortcutManager>.fromOpaque(rawUserData).takeUnretainedValue()
                     let id = hotKeyID.id
                     Task { @MainActor in
-                        if !manager.isPausedForRecording, let action = manager.idToAction[id] {
-                            manager.onActionTriggered?(action)
-                        }
+                        manager.dispatchTriggeredHotKey(id: id)
                     }
                 }
                 return noErr
             },
             1,
             &eventType,
-            selfPtr,
-            &eventHandlerRef
+            userData,
+            &outRef
         )
-        handlerInstallStatus = status
+    }
+
+    private func dispatchTriggeredHotKey(id: UInt32) {
+        if !isPausedForRecording, let action = idToAction[id] {
+            onActionTriggered?(action)
+        }
     }
 
     public static func carbonModifiers(from flags: NSEvent.ModifierFlags) -> UInt32 {

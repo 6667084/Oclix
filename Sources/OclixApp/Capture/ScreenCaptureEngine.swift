@@ -34,28 +34,48 @@ public enum ScreenCaptureError: LocalizedError {
     }
 }
 
-/// Short-TTL cache for `SCShareableContent` avoiding expensive full WindowServer enumeration on rapid hover lookups.
+/// Short-TTL single-flight cache for `SCShareableContent` avoiding redundant WindowServer/replayd XPC
+/// enumeration on rapid hover lookups or rapid repeated capture shortcut triggers.
 private actor ShareableContentCache {
     private var cached: SCShareableContent?
     private var cachedAt: Date = .distantPast
     private var generation: UInt64 = 0
+    private var inFlightFetch: (generation: UInt64, task: Task<SCShareableContent, Error>)?
     private let ttl: TimeInterval = 1.5
 
     func get(forceRefresh: Bool = false) async throws -> SCShareableContent {
         if !forceRefresh, let existing = cached, Date().timeIntervalSince(cachedAt) < ttl {
             return existing
         }
-        let startedGeneration = generation
-        let fresh = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        if generation == startedGeneration {
-            cached = fresh
-            cachedAt = Date()
+        if let active = inFlightFetch, active.generation == generation {
+            return try await active.task.value
         }
-        return fresh
+        let startedGeneration = generation
+        let task = Task<SCShareableContent, Error> {
+            try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        }
+        inFlightFetch = (startedGeneration, task)
+        do {
+            let fresh = try await task.value
+            if inFlightFetch?.generation == startedGeneration {
+                inFlightFetch = nil
+            }
+            if generation == startedGeneration {
+                cached = fresh
+                cachedAt = Date()
+            }
+            return fresh
+        } catch {
+            if inFlightFetch?.generation == startedGeneration {
+                inFlightFetch = nil
+            }
+            throw error
+        }
     }
 
     func invalidate() {
         generation &+= 1
+        inFlightFetch = nil
         cached = nil
         cachedAt = .distantPast
     }

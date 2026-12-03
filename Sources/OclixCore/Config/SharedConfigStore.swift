@@ -663,3 +663,78 @@ public final class SharedConfigStore: @unchecked Sendable {
         }
     }
 }
+
+/// Thread-safe, non-`@MainActor` debounced persistence coordinator for `OclixSettings`.
+/// Runs disk writes strictly on a private serial utility queue so UI updates stay stutter-free
+/// while avoiding Swift 6 `@MainActor` executor assertions on `DispatchWorkItem` / `DispatchQueue.sync`.
+public final class DebouncedSettingsPersister: @unchecked Sendable {
+    private let store: SharedConfigStore
+    private let debounceInterval: TimeInterval
+    private let queue = DispatchQueue(label: "io.github.6667084.oclix.settings-io", qos: .utility)
+    private let stateLock = NSLock()
+    private var pendingWork: DispatchWorkItem?
+    private var pendingSnapshot: OclixSettings?
+    private var latestGeneration: UInt64 = 0
+
+    public init(store: SharedConfigStore, debounceInterval: TimeInterval = 0.06) {
+        self.store = store
+        self.debounceInterval = max(0, debounceInterval)
+    }
+
+    public func schedule(
+        _ snapshot: OclixSettings,
+        onError: (@Sendable (String) -> Void)? = nil
+    ) {
+        stateLock.lock()
+        latestGeneration &+= 1
+        let targetGeneration = latestGeneration
+        pendingSnapshot = snapshot
+        pendingWork?.cancel()
+
+        let store = self.store
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            guard self.latestGeneration == targetGeneration,
+                  let toWrite = self.pendingSnapshot else {
+                self.stateLock.unlock()
+                return
+            }
+            self.pendingSnapshot = nil
+            self.pendingWork = nil
+            self.stateLock.unlock()
+
+            do {
+                try store.saveSettings(toWrite)
+            } catch {
+                onError?(error.localizedDescription)
+            }
+        }
+        pendingWork = work
+        stateLock.unlock()
+
+        if debounceInterval <= 0 {
+            queue.async(execute: work)
+        } else {
+            queue.asyncAfter(deadline: .now() + debounceInterval, execute: work)
+        }
+    }
+
+    /// Synchronously drains any in-flight write and persists the newest pending snapshot before shutdown.
+    public func flush(allowPersist: Bool = true) {
+        stateLock.lock()
+        latestGeneration &+= 1
+        pendingWork?.cancel()
+        pendingWork = nil
+        let pending = pendingSnapshot
+        pendingSnapshot = nil
+        stateLock.unlock()
+
+        let store = self.store
+        queue.sync {
+            if allowPersist, let pending {
+                try? store.saveSettings(pending)
+            }
+        }
+    }
+}

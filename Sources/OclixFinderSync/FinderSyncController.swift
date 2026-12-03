@@ -712,19 +712,21 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
     private func openHostSettingsFallback() {
         guard let url = URL(string: "oclix://right-click") else { return }
         let appURL = parentHostAppURL()
-        DispatchQueue.main.async {
+        // Use Swift async/await NSWorkspace APIs instead of Objective-C completion handlers
+        // so LaunchServices background callbacks never trip Swift 6's MainActor executor assertion.
+        Task {
             if let appURL {
                 let cfg = NSWorkspace.OpenConfiguration()
                 cfg.activates = true
-                NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: cfg) { _, error in
-                    if error != nil {
-                        DispatchQueue.main.async {
-                            NSWorkspace.shared.open(url)
-                        }
-                    }
+                do {
+                    _ = try await NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: cfg)
+                    return
+                } catch {
+                    // Fall through to default URL handler
                 }
-            } else {
-                NSWorkspace.shared.open(url)
+            }
+            await MainActor.run {
+                _ = NSWorkspace.shared.open(url)
             }
         }
     }

@@ -1,5 +1,19 @@
 # Changelog / 更新日志
 
+## [1.4.3] - 2026-12-03
+
+### Critical Stability Hotfix / 紧急稳定性修复：彻底根治 v1.4.2 设置变更与快捷键高频闪退
+- **彻底修复点击「指定文件夹授权」、取消或修改任意快捷键及其他设置后立即闪退（Swift 6 `SIGTRAP`）**：
+  - 根因定位：`v1.4.2` 在 `@MainActor` 类 `AppCoordinator` 中使用 `DispatchWorkItem` 在后台串行队列 `settingsIOQueue` 执行防抖落盘时，Swift 6 编译器按词法上下文为非 `@Sendable` 的 `DispatchWorkItem` 闭包注入了主线程执行器断言（`_swift_task_reportUnexpectedExecutor`），导致任意配置修改（如切换磁盘访问模式、清除/录制/重置快捷键、开关悬停翻译等）在 60ms 后触发 `EXC_BREAKPOINT (SIGTRAP)` 闪退；
+  - 新增独立的非主线程隔离组件 `DebouncedSettingsPersister`（支持代次防抖合并、后台串行安全写入与退出同步刷盘），并替换 `OclixMain` 内残留的 `DispatchWorkItem` 为结构化 `Task`，彻底消除后台队列上的 `@MainActor` 断言并补充 Swift 6 `@MainActor` 回归单元测试；
+  - 同步优化「权限」页切换至「指定文件夹授权」的首次目录选择弹窗（改用原生 `.alert` 并在弹窗关闭后的下一周期拉起 `NSOpenPanel`），以及「快捷键」页录制完成与清除时的状态顺序，杜绝弹窗与键盘监听重入冲突。
+- **彻底修复截图期间多次试用快捷键闪退并全面加固全局事件/热键并发安全**：
+  - 全量反汇编审计主程序与 `OclixFinderSync` 二进制，消除 Carbon 快捷键回调（`GlobalShortcutManager`）、全部 AppKit 全局事件监听（`HoverLookupMonitor`、`ScrollCaptureController`、`TranslationPopupPanel`）以及 `OclixFinderSync` 主程序设置兜底回调（`NSWorkspace.open`）入口处隐式注入的 Swift 6 主线程隔离断言；
+  - **截图快捷键高频重入防抖与生命周期加固**：`CaptureOverlayController` 合并 350ms 内相同截图快捷键的快速连击、切换或重启截图时保留真实前一个活跃应用、为最终输出流程增加 `isFinalizingCapture` 防重复触发锁、忽略已全屏选中时的重复 `Space` 键、严格校验工具栏重排目标面板仍为当前活跃面板，并在退出时通过 `prepareForTeardown()` 同步拆除跟踪区域、输入代理与回调；
+  - **ScreenCaptureKit 单飞合并与截图期防打扰**：`ShareableContentCache` 对并发抓屏内容枚举实施单飞复用，避免连续触发截图快捷键时压爆系统 XPC；截图期间跳过激活窗口触发的后台权限探测，并在截图态下触发剪贴板 OCR / 划词翻译快捷键时自动先收起遮罩。
+
+---
+
 ## [1.4.2] - 2026-12-03
 
 ### Permissions Persistence, Crash Fix, Smart Context Filtering & UI Smoothness / 权限持久化、自定义应用闪退根治、右键智能过滤与界面丝滑度升级

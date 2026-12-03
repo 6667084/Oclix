@@ -149,18 +149,22 @@ public final class HoverLookupMonitor {
         stopMonitoring()
         isMonitoringActive = true
 
-        let gFlags = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
-            let ts = event.timestamp
-            Task { @MainActor [weak self] in self?.handleFlagsChanged(event, isLocal: false, timestamp: ts) }
+        let gFlags = Self.addGlobalFlagsMonitor { [weak self] flagsRaw, keyCode, ts in
+            Task { @MainActor [weak self] in
+                self?.handleFlagsChanged(modifierFlagsRaw: flagsRaw, keyCode: keyCode, isLocal: false, timestamp: ts)
+            }
         }
         let lFlags = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
-            self?.handleFlagsChanged(event, isLocal: true, timestamp: event.timestamp)
+            self?.handleFlagsChanged(
+                modifierFlagsRaw: event.modifierFlags.rawValue,
+                keyCode: event.keyCode,
+                isLocal: true,
+                timestamp: event.timestamp
+            )
             return event
         }
 
-        let gKeyDown = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            let code = event.keyCode
-            let ts = event.timestamp
+        let gKeyDown = Self.addGlobalKeyMonitor(matching: .keyDown) { [weak self] code, ts in
             Task { @MainActor [weak self] in self?.handleOrdinaryKeyDown(code, timestamp: ts) }
         }
         let lKeyDown = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
@@ -168,9 +172,7 @@ public final class HoverLookupMonitor {
             return event
         }
 
-        let gKeyUp = NSEvent.addGlobalMonitorForEvents(matching: .keyUp) { [weak self] event in
-            let code = event.keyCode
-            let ts = event.timestamp
+        let gKeyUp = Self.addGlobalKeyMonitor(matching: .keyUp) { [weak self] code, ts in
             Task { @MainActor [weak self] in self?.handleOrdinaryKeyUp(code, timestamp: ts) }
         }
         let lKeyUp = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { [weak self] event in
@@ -178,7 +180,7 @@ public final class HoverLookupMonitor {
             return event
         }
 
-        let gClick = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
+        let gClick = Self.addGlobalSimpleMonitor(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] in
             Task { @MainActor [weak self] in self?.handleMouseClickInterruption() }
         }
         let lClick = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
@@ -186,7 +188,7 @@ public final class HoverLookupMonitor {
             return event
         }
 
-        let gScroll = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { [weak self] _ in
+        let gScroll = Self.addGlobalSimpleMonitor(matching: .scrollWheel) { [weak self] in
             Task { @MainActor [weak self] in self?.handleScrollInterruption() }
         }
         let lScroll = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
@@ -271,7 +273,7 @@ public final class HoverLookupMonitor {
         )
         if needsMove {
             if globalMoveMonitor == nil {
-                globalMoveMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
+                globalMoveMonitor = Self.addGlobalSimpleMonitor(matching: .mouseMoved) { [weak self] in
                     Task { @MainActor [weak self] in self?.handleMouseMoved() }
                 }
             }
@@ -353,7 +355,12 @@ public final class HoverLookupMonitor {
         return dtFlag == targetModifierFlag()
     }
 
-    private func handleFlagsChanged(_ event: NSEvent, isLocal: Bool, timestamp: TimeInterval) {
+    private func handleFlagsChanged(
+        modifierFlagsRaw: UInt,
+        keyCode kc: UInt16,
+        isLocal: Bool,
+        timestamp: TimeInterval
+    ) {
         if shouldSuppressTriggers?() == true {
             resetActiveGestureState()
             return
@@ -364,16 +371,18 @@ public final class HoverLookupMonitor {
         }
         lastProcessedEventTimestamp = max(lastProcessedEventTimestamp, timestamp)
 
+        let flags = NSEvent.ModifierFlags(rawValue: modifierFlagsRaw)
+
         // When Accessibility is not granted, global `.keyDown` events are not delivered by macOS;
         // refuse global standalone triggers so Ctrl+C / Ctrl+Tab never falsely look like bare Ctrl taps.
         if !isLocal && !monitorsComplete {
-            if !event.modifierFlags.intersection([.option, .control, .shift, .command, .function]).isEmpty {
+            if !flags.intersection([.option, .control, .shift, .command, .function]).isEmpty {
                 notifyPermissionHintThrottled("accessibility")
             }
             return
         }
 
-        let relevant = event.modifierFlags.intersection([.option, .control, .shift, .command, .function])
+        let relevant = flags.intersection([.option, .control, .shift, .command, .function])
         let hoverFlag = targetModifierFlag()
         let doubleTapFlag = doubleTapModifierFlag()
         let prev = previousRelevantModifiers
@@ -390,7 +399,6 @@ public final class HoverLookupMonitor {
             }
         }
 
-        let kc = event.keyCode
         if relevant.isEmpty {
             activeModifierKeyCodes.removeAll()
         } else if let keyFlag = Self.modifierFlag(forKeyCode: kc) {
@@ -411,8 +419,18 @@ public final class HoverLookupMonitor {
         let isOnlyDoubleTapKey = (doubleTapFlag != nil && relevant == doubleTapFlag)
         let isCleanSingleTrackedModifier = !relevant.isEmpty && !multiplePhysicalModifiers && (isOnlyHoverKey || isOnlyDoubleTapKey)
 
-        let switchedHoverPhysical = isTriggerDown && triggerPhysicalKeyCode != nil && !activeModifierKeyCodes.contains(triggerPhysicalKeyCode!)
-        let switchedDoubleTapPhysical = isDoubleTapCandidateDown && doubleTapPhysicalKeyCode != nil && !activeModifierKeyCodes.contains(doubleTapPhysicalKeyCode!)
+        let switchedHoverPhysical: Bool
+        if isTriggerDown, let phys = triggerPhysicalKeyCode {
+            switchedHoverPhysical = !activeModifierKeyCodes.contains(phys)
+        } else {
+            switchedHoverPhysical = false
+        }
+        let switchedDoubleTapPhysical: Bool
+        if isDoubleTapCandidateDown, let phys = doubleTapPhysicalKeyCode {
+            switchedDoubleTapPhysical = !activeModifierKeyCodes.contains(phys)
+        } else {
+            switchedDoubleTapPhysical = false
+        }
 
         if !relevant.isEmpty && (!isCleanSingleTrackedModifier || switchedHoverPhysical || switchedDoubleTapPhysical) {
             chordBlockedUntilAllReleased = true
@@ -779,6 +797,34 @@ public final class HoverLookupMonitor {
         case 55, 54: return .command
         case 63, 179: return .function
         default: return nil
+        }
+    }
+
+    // MARK: - Non-Isolated Global Event Monitor Bridges (Zero Swift 6 MainActor Assertions on Raw Callbacks)
+
+    private nonisolated static func addGlobalFlagsMonitor(
+        handler: @escaping @Sendable (UInt, UInt16, TimeInterval) -> Void
+    ) -> Any? {
+        NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { event in
+            handler(event.modifierFlags.rawValue, event.keyCode, event.timestamp)
+        }
+    }
+
+    private nonisolated static func addGlobalKeyMonitor(
+        matching mask: NSEvent.EventTypeMask,
+        handler: @escaping @Sendable (UInt16, TimeInterval) -> Void
+    ) -> Any? {
+        NSEvent.addGlobalMonitorForEvents(matching: mask) { event in
+            handler(event.keyCode, event.timestamp)
+        }
+    }
+
+    private nonisolated static func addGlobalSimpleMonitor(
+        matching mask: NSEvent.EventTypeMask,
+        handler: @escaping @Sendable () -> Void
+    ) -> Any? {
+        NSEvent.addGlobalMonitorForEvents(matching: mask) { _ in
+            handler()
         }
     }
 

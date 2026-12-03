@@ -380,7 +380,7 @@ public final class TranslationPopupController {
         }
 
         if globalClickMonitor == nil {
-            globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            globalClickMonitor = Self.addGlobalClickMonitor { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self, let panel = self.activePanel else { return }
                     if !panel.frame.contains(NSEvent.mouseLocation) {
@@ -409,6 +409,14 @@ public final class TranslationPopupController {
                 }
                 return event
             }
+        }
+    }
+
+    private nonisolated static func addGlobalClickMonitor(
+        handler: @escaping @Sendable () -> Void
+    ) -> Any? {
+        NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { _ in
+            handler()
         }
     }
 

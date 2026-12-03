@@ -455,11 +455,19 @@ public final class ScrollCaptureController {
             }
             return event
         }
-        globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        globalKeyMonitor = Self.addGlobalEscapeMonitor { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.cancel()
+            }
+        }
+    }
+
+    private nonisolated static func addGlobalEscapeMonitor(
+        onEscape: @escaping @Sendable () -> Void
+    ) -> Any? {
+        NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { event in
             if event.keyCode == 53 {
-                Task { @MainActor [weak self] in
-                    self?.cancel()
-                }
+                onEscape()
             }
         }
     }

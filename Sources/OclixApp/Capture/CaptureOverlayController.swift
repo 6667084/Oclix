@@ -49,6 +49,8 @@ public final class CaptureOverlayController {
     // Session lifecycle isolation prevents overlapping captures & leaked monitors
     private var activeSessionID = UUID()
     private var pendingCaptureTask: Task<Void, Never>?
+    private var isFinalizingCapture = false
+    private var lastBeginCaptureAt: Date = .distantPast
 
     public var isCapturing: Bool { !panels.isEmpty || pendingCaptureTask != nil || scrollCaptureController.isRunning }
 
@@ -68,9 +70,19 @@ public final class CaptureOverlayController {
         snapHoverSeconds: TimeInterval = 0.5,
         completion: @escaping (CaptureFinalAction) -> Void
     ) {
+        // Coalesce rapid duplicate presses of the same capture shortcut while displays are still being captured
+        let now = Date()
+        if pendingCaptureTask != nil, currentMode == mode, now.timeIntervalSince(lastBeginCaptureAt) < 0.35 {
+            return
+        }
+        lastBeginCaptureAt = now
+
+        // Preserve the real previously active app when switching or restarting capture while Oclix overlay is frontmost
+        let carriedPreviousApp = previouslyActiveApp
         dismiss(restorePreviousApp: false)
         let sessionID = UUID()
         self.activeSessionID = sessionID
+        self.isFinalizingCapture = false
         self.currentMode = mode
         self.currentLanguage = language
         self.enableOCRButton = enableOCR
@@ -81,7 +93,13 @@ public final class CaptureOverlayController {
         self.annotations = []
         self.toolbarState = CaptureToolbarState()
         let front = NSWorkspace.shared.frontmostApplication
-        self.previouslyActiveApp = (front?.bundleIdentifier != Bundle.main.bundleIdentifier) ? front : nil
+        if let front, front.bundleIdentifier != Bundle.main.bundleIdentifier {
+            self.previouslyActiveApp = front
+        } else if let carriedPreviousApp, !carriedPreviousApp.isTerminated {
+            self.previouslyActiveApp = carriedPreviousApp
+        } else {
+            self.previouslyActiveApp = nil
+        }
 
         // Snapshot visible windows BEFORE presenting our overlay panels so Z-order & bounds are pristine
         self.snapDetector = autoSnapEnabled ? WindowElementSnapDetector() : nil
@@ -111,6 +129,7 @@ public final class CaptureOverlayController {
 
     public func dismiss(restorePreviousApp: Bool = false) {
         activeSessionID = UUID()
+        isFinalizingCapture = false
         pendingCaptureTask?.cancel()
         pendingCaptureTask = nil
         if scrollCaptureController.isRunning {
@@ -125,7 +144,7 @@ public final class CaptureOverlayController {
             NotificationCenter.default.removeObserver(obs)
             screenParamsObserver = nil
         }
-        activeCanvasView?.commitInlineTextEditorIfNeeded()
+        activeCanvasView?.cancelInlineTextEditor()
         let retiringToolbar = toolbarPanel
         let retiringToolbarHosting = toolbarHostingView
         let retiringPanels = panels
@@ -133,7 +152,7 @@ public final class CaptureOverlayController {
         toolbarPanel = nil
         toolbarHostingView = nil
         for panel in retiringPanels {
-            (panel.contentView as? CaptureSelectionCanvasView)?.cancelSnapHoverTimer()
+            (panel.contentView as? CaptureSelectionCanvasView)?.prepareForTeardown()
             panel.orderOut(nil)
         }
         panels.removeAll()
@@ -328,13 +347,16 @@ public final class CaptureOverlayController {
             }
 
             if event.keyCode == 53 { // ESC
-                if self.toolbarState.activeTool != .none {
+                if !self.isFinalizingCapture && self.toolbarState.activeTool != .none {
                     self.toolbarState.activeTool = .none
                     self.activeCanvasView?.activeAnnotationTool = .none
                     self.repositionToolbarPanel()
                 } else {
                     self.finish(with: .cancelled, expectedSessionID: sessionID)
                 }
+                return nil
+            }
+            if self.isFinalizingCapture {
                 return nil
             }
             if mods == [.command] && event.keyCode == 6 { // ⌘Z -> undo annotation
@@ -363,11 +385,16 @@ public final class CaptureOverlayController {
                 }
                 return nil
             }
-            if event.keyCode == 49 { // Space -> select entire active screen (ignored if annotations exist)
+            if event.keyCode == 49 { // Space -> select entire active screen (ignored if annotations exist or already selected)
                 guard self.annotations.isEmpty && self.toolbarState.activeTool == .none else { return nil }
                 if let activeScreen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main,
                    let panel = self.panels.first(where: { $0.frame == activeScreen.frame }),
                    let canvas = panel.contentView as? CaptureSelectionCanvasView {
+                    if self.activeSelectionScreen === activeScreen,
+                       self.activeSelectionGlobalRect == activeScreen.frame,
+                       self.toolbarPanel != nil {
+                        return nil
+                    }
                     self.clearActiveSelectionState(exceptCanvas: nil)
                     let fullLocal = NSRect(origin: .zero, size: activeScreen.frame.size)
                     canvas.setProgrammaticSelection(fullLocal)
@@ -448,6 +475,8 @@ public final class CaptureOverlayController {
     }
 
     private func dispatchFinalCapture(sessionID: UUID, kind: FinalCaptureKind) {
+        guard activeSessionID == sessionID, !isFinalizingCapture else { return }
+        isFinalizingCapture = true
         activeCanvasView?.commitInlineTextEditorIfNeeded()
         let modeForRender: ImageRenderMode
         switch kind {
@@ -640,7 +669,16 @@ public final class CaptureOverlayController {
             toolbarState.secondaryBarAbovePrimary = shouldPlaceSecondaryAbove
         }
         DispatchQueue.main.async { [weak self, weak panel, weak hosting] in
-            guard let self, let panel, let hosting, let screen = self.activeSelectionScreen else { return }
+            guard let self,
+                  let panel,
+                  let hosting,
+                  self.toolbarPanel === panel,
+                  self.toolbarHostingView === hosting,
+                  let screen = self.activeSelectionScreen,
+                  self.activeSelectionGlobalRect.width >= 6,
+                  self.activeSelectionGlobalRect.height >= 6 else {
+                return
+            }
             let frame = self.computeToolbarFrame(for: hosting, selection: self.activeSelectionGlobalRect, on: screen)
             if abs(panel.frame.origin.x - frame.origin.x) > 0.5
                 || abs(panel.frame.origin.y - frame.origin.y) > 0.5
@@ -658,8 +696,10 @@ public final class CaptureOverlayController {
     ) -> NSRect {
         hosting.layoutSubtreeIfNeeded()
         let fitted = hosting.fittingSize
-        let toolbarWidth = max(300, ceil(fitted.width))
-        let toolbarHeight = max(60, ceil(fitted.height))
+        let safeW = (fitted.width.isFinite && fitted.width > 0) ? fitted.width : 460
+        let safeH = (fitted.height.isFinite && fitted.height > 0) ? fitted.height : 64
+        let toolbarWidth = max(300, ceil(safeW))
+        let toolbarHeight = max(60, ceil(safeH))
 
         let visible = screen.visibleFrame
         let margin: CGFloat = 4
@@ -824,6 +864,7 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
     // Inline text annotation editor
     private var activeTextField: NSTextField?
     private var activeTextNormalizedOrigin: CGPoint = .zero
+    private var isTornDown = false
     var isEditingText: Bool { activeTextField != nil }
 
     var onCursorMovedOnScreen: (() -> Void)?
@@ -944,6 +985,26 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
     func cancelSnapHoverTimer() {
         snapHoverTask?.cancel()
         snapHoverTask = nil
+    }
+
+    func prepareForTeardown() {
+        isTornDown = true
+        cancelSnapHoverTimer()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+            trackingAreaRef = nil
+        }
+        if let tf = activeTextField {
+            tf.delegate = nil
+            tf.removeFromSuperview()
+            activeTextField = nil
+        }
+        onCursorMovedOnScreen = nil
+        onNewSelectionStarted = nil
+        onSelectionFinished = nil
+        onSelectionAdjusted = nil
+        onAnnotationsChanged = nil
+        onCancelRequested = nil
     }
 
     func clearCursorIndicator() {
@@ -1143,6 +1204,7 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
         guard let tf = activeTextField else { return }
         let raw = tf.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let fieldFrame = tf.frame
+        tf.delegate = nil
         tf.removeFromSuperview()
         activeTextField = nil
 
@@ -1165,6 +1227,7 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
 
     func cancelInlineTextEditor() {
         guard let tf = activeTextField else { return }
+        tf.delegate = nil
         tf.removeFromSuperview()
         activeTextField = nil
     }
@@ -1198,6 +1261,7 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseExited(with event: NSEvent) {
+        guard !isTornDown else { return }
         cancelSnapHoverTimer()
         loupeView?.isHidden = true
         snappedLocalRect = nil
@@ -1207,6 +1271,7 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseMoved(with event: NSEvent) {
+        guard !isTornDown else { return }
         let pt = clampedToBounds(convert(event.locationInWindow, from: nil))
         onCursorMovedOnScreen?()
         overlayDrawingView.cursorPoint = pt
@@ -1224,10 +1289,12 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        guard !isTornDown else { return }
         onCancelRequested?()
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard !isTornDown else { return }
         let pt = clampedToBounds(convert(event.locationInWindow, from: nil))
         cancelSnapHoverTimer()
 
@@ -1331,6 +1398,7 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        guard !isTornDown else { return }
         let pt = clampedToBounds(convert(event.locationInWindow, from: nil))
 
         // 1. Drawing an annotation
@@ -1383,6 +1451,7 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseUp(with event: NSEvent) {
+        guard !isTornDown else { return }
         let pt = clampedToBounds(convert(event.locationInWindow, from: nil))
 
         if var draft = inProgressAnnotation, let sel = selectionRect {
@@ -1774,7 +1843,11 @@ private final class CaptureLoupeView: NSView {
         let cropY = (canvasHeight - point.y - samplePts / 2) * scaleY
         let cropRect = CGRect(x: cropX, y: cropY, width: samplePts * scaleX, height: samplePts * scaleY)
             .intersection(CGRect(x: 0, y: 0, width: frozenImage.width, height: frozenImage.height))
-        sampledImage = frozenImage.cropping(to: cropRect)
+        if !cropRect.isNull, cropRect.width >= 1, cropRect.height >= 1 {
+            sampledImage = frozenImage.cropping(to: cropRect)
+        } else {
+            sampledImage = nil
+        }
 
         var origin = CGPoint(x: point.x + 22, y: point.y - loupeSize - 22)
         if origin.x + loupeSize > bounds.maxX - 10 {

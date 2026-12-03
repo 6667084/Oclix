@@ -128,13 +128,15 @@ public struct PermissionsView: View {
             }
         }
         .formStyle(.grouped)
-        .confirmationDialog(
+        .alert(
             L10n.tr("perm.disk_mode.enable_prompt.title", language: lang),
-            isPresented: $showingEnableFolderModePrompt,
-            titleVisibility: .visible
+            isPresented: $showingEnableFolderModePrompt
         ) {
             Button(L10n.tr("perm.disk_mode.enable_prompt.pick", language: lang)) {
-                pickAuthorizedFolders()
+                Task { @MainActor in
+                    await Task.yield()
+                    pickAuthorizedFolders()
+                }
             }
             Button(L10n.tr("perm.disk_mode.enable_prompt.later", language: lang), role: .cancel) {}
         } message: {
