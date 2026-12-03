@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ImageIO
 import OclixCore
 import UniformTypeIdentifiers
 
@@ -38,6 +39,8 @@ public final class PinnedImageController {
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = true
+        window.isReleasedWhenClosed = false
+        window.hidesOnDeactivate = false
         window.isMovableByWindowBackground = true
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.onEscapePressed = { [weak self] in
@@ -66,14 +69,23 @@ public final class PinnedImageController {
     public func close(id: UUID) {
         if let win = windows.removeValue(forKey: id) {
             win.orderOut(nil)
+            DispatchQueue.main.async {
+                _ = win
+            }
         }
     }
 
     public func closeAll() {
-        for (_, win) in windows {
+        let retiring = Array(windows.values)
+        for win in retiring {
             win.orderOut(nil)
         }
         windows.removeAll()
+        if !retiring.isEmpty {
+            DispatchQueue.main.async {
+                _ = retiring
+            }
+        }
     }
 }
 
@@ -244,15 +256,27 @@ private final class PinnedImageView: NSView {
             let imgToEncode = cgImage
             let lang = language
             Task.detached(priority: .userInitiated) { [weak self] in
-                let rep = NSBitmapImageRep(cgImage: imgToEncode)
-                guard let data = rep.representation(using: .png, properties: [:]) else {
+                let mutableData = NSMutableData()
+                guard let dest = CGImageDestinationCreateWithData(
+                    mutableData,
+                    UTType.png.identifier as CFString,
+                    1,
+                    nil
+                ) else {
+                    await MainActor.run { [weak self] in
+                        self?.onStatusMessage?(L10n.tr("capture.save_failed", language: lang, "PNG encoder initialization failed"), true)
+                    }
+                    return
+                }
+                CGImageDestinationAddImage(dest, imgToEncode, nil)
+                guard CGImageDestinationFinalize(dest) else {
                     await MainActor.run { [weak self] in
                         self?.onStatusMessage?(L10n.tr("capture.save_failed", language: lang, "PNG encode failed"), true)
                     }
                     return
                 }
                 do {
-                    try data.write(to: url, options: .atomic)
+                    try (mutableData as Data).write(to: url, options: .atomic)
                     await MainActor.run { [weak self] in
                         self?.onStatusMessage?(L10n.tr("capture.saved", language: lang), false)
                     }

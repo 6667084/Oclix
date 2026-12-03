@@ -56,6 +56,24 @@ public final class TranslationCoordinator {
         }
     }
 
+    public func cachedResult(for text: String, settings: TranslationSettings) -> TranslationResult? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let (sourceCode, targetCode, _) = resolveDirection(for: trimmed, settings: settings)
+        let isWord = TextFormatting.isLikelySingleWord(trimmed)
+        let activeEngines = settings.effectiveEngines
+        let configMarker = Self.configMarker(for: activeEngines, onlineConfig: settings.onlineConfig)
+        let key = CacheKey(
+            engines: activeEngines,
+            configMarker: configMarker,
+            source: sourceCode,
+            target: targetCode,
+            text: trimmed,
+            showDict: isWord && settings.showDictionaryDefinitions
+        )
+        return cache[key]
+    }
+
     /// Concurrently translates across all enabled engines (+ offline dictionary for single words).
     /// When multiple engines are active, invokes `onPartialResult` incrementally as each engine finishes
     /// so fast engines (Apple Offline / Google) render immediately without waiting for slower LLM responses.

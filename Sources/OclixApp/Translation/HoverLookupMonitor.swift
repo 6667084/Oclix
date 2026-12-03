@@ -798,7 +798,7 @@ public final class HoverLookupMonitor {
         }
 
         guard CFGetTypeID(focusedElement) == AXUIElementGetTypeID() else { return nil }
-        let axElement = unsafeDowncast(focusedElement as AnyObject, to: AXUIElement.self)
+        let axElement = unsafeDowncast(focusedElement, to: AXUIElement.self)
         AXUIElementSetMessagingTimeout(axElement, 0.25)
 
         var selectedObj: CFTypeRef?

@@ -1133,9 +1133,9 @@ struct OclixCoreTests {
         #expect(UpdateTrustPolicy.candidateDownloadSources(for: evilURL).isEmpty)
     }
 
-    @Test("RightClickSettings supports section ordering, preserves custom order in snapshot, and migrates newFolder action")
-    func rightClickOrderingAndNewFolderMigration() throws {
-        // Legacy JSON without sectionOrder and without newFolder in builtInActions
+    @Test("RightClickSettings supports section ordering, preserves custom order in snapshot, and migrates legacy newFolder cleanly")
+    func rightClickOrderingAndLegacyNewFolderMigration() throws {
+        // Legacy v1.4.0 JSON containing retired "newFolder" built-in action must decode cleanly without corruption
         let legacyJSON = """
         {
           "iconStyle": "original",
@@ -1143,20 +1143,58 @@ struct OclixCoreTests {
           "quickFoldersPlacement": "submenu",
           "customShellPlacement": "submenu",
           "builtInActions": [
+            { "kind": "newFolder", "isEnabled": true, "placement": "topLevel" },
+            { "kind": "copyFileName", "isEnabled": true, "placement": "topLevel" },
             { "kind": "copyPath", "isEnabled": true, "placement": "topLevel" }
           ]
         }
         """
         let decoded = try JSONDecoder().decode(RightClickSettings.self, from: Data(legacyJSON.utf8))
         #expect(decoded.sectionOrder == RightClickSectionKind.defaultOrder)
-        #expect(decoded.builtInActions.contains(where: { $0.kind == .newFolder }))
-        #expect(decoded.builtInActions.first?.kind == .newFolder)
+        #expect(decoded.builtInActions.first?.kind == .copyFileName)
+        #expect(decoded.builtInActions.count == BuiltInActionKind.allCases.count)
+        #expect(!BuiltInActionKind.allCases.map(\.rawValue).contains("newFolder"))
+
+        // Legacy cached FinderMenuSnapshot containing "newFolder" must also decode cleanly
+        let legacySnapshotJSON = """
+        {
+          "isEnabled": true,
+          "enableOCRBridge": true,
+          "enableTranslateBridge": true,
+          "language": "system",
+          "iconStyle": "original",
+          "newFilePlacement": "topLevel",
+          "quickFoldersPlacement": "submenu",
+          "customShellPlacement": "submenu",
+          "externalApps": [],
+          "fileTemplates": [],
+          "quickFolders": [],
+          "customShellActions": [],
+          "builtInActions": [
+            { "kind": "newFolder", "isEnabled": true, "placement": "topLevel" },
+            { "kind": "copyPath", "isEnabled": true, "placement": "topLevel" }
+          ],
+          "updatedAt": 0
+        }
+        """
+        let decodedSnap = try JSONDecoder().decode(FinderMenuSnapshot.self, from: Data(legacySnapshotJSON.utf8))
+        #expect(decodedSnap.builtInActions.map(\.kind) == [.copyPath])
 
         var settings = OclixSettings()
         settings.rightClick.sectionOrder = [.newFile, .builtInActions, .externalApps]
         let snap = settings.makeFinderSnapshot()
         #expect(snap.sectionOrder.prefix(3) == [.newFile, .builtInActions, .externalApps])
         #expect(snap.sectionOrder.count == RightClickSectionKind.allCases.count)
+    }
+
+    @Test("Clipboard OCR non-image prompt omits removed PDF wording in both Chinese and English")
+    func clipboardNoImagePromptOmitsPDF() {
+        let zh = L10n.tr("ocr.clipboard_no_image", language: .zhHans)
+        let en = L10n.tr("ocr.clipboard_no_image", language: .en)
+        #expect(!zh.uppercased().contains("PDF"))
+        #expect(!en.uppercased().contains("PDF"))
+        #expect(zh == "剪贴板中未检测到图片")
+        #expect(en == "No image in clipboard")
     }
 
     @Test("Hover linger delay and screenshot auto-snap settings default cleanly and clamp out-of-range values")

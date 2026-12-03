@@ -41,7 +41,7 @@ macOS 日常高频工作流里，我们常常要同时安装 3～4 个菜单栏�
 ### 1. 访达右键管理（Click）
 基于沙盒 `FinderSync Extension` 与主应用双进程架构，通过扩展容器内短路径 Unix Domain Socket + **零磁盘读取 XNU 内核 `LOCAL_PEERCRED` / `LOCAL_PEERTOKEN` / `csops_audittoken` 双向验签**（App Sandbox 下零拒绝、校验速度提升 50–100 倍、防本地进程伪造、防恶意服务端窃听、防跨重启重放与瞬时断链 `SIGPIPE`、多副本扩展路径冲突自动检测与一键清理）：
 - **用指定 App 打开**：自动异步扫描并内置 **25+ 热门开发/效率应用预设**（含 `~/Applications` 与 JetBrains Toolbox，覆盖 Terminal、iTerm2、Warp、Ghostty、WezTerm、Alacritty、VS Code、Cursor、Windsurf、Trae、Zed、Xcode、JetBrains 全家桶、Typora、Obsidian、Sublime Text、CotEditor、Photoshop、Figma、Preview、IINA）；支持编辑应用名称、终端打开模式、带引号的安全启动参数与环境变量。
-- **新建常用文件与新建文件夹**：内置 **「新建文件夹」** 与 `.txt`、`.md`、`.json`、完整 ECMA-376 标准 OOXML `.docx` / `.xlsx` / `.pptx` 及任意自定义文件模板，独占原子创建防并发覆盖，创建后自动选中并在访达前台安全进入重命名。
+- **新建常用文件**：内置 `.txt`、`.md`、`.json`、完整 ECMA-376 标准 OOXML `.docx` / `.xlsx` / `.pptx` 及任意自定义文件模板，独占原子创建防并发覆盖，创建后自动选中并在访达前台安全进入重命名；内置桌面/文稿/下载/外置宗卷权限说明与权限页「完全磁盘访问权限」一键检测入口。
 - **高频文件动作与智能上下文区分**：复制文件路径 / 复制文件夹路径（0ms 扩展主线程直写剪贴板，空白区域自动隐藏）、复制文件名、彻底删除（仅针对明确选中的项目、强制主机二次确认、完整滚动清单展示全部目标、删除前二次核验目标与父目录 inode/设备身份防 TOCTOU 替换、自动保护系统路径/用户目录/挂载卷根）、切换文件隐藏状态、隔空投送（AirDrop）、常用目录快速直达（Pin）、自定义 Shell 脚本动作（通过固定 `osascript` 参数与安全编码防路径注入，内置静态预览默认隔离模式且仅绑定 `127.0.0.1`）。
 - **菜单自定义排序与视觉联动**：支持自由排列**顶层菜单区块顺序**以及外部应用、内置操作、文件模板、常用目录、自定义脚本的**内部顺序**；选中图片（PNG/JPG/HEIC/WebP 等）时右键直达「Oclix OCR 识别文字」与「Oclix 识图翻译」。
 - **菜单定制与外接盘保护**：每个动作支持自由切换 **顶层直出** 或 **收进 Oclix 子菜单**，支持原色应用图标 / 单色 SF Symbol / 无图标三种风格；覆盖外接硬盘、U盘与 iCloud Drive，且不污染侧边栏磁盘图标。
@@ -50,7 +50,7 @@ macOS 日常高频工作流里，我们常常要同时安装 3～4 个菜单栏�
 - **冻结屏幕 + UI 边框自动吸附 + 滚动长截图**：基于 `ScreenCaptureKit` 多屏并发截图与硬件加速图层分离渲染，拖拽零卡顿；鼠标悬停在软件窗口或 UI 控件边框达设定时长（默认 0.5 秒）自动吸附高亮，单击选中或拖拽即刻自由手动框选，选区后支持八方向微调；内置 **滚动截图**（同时支持手动滚轮与自动模拟滚轮拼接长图，侧边实时预览）。
 - **全功能标注与贴图置顶（Pin）**：内置矩形、椭圆、箭头、直线、**手写笔**、荧光笔、序号标注、**系统字体文字（字号 / 下划线 / 颜色 / 原位编辑）**、**Emoji 表情贴纸**、**像素马赛克 / 高斯模糊 / 不可逆纯色隐私遮盖** 以及撤销/重做（`⌘Z` / `⇧⌘Z`）；OCR / 翻译路径下隐私遮盖始终绘制 100% 不透明实心色块防泄露；支持置顶贴图（滚轮缩放、`Option + 滚轮` 调透明度、右键 OCR/翻译/复制/保存）。
 - **Apple Vision 纯图片离线识别**：采用严格传递的行聚类排序算法，高精度识别中/英/日/韩等多语混排文字、二维码与条形码，支持剪贴板位图与访达复制的图片文件精准识别（绝不误读文件图标），以及直接**拖拽图片到菜单栏图标识别**。
-- **中文与 PDF 智能排版**：自动合并 PDF 硬换行、修复英文断词连字符、清理中日汉字间误识别空格同时保留韩文词间空格；编辑结果窗切换排版时自动保留手工修改。
+- **中英文智能排版**：自动合并文档硬换行、修复英文断词连字符、清理中日汉字间误识别空格同时保留韩文词间空格；编辑结果窗切换排版时自动保留手工修改。
 - **自定义词库 & 自动化生态**：支持自定义识别语言与专业术语词库；提供 `oclix://` URL Scheme（敏感外部自动化默认关闭可按需开启）、`oclix` CLI 工具、Apple Shortcuts 与 Raycast 脚本命令（位于 `Resources/Integrations/Raycast/`）；预留 `OCREngine` 多引擎扩展协议。
 
 ### 3. 识图翻译、悬停取词、多引擎并发与代理（Oculus · Translate）
@@ -85,7 +85,7 @@ macOS 日常高频工作流里，我们常常要同时安装 3～4 个菜单栏�
 打开 `.dmg` 后将 **Oclix.app** 拖入「应用程序」文件夹即可。验证下载完整性：
 
 ```bash
-shasum -a 256 -c Oclix-1.4.0-arm64.dmg.sha256
+shasum -a 256 -c Oclix-1.4.1-arm64.dmg.sha256
 ```
 
 > **关于开源免签版本的首次打开提示**：  
@@ -163,10 +163,10 @@ cd Oclix
 swift test
 
 # 构建 Apple Silicon 原生版 .app 与 .dmg
-bash scripts/build_app.sh --arch arm64 --version 1.4.0
+bash scripts/build_app.sh --arch arm64 --version 1.4.1
 
 # 构建 Universal (arm64 + x86_64) 通用版 .app 与 .dmg
-bash scripts/build_app.sh --arch universal --version 1.4.0
+bash scripts/build_app.sh --arch universal --version 1.4.1
 ```
 
 如需在 Xcode 中打开工程，可使用仓库内置的 `project.yml` 执行 `xcodegen generate`（采用只读引用 `INFOPLIST_FILE` 与 `CODE_SIGN_ENTITLEMENTS`，不会覆盖仓库配置文件，并自动内置签名 CLI）。

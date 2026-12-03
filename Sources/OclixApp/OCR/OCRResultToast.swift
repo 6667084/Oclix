@@ -10,8 +10,34 @@ public enum ToastStyle: Sendable {
 }
 
 @MainActor
+private final class ToastHostModel: ObservableObject {
+    enum Content {
+        case empty
+        case message(text: String, style: ToastStyle)
+        case ocr(
+            output: OCROutput,
+            detectedURLs: [URL],
+            enableTranslate: Bool,
+            copiedSuccessfully: Bool,
+            warningMessage: String?,
+            language: AppLanguage,
+            onHoverChange: (Bool) -> Void,
+            onEdit: () -> Void,
+            onTranslate: () -> Void,
+            onOpenURL: (URL) -> Void,
+            onClose: () -> Void
+        )
+    }
+
+    @Published var content: Content = .empty
+    @Published var revision: UInt64 = 0
+}
+
+@MainActor
 public final class OCRResultToastController {
     private var panel: NSPanel?
+    private var hostingView: NSHostingView<ToastHostRootView>?
+    private let model = ToastHostModel()
     private var dismissTask: Task<Void, Never>?
 
     public init() {}
@@ -27,13 +53,11 @@ public final class OCRResultToastController {
         onTranslate: @escaping () -> Void,
         onOpenURL: @escaping (URL) -> Void
     ) {
-        dismiss()
+        dismissTask?.cancel()
+        dismissTask = nil
 
-        let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
-        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let detectedURLs: [URL] = promptOpenQRLinks ? output.allURLs : []
-
-        let view = OCRToastView(
+        model.content = .ocr(
             output: output,
             detectedURLs: detectedURLs,
             enableTranslate: enableTranslate,
@@ -63,30 +87,15 @@ public final class OCRResultToastController {
                 self?.dismiss()
             }
         )
+        model.revision &+= 1
 
-        let hosting = NSHostingView(rootView: view)
         let width: CGFloat = 440
-        hosting.frame = NSRect(x: 0, y: 0, width: width, height: 400)
-        hosting.layoutSubtreeIfNeeded()
-        let fitted = hosting.fittingSize
-        let height = min(260, max(96, ceil(fitted.height)))
-        let origin = CGPoint(x: visible.maxX - width - 18, y: visible.maxY - height - 18)
-
-        let p = NSPanel(
-            contentRect: NSRect(origin: origin, size: CGSize(width: width, height: height)),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
+        let estimatedHeight = estimateOCRToastHeight(
+            hasWarning: !(warningMessage ?? "").isEmpty,
+            hasQR: !detectedURLs.isEmpty,
+            hasMultipleQR: detectedURLs.count > 1
         )
-        p.level = .floating
-        p.isOpaque = false
-        p.backgroundColor = .clear
-        p.hasShadow = true
-        p.allowsToolTipsWhenApplicationIsInactive = true
-        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-        p.contentView = hosting
-        p.orderFrontRegardless()
-        self.panel = p
+        presentReusablePanel(width: width, fallbackHeight: estimatedHeight, minHeight: 96, maxHeight: 260)
         scheduleDismiss(seconds: warningMessage != nil ? 6.5 : 5.0)
     }
 
@@ -95,25 +104,181 @@ public final class OCRResultToastController {
     }
 
     public func showMessage(_ message: String, style: ToastStyle, duration: Double? = nil) {
-        dismiss()
+        dismissTask?.cancel()
+        dismissTask = nil
+
+        model.content = .message(text: message, style: style)
+        model.revision &+= 1
+
+        let width: CGFloat = 390
+        let estimatedLines = max(1, min(3, Int(ceil(Double(message.count) / 26.0))))
+        let estimatedHeight = CGFloat(34 + estimatedLines * 18)
+        presentReusablePanel(width: width, fallbackHeight: estimatedHeight, minHeight: 50, maxHeight: 120)
+
+        let defaultSeconds: Double = (style == .error) ? 4.5 : 2.8
+        scheduleDismiss(seconds: duration ?? defaultSeconds)
+    }
+
+    public func dismiss() {
+        dismissTask?.cancel()
+        dismissTask = nil
+        panel?.orderOut(nil)
+    }
+
+    /// Reuses a single persistent floating `NSPanel` + `NSHostingView` across all toast notifications,
+    /// completely eliminating detached `NSHostingView.layoutSubtreeIfNeeded()` calls and synchronous
+    /// `NSPanel` deallocation inside SwiftUI button/hover handlers (which can trigger AppKit UAF crashes).
+    private func presentReusablePanel(
+        width: CGFloat,
+        fallbackHeight: CGFloat,
+        minHeight: CGFloat,
+        maxHeight: CGFloat
+    ) {
         let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
 
-        let symbolName: String
-        let iconColor: Color
-        switch style {
-        case .success:
-            symbolName = "checkmark.circle.fill"
-            iconColor = .green
-        case .info:
-            symbolName = "info.circle.fill"
-            iconColor = .blue
-        case .error:
-            symbolName = "exclamationmark.triangle.fill"
-            iconColor = .orange
+        let p: NSPanel
+        let hosting: NSHostingView<ToastHostRootView>
+        if let existingPanel = panel, let existingHosting = hostingView {
+            p = existingPanel
+            hosting = existingHosting
+        } else {
+            let initialFrame = NSRect(
+                x: visible.maxX - width - 18,
+                y: visible.maxY - fallbackHeight - 18,
+                width: width,
+                height: fallbackHeight
+            )
+            p = NSPanel(
+                contentRect: initialFrame,
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            p.level = .floating
+            p.isOpaque = false
+            p.backgroundColor = .clear
+            p.hasShadow = true
+            p.isReleasedWhenClosed = false
+            p.hidesOnDeactivate = false
+            p.allowsToolTipsWhenApplicationIsInactive = true
+            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+
+            hosting = NSHostingView(rootView: ToastHostRootView(model: model))
+            p.contentView = hosting
+            self.panel = p
+            self.hostingView = hosting
         }
 
-        let content = HStack(alignment: .center, spacing: 9) {
+        let initialHeight = min(maxHeight, max(minHeight, ceil(fallbackHeight)))
+        let initialOrigin = CGPoint(x: visible.maxX - width - 18, y: visible.maxY - initialHeight - 18)
+        p.setFrame(NSRect(origin: initialOrigin, size: CGSize(width: width, height: initialHeight)), display: true)
+        p.orderFrontRegardless()
+
+        // Refine panel height on the next runloop turn after SwiftUI lays out inside the attached window
+        let capturedRevision = model.revision
+        DispatchQueue.main.async { [weak self, weak p, weak hosting] in
+            guard let self, let p, let hosting,
+                  self.model.revision == capturedRevision,
+                  p.isVisible else {
+                return
+            }
+            let fitted = hosting.fittingSize
+            guard fitted.height.isFinite, fitted.height > 1 else { return }
+            let finalHeight = min(maxHeight, max(minHeight, ceil(fitted.height)))
+            if abs(p.frame.height - finalHeight) > 2 || abs(p.frame.width - width) > 2 {
+                let currentVisible = p.screen?.visibleFrame ?? visible
+                let origin = CGPoint(
+                    x: currentVisible.maxX - width - 18,
+                    y: currentVisible.maxY - finalHeight - 18
+                )
+                p.setFrame(NSRect(origin: origin, size: CGSize(width: width, height: finalHeight)), display: true)
+            }
+        }
+    }
+
+    private func estimateOCRToastHeight(hasWarning: Bool, hasQR: Bool, hasMultipleQR: Bool) -> CGFloat {
+        var h: CGFloat = 112
+        if hasWarning { h += 40 }
+        if hasQR { h += hasMultipleQR ? 46 : 32 }
+        return min(260, max(96, h))
+    }
+
+    private func scheduleDismiss(seconds: Double = 5.0) {
+        dismissTask?.cancel()
+        dismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(seconds))
+            guard !Task.isCancelled else { return }
+            self?.dismiss()
+        }
+    }
+}
+
+private struct ToastHostRootView: View {
+    @ObservedObject var model: ToastHostModel
+
+    var body: some View {
+        Group {
+            switch model.content {
+            case .empty:
+                Color.clear.frame(width: 1, height: 1)
+
+            case .message(let text, let style):
+                MessageToastView(message: text, style: style)
+
+            case .ocr(
+                let output,
+                let detectedURLs,
+                let enableTranslate,
+                let copiedSuccessfully,
+                let warningMessage,
+                let language,
+                let onHoverChange,
+                let onEdit,
+                let onTranslate,
+                let onOpenURL,
+                let onClose
+            ):
+                OCRToastView(
+                    output: output,
+                    detectedURLs: detectedURLs,
+                    enableTranslate: enableTranslate,
+                    copiedSuccessfully: copiedSuccessfully,
+                    warningMessage: warningMessage,
+                    language: language,
+                    onHoverChange: onHoverChange,
+                    onEdit: onEdit,
+                    onTranslate: onTranslate,
+                    onOpenURL: onOpenURL,
+                    onClose: onClose
+                )
+            }
+        }
+    }
+}
+
+private struct MessageToastView: View {
+    let message: String
+    let style: ToastStyle
+
+    private var symbolName: String {
+        switch style {
+        case .success: return "checkmark.circle.fill"
+        case .info: return "info.circle.fill"
+        case .error: return "exclamationmark.triangle.fill"
+        }
+    }
+
+    private var iconColor: Color {
+        switch style {
+        case .success: return .green
+        case .info: return .blue
+        case .error: return .orange
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 9) {
             Image(systemName: symbolName)
                 .foregroundStyle(iconColor)
                 .font(.system(size: 14, weight: .semibold))
@@ -129,47 +294,6 @@ public final class OCRResultToastController {
         .frame(width: 390, alignment: .leading)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.12)))
-
-        let hosting = NSHostingView(rootView: content)
-        hosting.frame = NSRect(x: 0, y: 0, width: 390, height: 140)
-        hosting.layoutSubtreeIfNeeded()
-        let height = min(120, max(50, ceil(hosting.fittingSize.height)))
-        let width: CGFloat = 390
-        let origin = CGPoint(x: visible.maxX - width - 18, y: visible.maxY - height - 18)
-
-        let p = NSPanel(
-            contentRect: NSRect(origin: origin, size: CGSize(width: width, height: height)),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        p.level = .floating
-        p.isOpaque = false
-        p.backgroundColor = .clear
-        p.hasShadow = true
-        p.allowsToolTipsWhenApplicationIsInactive = true
-        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-        p.contentView = hosting
-        p.orderFrontRegardless()
-        self.panel = p
-        let defaultSeconds: Double = (style == .error) ? 4.5 : 2.8
-        scheduleDismiss(seconds: duration ?? defaultSeconds)
-    }
-
-    public func dismiss() {
-        dismissTask?.cancel()
-        dismissTask = nil
-        panel?.orderOut(nil)
-        panel = nil
-    }
-
-    private func scheduleDismiss(seconds: Double = 5.0) {
-        dismissTask?.cancel()
-        dismissTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(seconds))
-            guard !Task.isCancelled else { return }
-            self?.dismiss()
-        }
     }
 }
 

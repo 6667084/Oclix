@@ -747,24 +747,33 @@ public final class AppCoordinator: ObservableObject {
         }
 
         let pb = NSPasteboard.general
+        let availableTypes = Set(pb.types ?? [])
 
-        // 1. Check copied file URLs FIRST! When copying a file in Finder (⌘C), macOS also writes
-        //    the file's icon thumbnail as `.tiff` onto the pasteboard (which literally shows "PNG"/"JPG"/"PDF").
-        //    Reading file URLs first ensures we OCR the real image file and NEVER the Finder icon thumbnail.
-        if let fileURLs = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+        // 1. Check copied file URLs FIRST (only when file URLs are actually advertised on pasteboard).
+        //    When copying a file in Finder (⌘C), macOS also writes the file's icon thumbnail as `.tiff`
+        //    onto the pasteboard. Reading file URLs first ensures we OCR the real image file and NEVER
+        //    the Finder icon thumbnail or a non-image document.
+        if availableTypes.contains(.fileURL),
+           let fileURLs = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
            !fileURLs.isEmpty {
-            let imageFiles = fileURLs.filter { VisionOCREngine.supportedImageExtensions.contains($0.pathExtension.lowercased()) }
+            let imageFiles = fileURLs.filter { url in
+                guard VisionOCREngine.supportedImageExtensions.contains(url.pathExtension.lowercased()) else {
+                    return false
+                }
+                var isDir: ObjCBool = false
+                return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && !isDir.boolValue
+            }
             if !imageFiles.isEmpty {
                 startFileOCR(fileURLs: imageFiles)
                 return
             }
-            // Clipboard contains only non-image files (e.g. PDF, document, folder): do NOT fall back to icon TIFF!
+            // Clipboard contains only non-image files (e.g. document, archive, folder): do NOT fall back to icon TIFF!
             toastController.showMessage(L10n.tr("ocr.clipboard_no_image", language: settings.language), style: .info)
             return
         }
 
-        // 2. Direct bitmap image on pasteboard (screenshots, browser/WeChat "Copy Image", etc.)
-        if let cgImage = Self.decodeClipboardImage(from: pb) {
+        // 2. Direct raster bitmap image on pasteboard (screenshots, browser/WeChat "Copy Image", etc.)
+        if let cgImage = Self.decodeClipboardImage(from: pb, availableTypes: availableTypes) {
             startOCRTask { reqID in await self.performOCR(image: cgImage, origin: "clipboard", requestID: reqID) }
             return
         }
@@ -772,7 +781,10 @@ public final class AppCoordinator: ObservableObject {
         toastController.showMessage(L10n.tr("ocr.clipboard_no_image", language: settings.language), style: .info)
     }
 
-    private static func decodeClipboardImage(from pb: NSPasteboard) -> CGImage? {
+    private static func decodeClipboardImage(
+        from pb: NSPasteboard,
+        availableTypes: Set<NSPasteboard.PasteboardType>
+    ) -> CGImage? {
         let imageTypes: [NSPasteboard.PasteboardType] = [
             .png,
             NSPasteboard.PasteboardType("public.jpeg"),
@@ -782,20 +794,20 @@ public final class AppCoordinator: ObservableObject {
             NSPasteboard.PasteboardType("com.compuserve.gif"),
             NSPasteboard.PasteboardType("com.microsoft.bmp")
         ]
-        for type in imageTypes {
+        for type in imageTypes where availableTypes.contains(type) {
             guard let data = pb.data(forType: type), !data.isEmpty else { continue }
-            if let source = CGImageSourceCreateWithData(data as CFData, nil),
-               let cg = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { continue }
+            // Explicitly reject PDF / PostScript payloads so non-raster documents are never rasterized as images
+            if let uti = CGImageSourceGetType(source) as String? {
+                let lower = uti.lowercased()
+                if lower.contains("pdf") || lower.contains("postscript") {
+                    continue
+                }
+            }
+            if let cg = CGImageSourceCreateImageAtIndex(source, 0, nil),
+               cg.width >= 3, cg.height >= 3 {
                 return cg
             }
-            if let nsImg = NSImage(data: data),
-               let cg = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-                return cg
-            }
-        }
-        if let nsImage = NSImage(pasteboard: pb),
-           let cg = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-            return cg
         }
         return nil
     }
@@ -942,7 +954,6 @@ public final class AppCoordinator: ObservableObject {
             guard let self else { return }
             var chunks: [String] = []
             var failedFiles: [String] = []
-            var totalSkippedPages = 0
 
             for url in fileURLs {
                 guard !Task.isCancelled, self.activeTranslationRequestID == requestID, self.settings.enableTranslationModule else {
@@ -953,7 +964,6 @@ public final class AppCoordinator: ObservableObject {
                     if !out.formattedText.isEmpty {
                         chunks.append(out.formattedText)
                     }
-                    totalSkippedPages += out.skippedPagesCount
                 } catch is CancellationError {
                     return
                 } catch {
@@ -988,11 +998,6 @@ public final class AppCoordinator: ObservableObject {
             if !failedFiles.isEmpty {
                 self.toastController.showMessage(
                     L10n.tr("ocr.partial_files_failed", language: self.settings.language, failedFiles.count, failedFiles.prefix(2).joined(separator: "; ")),
-                    style: .error
-                )
-            } else if totalSkippedPages > 0 {
-                self.toastController.showMessage(
-                    L10n.tr("ocr.pdf_partial_pages", language: self.settings.language, totalSkippedPages),
                     style: .error
                 )
             }
@@ -1048,7 +1053,12 @@ public final class AppCoordinator: ObservableObject {
         }
     }
 
-    public func startTextTranslation(_ text: String, near anchor: CGPoint, hoverSessionID: UUID? = nil) {
+    public func startTextTranslation(
+        _ text: String,
+        near anchor: CGPoint,
+        hoverSessionID: UUID? = nil,
+        recordHistory: Bool = true
+    ) {
         guard settings.enableTranslationModule else {
             toastController.showMessage(L10n.tr("trans.module_disabled", language: settings.language), style: .error)
             return
@@ -1064,7 +1074,14 @@ public final class AppCoordinator: ObservableObject {
 
         activeTranslationTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.executeTranslation(trimmed, near: anchor, requestID: requestID, expectedPolicy: initialPolicy, hoverSessionID: hoverSessionID)
+            await self.executeTranslation(
+                trimmed,
+                near: anchor,
+                requestID: requestID,
+                expectedPolicy: initialPolicy,
+                hoverSessionID: hoverSessionID,
+                recordHistory: recordHistory
+            )
         }
     }
 
@@ -1073,7 +1090,8 @@ public final class AppCoordinator: ObservableObject {
         near anchor: CGPoint,
         requestID: UUID,
         expectedPolicy: TranslationPolicySnapshot,
-        hoverSessionID: UUID?
+        hoverSessionID: UUID?,
+        recordHistory: Bool = true
     ) async {
         guard !Task.isCancelled,
               activeTranslationRequestID == requestID,
@@ -1084,14 +1102,18 @@ public final class AppCoordinator: ObservableObject {
 
         SpeechService.shared.stop()
         let singleWord = TextFormatting.isLikelySingleWord(trimmed)
-        translationPopup.showLoading(
-            near: anchor,
-            sourcePreview: trimmed,
-            language: settings.language,
-            requestID: requestID,
-            hoverSessionID: hoverSessionID,
-            isSingleWord: singleWord
-        )
+        let hasCached = TranslationCoordinator.shared.cachedResult(for: trimmed, settings: settings.translation) != nil
+        if !hasCached {
+            translationPopup.showLoading(
+                near: anchor,
+                sourcePreview: trimmed,
+                language: settings.language,
+                requestID: requestID,
+                hoverSessionID: hoverSessionID,
+                isSingleWord: singleWord,
+                engineCount: settings.translation.effectiveEngines.count
+            )
+        }
 
         let result = await TranslationCoordinator.shared.translate(
             text: trimmed,
@@ -1134,7 +1156,7 @@ public final class AppCoordinator: ObservableObject {
             hoverSessionID: hoverSessionID
         )
 
-        if result.isPersistableResult {
+        if recordHistory && result.isPersistableResult {
             appendHistory(HistoryRecord(
                 kind: .translation,
                 sourceText: result.sourceText,
@@ -1891,12 +1913,21 @@ public final class AppCoordinator: ObservableObject {
             let lang = settings.language
             Task { @MainActor [weak self] in
                 let saveError: String? = await Task.detached(priority: .userInitiated) {
-                    let rep = NSBitmapImageRep(cgImage: image)
-                    guard let data = rep.representation(using: .png, properties: [:]) else {
+                    let mutableData = NSMutableData()
+                    guard let dest = CGImageDestinationCreateWithData(
+                        mutableData,
+                        UTType.png.identifier as CFString,
+                        1,
+                        nil
+                    ) else {
+                        return "PNG encoder initialization failed"
+                    }
+                    CGImageDestinationAddImage(dest, image, nil)
+                    guard CGImageDestinationFinalize(dest) else {
                         return "PNG encode failed"
                     }
                     do {
-                        try data.write(to: url, options: .atomic)
+                        try (mutableData as Data).write(to: url, options: .atomic)
                         return nil
                     } catch {
                         return error.localizedDescription

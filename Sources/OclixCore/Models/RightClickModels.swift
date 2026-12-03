@@ -196,7 +196,6 @@ public struct CustomShellAction: Codable, Identifiable, Equatable, Sendable {
 }
 
 public enum BuiltInActionKind: String, Codable, CaseIterable, Sendable, Identifiable {
-    case newFolder
     case copyPath
     case copyFileName
     case directDelete
@@ -209,7 +208,6 @@ public enum BuiltInActionKind: String, Codable, CaseIterable, Sendable, Identifi
 
     public var localizationKey: String {
         switch self {
-        case .newFolder: return "rc.action.new_folder"
         case .copyPath: return "rc.action.copy_path"
         case .copyFileName: return "rc.action.copy_filename"
         case .directDelete: return "rc.action.direct_delete"
@@ -222,7 +220,6 @@ public enum BuiltInActionKind: String, Codable, CaseIterable, Sendable, Identifi
 
     public var symbolName: String {
         switch self {
-        case .newFolder: return "folder.badge.plus"
         case .copyPath: return "doc.on.clipboard"
         case .copyFileName: return "textformat.abc"
         case .directDelete: return "trash.slash"
@@ -301,6 +298,28 @@ public struct BuiltInActionConfig: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+/// Decodes a `BuiltInActionConfig` while gracefully dropping retired legacy `kind` identifiers
+/// (such as `"newFolder"`) instead of flagging the entire user settings file as corrupted.
+private struct LossyBuiltInActionConfig: Decodable {
+    let value: BuiltInActionConfig?
+
+    private enum CodingKeys: String, CodingKey {
+        case kind, isEnabled, placement
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawKind = try c.decode(String.self, forKey: .kind)
+        let isEnabled = try c.decode(Bool.self, forKey: .isEnabled)
+        let placement = try c.decode(MenuPlacement.self, forKey: .placement)
+        if let kind = BuiltInActionKind(rawValue: rawKind) {
+            self.value = BuiltInActionConfig(kind: kind, isEnabled: isEnabled, placement: placement)
+        } else {
+            self.value = nil
+        }
+    }
+}
+
 public struct RightClickSettings: Codable, Equatable, Sendable {
     public var iconStyle: MenuIconStyle
     public var sectionOrder: [RightClickSectionKind]
@@ -359,7 +378,12 @@ public struct RightClickSettings: Codable, Equatable, Sendable {
         fileTemplates = try c.decodeIfPresent([FileTemplateItem].self, forKey: .fileTemplates) ?? PresetCatalog.defaultFileTemplates
         quickFolders = try c.decodeIfPresent([QuickFolderItem].self, forKey: .quickFolders) ?? PresetCatalog.defaultQuickFolders
         customShellActions = try c.decodeIfPresent([CustomShellAction].self, forKey: .customShellActions) ?? PresetCatalog.defaultShellActions
-        let decodedBuiltIns = try c.decodeIfPresent([BuiltInActionConfig].self, forKey: .builtInActions) ?? PresetCatalog.defaultBuiltInActions
+        let decodedBuiltIns: [BuiltInActionConfig]
+        if let lossy = try c.decodeIfPresent([LossyBuiltInActionConfig].self, forKey: .builtInActions) {
+            decodedBuiltIns = lossy.compactMap(\.value)
+        } else {
+            decodedBuiltIns = PresetCatalog.defaultBuiltInActions
+        }
         builtInActions = Self.ensureAllBuiltInActions(decodedBuiltIns)
     }
 
@@ -370,11 +394,7 @@ public struct RightClickSettings: Codable, Equatable, Sendable {
             result.append(item)
         }
         for def in PresetCatalog.defaultBuiltInActions where seen.insert(def.kind).inserted {
-            if def.kind == .newFolder {
-                result.insert(def, at: 0)
-            } else {
-                result.append(def)
-            }
+            result.append(def)
         }
         return result
     }
@@ -483,7 +503,7 @@ public struct FinderMenuSnapshot: Codable, Equatable, Sendable {
         fileTemplates = try c.decode([FinderMenuSimpleDescriptor].self, forKey: .fileTemplates)
         quickFolders = try c.decode([FinderMenuSimpleDescriptor].self, forKey: .quickFolders)
         customShellActions = try c.decode([FinderMenuSimpleDescriptor].self, forKey: .customShellActions)
-        builtInActions = try c.decode([BuiltInActionConfig].self, forKey: .builtInActions)
+        builtInActions = try c.decode([LossyBuiltInActionConfig].self, forKey: .builtInActions).compactMap(\.value)
         updatedAt = try c.decode(Date.self, forKey: .updatedAt)
     }
 

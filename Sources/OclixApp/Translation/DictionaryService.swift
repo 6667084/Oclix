@@ -4,13 +4,19 @@ import NaturalLanguage
 import OclixCore
 
 public enum DictionaryService {
+    /// Serializes macOS Dictionary Services calls (`DCSCopyTextDefinition` is not thread-safe under concurrent calls).
+    private static let dcsLock = NSLock()
+
     /// Looks up a single word offline using macOS built-in Dictionary Services (`DCSCopyTextDefinition`).
     public static func lookupWord(_ word: String) -> DictionaryEntry? {
         let cleaned = word.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
         guard !cleaned.isEmpty, cleaned.count <= 48 else { return nil }
 
         let range = CFRangeMake(0, cleaned.utf16.count)
-        guard let unmanaged = DCSCopyTextDefinition(nil, cleaned as CFString, range) else {
+        dcsLock.lock()
+        let unmanaged = DCSCopyTextDefinition(nil, cleaned as CFString, range)
+        dcsLock.unlock()
+        guard let unmanaged else {
             return nil
         }
         let raw = unmanaged.takeRetainedValue() as String

@@ -173,7 +173,11 @@ public struct HistoryView: View {
 
                 if coordinator.settings.enableTranslationModule {
                     Button {
-                        coordinator.startTextTranslation(item.sourceText, near: NSEvent.mouseLocation)
+                        coordinator.startTextTranslation(
+                            item.sourceText,
+                            near: NSEvent.mouseLocation,
+                            recordHistory: false
+                        )
                     } label: {
                         Image(systemName: "translate")
                             .foregroundStyle(.secondary)

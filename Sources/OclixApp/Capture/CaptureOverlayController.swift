@@ -126,14 +126,24 @@ public final class CaptureOverlayController {
             screenParamsObserver = nil
         }
         activeCanvasView?.commitInlineTextEditorIfNeeded()
-        toolbarPanel?.orderOut(nil)
+        let retiringToolbar = toolbarPanel
+        let retiringToolbarHosting = toolbarHostingView
+        let retiringPanels = panels
+        retiringToolbar?.orderOut(nil)
         toolbarPanel = nil
         toolbarHostingView = nil
-        for panel in panels {
+        for panel in retiringPanels {
             (panel.contentView as? CaptureSelectionCanvasView)?.cancelSnapHoverTimer()
             panel.orderOut(nil)
         }
         panels.removeAll()
+        if retiringToolbar != nil || retiringToolbarHosting != nil || !retiringPanels.isEmpty {
+            DispatchQueue.main.async {
+                _ = retiringToolbar
+                _ = retiringToolbarHosting
+                _ = retiringPanels
+            }
+        }
         frozenFrames.removeAll()
         snapDetector = nil
         activeSelectionScreen = nil
@@ -213,6 +223,8 @@ public final class CaptureOverlayController {
             panel.backgroundColor = .clear
             panel.isOpaque = false
             panel.hasShadow = false
+            panel.isReleasedWhenClosed = false
+            panel.hidesOnDeactivate = false
             panel.ignoresMouseEvents = false
             panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
             panel.setFrame(screen.frame, display: true)
@@ -374,9 +386,17 @@ public final class CaptureOverlayController {
 
     private func clearActiveSelectionState(exceptCanvas: CaptureSelectionCanvasView?) {
         activeCanvasView?.commitInlineTextEditorIfNeeded()
-        toolbarPanel?.orderOut(nil)
+        let retiringToolbar = toolbarPanel
+        let retiringToolbarHosting = toolbarHostingView
+        retiringToolbar?.orderOut(nil)
         toolbarPanel = nil
         toolbarHostingView = nil
+        if retiringToolbar != nil || retiringToolbarHosting != nil {
+            DispatchQueue.main.async {
+                _ = retiringToolbar
+                _ = retiringToolbarHosting
+            }
+        }
         activeSelectionScreen = nil
         activeSelectionGlobalRect = .zero
         activeCanvasView = exceptCanvas
@@ -566,12 +586,23 @@ public final class CaptureOverlayController {
             }
         )
 
+        let retiringToolbar = toolbarPanel
+        let retiringToolbarHosting = toolbarHostingView
+        retiringToolbar?.orderOut(nil)
+        toolbarPanel = nil
+        toolbarHostingView = nil
+        if retiringToolbar != nil || retiringToolbarHosting != nil {
+            DispatchQueue.main.async {
+                _ = retiringToolbar
+                _ = retiringToolbarHosting
+            }
+        }
+
         let hosting = NSHostingView(rootView: view)
         self.toolbarHostingView = hosting
-        let frame = computeToolbarFrame(for: hosting, selection: globalRect, on: screen)
 
         let panel = NSPanel(
-            contentRect: frame,
+            contentRect: NSRect(x: globalRect.origin.x, y: globalRect.origin.y, width: 460, height: 64),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -580,9 +611,13 @@ public final class CaptureOverlayController {
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = false
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
         panel.allowsToolTipsWhenApplicationIsInactive = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         panel.contentView = hosting
+        let frame = computeToolbarFrame(for: hosting, selection: globalRect, on: screen)
+        panel.setFrame(frame, display: true)
         toolbarPanel = panel
         panel.orderFrontRegardless()
     }

@@ -50,6 +50,7 @@ public struct PermissionsView: View {
                 }
 
                 finderExtensionRow
+                fullDiskAccessRow
                 translationPackRow
             } header: {
                 HStack {
@@ -166,6 +167,33 @@ public struct PermissionsView: View {
                 .fixedSize()
                 .accessibilityLabel("\(L10n.tr("perm.finder_ext", language: lang)) \(L10n.tr("perm.open_settings", language: lang))")
             }
+        }
+    }
+
+    // MARK: - Full Disk Access Row (Recommended for Finder Right-Click file operations)
+
+    private var fullDiskAccessRow: some View {
+        let granted = permissions.snapshot.fullDiskAccessGranted
+        let statusLabel: String = {
+            if !permissions.snapshot.hasCompletedInitialCheck && permissions.isRefreshing {
+                return L10n.tr("perm.status.checking", language: lang)
+            }
+            return L10n.tr(granted ? "perm.status.granted" : "perm.status.optional", language: lang)
+        }()
+        let note: String? = granted ? nil : L10n.tr("perm.full_disk_access.desc", language: lang)
+
+        return permissionRow(
+            title: L10n.tr("perm.full_disk_access", language: lang),
+            statusText: statusLabel,
+            ready: granted,
+            note: note
+        ) {
+            Button(L10n.tr("perm.open_settings", language: lang)) {
+                permissions.openFullDiskAccessSettings()
+            }
+            .controlSize(.small)
+            .fixedSize()
+            .accessibilityLabel("\(L10n.tr("perm.full_disk_access", language: lang)) \(L10n.tr("perm.open_settings", language: lang))")
         }
     }
 

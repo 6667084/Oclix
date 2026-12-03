@@ -171,7 +171,7 @@ public final class WindowElementSnapDetector: @unchecked Sendable {
                   CFGetTypeID(p) == AXUIElementGetTypeID() else {
                 break
             }
-            current = unsafeDowncast(p as AnyObject, to: AXUIElement.self)
+            current = unsafeDowncast(p, to: AXUIElement.self)
         }
 
         guard let rect = bestRect else { return nil }
@@ -192,8 +192,8 @@ public final class WindowElementSnapDetector: @unchecked Sendable {
         }
         var pt = CGPoint.zero
         var sz = CGSize.zero
-        let okPos = AXValueGetValue(unsafeDowncast(pVal as AnyObject, to: AXValue.self), .cgPoint, &pt)
-        let okSize = AXValueGetValue(unsafeDowncast(sVal as AnyObject, to: AXValue.self), .cgSize, &sz)
+        let okPos = AXValueGetValue(unsafeDowncast(pVal, to: AXValue.self), .cgPoint, &pt)
+        let okSize = AXValueGetValue(unsafeDowncast(sVal, to: AXValue.self), .cgSize, &sz)
         guard okPos, okSize, sz.width > 0, sz.height > 0, pt.x.isFinite, pt.y.isFinite else {
             return nil
         }

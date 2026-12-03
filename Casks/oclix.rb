@@ -1,14 +1,14 @@
 cask "oclix" do
-  version "1.4.0"
+  version "1.4.1"
 
   on_arm do
     url "https://github.com/6667084/Oclix/releases/download/v#{version}/Oclix-#{version}-arm64.dmg"
-    sha256 "2f8f9d5a3777db05a0861acc305a57ef4c0ea38ed1b2da5de667ffa3b76e6165"
+    sha256 "4cb9182b7e1d73e0f630d7a09cd8775718ec4d6d1c9bbd4c143e9845cc5d4514"
   end
 
   on_intel do
     url "https://github.com/6667084/Oclix/releases/download/v#{version}/Oclix-#{version}-universal.dmg"
-    sha256 "f3e6c9b444de89fa7d728d6126b2e009e1c61a8140dae0d5a0d86d65060dd105"
+    sha256 "aa0b66586c67faeaba08ea56319fdd63e095770e9cdcfece2f76ec8d2030e734"
   end
 
   name "Oclix"

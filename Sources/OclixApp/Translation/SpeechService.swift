@@ -35,7 +35,9 @@ public final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesize
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
-        isSpeaking = false
+        if isSpeaking {
+            isSpeaking = false
+        }
     }
 
     public nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {

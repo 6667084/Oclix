@@ -66,6 +66,8 @@ public final class AppleTranslationBridge {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.alphaValue = 0.01
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
         panel.ignoresMouseEvents = true
         panel.level = .normal
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
@@ -80,9 +82,12 @@ public final class AppleTranslationBridge {
         }
         inFlightPrepareTasks.removeAll()
         state.cancelAll()
-        hostPanel?.orderOut(nil)
-        hostPanel?.close()
+        let retiring = hostPanel
+        retiring?.orderOut(nil)
         hostPanel = nil
+        if let retiring {
+            DispatchQueue.main.async { _ = retiring }
+        }
     }
 
     public func invalidateAvailabilityCache() {

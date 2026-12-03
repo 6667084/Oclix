@@ -1,5 +1,29 @@
 # Changelog / 更新日志
 
+## [1.4.1] - 2026-12-03
+
+### Critical Fixes & Stability Hardening / 访达右键全面修复、历史跳动修复与全应用防闪退加固
+- **彻底修复访达右键「复制路径」「新建文件」「快捷应用」全部无响应的根因 Bug**：
+  - 根因定位：macOS `FIFinderSync` 在通过 XPC 将 `NSMenu` 桥接给 `Finder.app` 时会剥离 `NSMenuItem.representedObject`，仅保留整数 `tag` 与 `action`，导致 `handleMenuAction` 始终提前返回、所有右键动作静默失效；
+  - 全面重构 `OclixFinderSync` 为线程安全的单调非零 `tag → payload` 映射表（滚动保留 512 条，防止多次打开菜单互相覆盖），同时完善空白处与选中项的目录/目标路径解析回退逻辑，以及空目标下外部应用的 `openApplication` 启动兜底，所有右键动作（复制文件/文件夹路径、新建全类型文件、用快捷应用打开、常用目录、自定义脚本、OCR/翻译联动）全部即刻恢复生效。
+- **完善磁盘与文件夹访问权限体验**：
+  - 在 `Info.plist` 补齐 `NSDesktopFolderUsageDescription`、`NSDocumentsFolderUsageDescription`、`NSDownloadsFolderUsageDescription`、`NSRemovableVolumesUsageDescription`、`NSNetworkVolumesUsageDescription` 权限说明；
+  - 在「权限」页新增 **完全磁盘访问权限（Full Disk Access）** 实时检测与「打开设置」直达入口；新建文件或切换隐藏属性遇到 `EPERM/EACCES` 时给出明确可操作的权限引导提示。
+- **移除右键「新建文件夹」并无损兼容旧配置**：
+  - 鉴于 macOS 访达原生已自带新建文件夹功能，完整移除 Oclix 内置「新建文件夹」右键动作与相关本地化文案；
+  - 为 `RightClickSettings` 与 `FinderMenuSnapshot` 引入容错解码机制，旧版 `settings.json` 或缓存快照中残留的 `"newFolder"` 会自动平滑剔除，绝不触发配置文件损坏告警。
+- **修复历史记录中点击翻译图标界面往上跳动的问题**：
+  - 从「历史记录」发起再次翻译时不再向历史列表头部重复插入相同记录（根除 macOS 15 `List`/`NSTableView` 首行插入引起的滚动位置上跳），命中翻译缓存时直接呈现结果卡片免去加载态高度跳变，并优化多引擎加载态高度预估与 `SpeechService.stop()` 冗余状态广播。
+- **优化剪贴板图片 OCR 提示文案并彻底隔离 PDF 路径**：
+  - 将非图片剪贴板提示更新为 **「剪贴板中未检测到图片」** / **「No image in clipboard」**，同步清理残留的 PDF 文案与 CLI 帮助说明；
+  - 读取剪贴板前先检查实际声明的 UTI 类型并移除会光栅化 PDF 的 `NSImage(pasteboard:)` 兜底，强制仅解码 `≥ 3×3` 像素的真实位图图片，杜绝误触发与异常尺寸报错。
+- **全应用防闪退深度加固**：
+  - **Toast 浮条重构为单例复用持久 `NSPanel`**：彻底消除在 SwiftUI 按钮/悬停回调中同步销毁 `NSPanel`/`NSHostingView` 以及在未挂载窗口时调用 `layoutSubtreeIfNeeded()` 搭配 `.ultraThinMaterial` 引发的剪贴板快捷键/提示期闪退；
+  - **全部悬浮窗延迟释放保护**：为翻译浮窗、截图遮罩与工具栏、贴图窗、滚动截图 HUD、OCR 编辑窗与 Apple 翻译桥接窗统一设置 `isReleasedWhenClosed = false` 与 `hidesOnDeactivate = false`，关闭时先 `orderOut(nil)` 并延后至下一主线程 RunLoop 周期释放，根治事件回调栈内的 Use-After-Free 闪退；
+  - **后台线程安全重构**：将 `AnnotationRenderer` 的文字/序号/Emoji 绘制全面迁移为线程安全的 `CoreText` + `CGColor`（彻底移除 `Task.detached` 中的 `NSFontManager`/`NSGraphicsContext`/`NSString.draw` 主线程违例），为 `DictionaryService`（`DCSCopyTextDefinition`）增加互斥锁防止并发查词崩溃，截图保存改用线程安全的 `ImageIO`（`CGImageDestination`）编码 PNG，`VisionOCREngine` 文件回退解码移回主线程。
+
+---
+
 ## [1.4.0] - 2026-12-03
 
 ### Major Upgrades & Bug Fixes / 截图全面升级、右键排序与多项关键修复

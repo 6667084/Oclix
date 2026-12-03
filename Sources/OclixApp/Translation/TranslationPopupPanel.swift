@@ -119,15 +119,26 @@ public final class TranslationPopupController {
         language: AppLanguage,
         requestID: UUID,
         hoverSessionID: UUID? = nil,
-        isSingleWord: Bool? = nil
+        isSingleWord: Bool? = nil,
+        engineCount: Int = 1
     ) {
         let singleWord = isSingleWord ?? TextFormatting.isLikelySingleWord(sourcePreview)
+        let placeholderOutputs: [EngineTranslationOutput] = engineCount > 1
+            ? (0..<min(4, engineCount)).map { idx in
+                EngineTranslationOutput(
+                    engine: TranslationEngineKind.allCases[idx % TranslationEngineKind.allCases.count],
+                    engineName: "…",
+                    isLoading: true
+                )
+            }
+            : []
         let placeholder = TranslationResult(
             sourceText: sourcePreview,
             translatedText: L10n.tr("trans.popup.translating", language: language),
             sourceLanguageCode: "…",
             targetLanguageCode: "…",
             engineUsed: "Oclix",
+            engineOutputs: placeholderOutputs,
             isSingleWord: singleWord
         )
         present(
@@ -213,6 +224,8 @@ public final class TranslationPopupController {
             panel.isOpaque = false
             panel.backgroundColor = .clear
             panel.hasShadow = true
+            panel.isReleasedWhenClosed = false
+            panel.hidesOnDeactivate = false
             panel.isMovableByWindowBackground = true
             panel.allowsToolTipsWhenApplicationIsInactive = true
             panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
@@ -296,8 +309,12 @@ public final class TranslationPopupController {
             if panel === self.activePanel {
                 self.dismissUnpinned()
             } else {
-                self.pinnedPanels.removeValue(forKey: panelID)
+                let removed = self.pinnedPanels.removeValue(forKey: panelID)
                 panel.orderOut(nil)
+                DispatchQueue.main.async {
+                    _ = removed
+                    _ = panel
+                }
             }
         }
 
@@ -308,13 +325,22 @@ public final class TranslationPopupController {
     public func dismissUnpinned() {
         let hadActive = activePanel != nil
         let dismissedID = activeRequestID
-        activePanel?.orderOut(nil)
+        let retiringPanel = activePanel
+        let retiringVM = activeViewModel
+        retiringPanel?.orderOut(nil)
         activePanel = nil
         activeViewModel = nil
         activePanelID = nil
         activeRequestID = nil
         activeHoverSessionID = nil
         syncDismissMonitors()
+        if let retiringPanel {
+            // Defer panel & hosting view deallocation until the current AppKit/SwiftUI event finishes unwinding
+            DispatchQueue.main.async {
+                _ = retiringPanel
+                _ = retiringVM
+            }
+        }
         if hadActive {
             SpeechService.shared.stop()
             onActiveDismissed?(dismissedID)
@@ -323,10 +349,16 @@ public final class TranslationPopupController {
 
     public func dismissAll() {
         dismissUnpinned()
-        for (_, entry) in pinnedPanels {
+        let retiringPinned = Array(pinnedPanels.values)
+        for entry in retiringPinned {
             entry.panel.orderOut(nil)
         }
         pinnedPanels.removeAll()
+        if !retiringPinned.isEmpty {
+            DispatchQueue.main.async {
+                _ = retiringPinned
+            }
+        }
     }
 
     public func dismissIfOwnedByHoverSession(_ sessionID: UUID) {

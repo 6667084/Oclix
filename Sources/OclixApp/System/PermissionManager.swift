@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Darwin
 import FinderSync
 import Foundation
 import OclixCore
@@ -57,6 +58,7 @@ public struct SystemEnvironmentSnapshot: Sendable, Equatable {
 public struct PermissionSnapshot: Sendable, Equatable {
     public var screenRecordingGranted: Bool
     public var accessibilityGranted: Bool
+    public var fullDiskAccessGranted: Bool
     public var finderExtensionEnabled: Bool
     public var finderExtensionStatus: FinderExtensionStatus
     public var zhEnTranslationStatus: LanguagePackStatus
@@ -66,6 +68,7 @@ public struct PermissionSnapshot: Sendable, Equatable {
     public init(
         screenRecordingGranted: Bool = false,
         accessibilityGranted: Bool = false,
+        fullDiskAccessGranted: Bool = false,
         finderExtensionEnabled: Bool = false,
         finderExtensionStatus: FinderExtensionStatus = .notRegistered,
         zhEnTranslationStatus: LanguagePackStatus = .downloadable,
@@ -74,6 +77,7 @@ public struct PermissionSnapshot: Sendable, Equatable {
     ) {
         self.screenRecordingGranted = screenRecordingGranted
         self.accessibilityGranted = accessibilityGranted
+        self.fullDiskAccessGranted = fullDiskAccessGranted
         self.finderExtensionEnabled = finderExtensionEnabled
         self.finderExtensionStatus = finderExtensionStatus
         self.zhEnTranslationStatus = zhEnTranslationStatus
@@ -84,6 +88,7 @@ public struct PermissionSnapshot: Sendable, Equatable {
     public static func == (lhs: PermissionSnapshot, rhs: PermissionSnapshot) -> Bool {
         lhs.screenRecordingGranted == rhs.screenRecordingGranted
             && lhs.accessibilityGranted == rhs.accessibilityGranted
+            && lhs.fullDiskAccessGranted == rhs.fullDiskAccessGranted
             && lhs.finderExtensionEnabled == rhs.finderExtensionEnabled
             && lhs.finderExtensionStatus == rhs.finderExtensionStatus
             && lhs.zhEnTranslationStatus == rhs.zhEnTranslationStatus
@@ -162,18 +167,20 @@ public final class PermissionManager: ObservableObject {
                 .resolvingSymlinksInPath().path
 
             async let finderProbe = Self.probeFinderExtensionOffMain(expectedAppexPath: expectedAppexPath)
+            async let fdaProbe = Self.probeFullDiskAccessOffMain()
             async let langPack = AppleTranslationBridge.shared.checkAvailability(
                 sourceCode: translationSource,
                 targetCode: translationTarget
             )
 
-            let (extResult, packStatus) = await (finderProbe, langPack)
+            let (extResult, fdaGranted, packStatus) = await (finderProbe, fdaProbe, langPack)
 
             self.lastCheckedPair = (translationSource, translationTarget)
             self.environment = Self.collectLocalEnvironment(registeredExtensionPaths: extResult.allPaths)
             self.snapshot = PermissionSnapshot(
                 screenRecordingGranted: screen,
                 accessibilityGranted: ax,
+                fullDiskAccessGranted: fdaGranted,
                 finderExtensionEnabled: extResult.status.isReady,
                 finderExtensionStatus: extResult.status,
                 zhEnTranslationStatus: packStatus,
@@ -222,6 +229,11 @@ public final class PermissionManager: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
             _ = self.openSettingsURL("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
         }
+    }
+
+    @discardableResult
+    public func openFullDiskAccessSettings() -> Bool {
+        openSettingsURL("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
     }
 
     /// Opens macOS 15 Sequoia's Finder Extension management pane using official FinderSync API first,
@@ -322,6 +334,28 @@ public final class PermissionManager: ObservableObject {
             .resolvingSymlinksInPath().path
         let probe = await Self.probeFinderExtensionOffMain(expectedAppexPath: expectedAppexPath)
         return probe.status.isReady
+    }
+
+    /// Non-intrusive, read-only probe for macOS Full Disk Access using standard TCC-protected paths.
+    /// Never reads or modifies any file contents; simply checks whether `open(..., O_RDONLY)` is permitted by TCC.
+    private nonisolated static func probeFullDiskAccessOffMain() async -> Bool {
+        await Task.detached(priority: .utility) {
+            let home = OclixIPC.realUserHomeDirectory()
+            let probePaths = [
+                "\(home)/Library/Application Support/com.apple.TCC/TCC.db",
+                "/Library/Application Support/com.apple.TCC/TCC.db",
+                "\(home)/Library/Safari/Bookmarks.plist",
+                "\(home)/Library/Safari/CloudTabs.db"
+            ]
+            for path in probePaths {
+                let fd = Darwin.open(path, O_RDONLY)
+                if fd >= 0 {
+                    Darwin.close(fd)
+                    return true
+                }
+            }
+            return false
+        }.value
     }
 
     private nonisolated static func probeFinderExtensionOffMain(

@@ -68,17 +68,31 @@ public final class VisionOCREngine: OCREngine, @unchecked Sendable {
         guard Self.supportedImageExtensions.contains(ext) else {
             throw OCREngineError.unsupportedFileType(ext.isEmpty ? "unknown" : ext)
         }
-        // Decode image completely off the main thread using CGImageSource with cancellation propagation
-        let cgImage: CGImage = try await Self.runDetachedCancellable {
+        // Decode image completely off the main thread using CGImageSource with cancellation propagation;
+        // only fall back to AppKit `NSImage` on the MainActor so AppKit image APIs never run off-main.
+        let decodedOffMain: CGImage? = try await Self.runDetachedCancellable {
             if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
                let cg = CGImageSourceCreateImageAtIndex(source, 0, nil) {
                 return cg
             }
-            if let nsImage = NSImage(contentsOf: url),
-               let cg = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-                return cg
+            return nil
+        }
+        let cgImage: CGImage
+        if let decodedOffMain {
+            cgImage = decodedOffMain
+        } else {
+            try Task.checkCancellation()
+            let fallback: CGImage? = await MainActor.run {
+                guard let nsImage = NSImage(contentsOf: url) else { return nil }
+                return nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil)
             }
-            throw OCREngineError.unreadableFile(url.path)
+            guard let fallback else {
+                throw OCREngineError.unreadableFile(url.path)
+            }
+            cgImage = fallback
+        }
+        guard cgImage.width >= 3, cgImage.height >= 3 else {
+            throw OCREngineError.emptyImage
         }
         return try await recognize(image: cgImage, settings: settings)
     }
@@ -119,6 +133,7 @@ public final class VisionOCREngine: OCREngine, @unchecked Sendable {
         preferredLanguages: [String],
         level: VNRequestTextRecognitionLevel
     ) throws -> HoverTextHit? {
+        guard image.width >= 3, image.height >= 3 else { return nil }
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = level
         request.usesLanguageCorrection = (level == .accurate)
@@ -190,6 +205,9 @@ public final class VisionOCREngine: OCREngine, @unchecked Sendable {
     }
 
     private static func performRecognition(image: CGImage, settings: OCRSettings) throws -> OCROutput {
+        guard image.width >= 3, image.height >= 3 else {
+            throw OCREngineError.emptyImage
+        }
         let textRequest = VNRecognizeTextRequest()
         textRequest.recognitionLevel = .accurate
         textRequest.usesLanguageCorrection = true

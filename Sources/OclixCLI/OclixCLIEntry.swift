@@ -90,7 +90,7 @@ struct OclixCLIMain {
         Oclix CLI (v\(OclixVersion.current)) - macOS OCR, Visual Translation & Right-Click Automation
 
         USAGE:
-          oclix ocr <image-or-pdf> [--smart|--preserve|--single] [--lang zh-Hans,en-US] [--copy]
+          oclix ocr <image> [--smart|--preserve|--single] [--lang zh-Hans,en-US] [--copy]
           oclix clipboard [--smart|--preserve|--single] [--lang zh-Hans,en-US] [--copy]
           oclix capture                 Trigger Oclix unified screen capture toolbar
           oclix translate [text...]     Trigger screen translation (or translate given text)
@@ -222,15 +222,21 @@ struct OclixCLIMain {
         }
 
         let pb = NSPasteboard.general
+        let availableTypes = Set(pb.types ?? [])
         let cgImage: CGImage?
-        if let fileURLs = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+        if availableTypes.contains(.fileURL),
+           let fileURLs = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
            !fileURLs.isEmpty {
-            if let firstImage = fileURLs.first(where: { supportedImageExtensions.contains($0.pathExtension.lowercased()) }) {
+            let imageFiles = fileURLs.filter { url in
+                guard supportedImageExtensions.contains(url.pathExtension.lowercased()) else { return false }
+                var isDir: ObjCBool = false
+                return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && !isDir.boolValue
+            }
+            if let firstImage = imageFiles.first {
                 if let source = CGImageSourceCreateWithURL(firstImage as CFURL, nil),
-                   let cg = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+                   let cg = CGImageSourceCreateImageAtIndex(source, 0, nil),
+                   cg.width >= 3, cg.height >= 3 {
                     cgImage = cg
-                } else if let img = NSImage(contentsOf: firstImage) {
-                    cgImage = img.cgImage(forProposedRect: nil, context: nil, hints: nil)
                 } else {
                     cgImage = nil
                 }
@@ -249,21 +255,18 @@ struct OclixCLIMain {
                 NSPasteboard.PasteboardType("com.microsoft.bmp")
             ]
             var decoded: CGImage? = nil
-            for type in imageTypes {
+            for type in imageTypes where availableTypes.contains(type) {
                 guard let data = pb.data(forType: type), !data.isEmpty else { continue }
-                if let source = CGImageSourceCreateWithData(data as CFData, nil),
-                   let cg = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+                guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { continue }
+                if let uti = CGImageSourceGetType(source) as String? {
+                    let lower = uti.lowercased()
+                    if lower.contains("pdf") || lower.contains("postscript") { continue }
+                }
+                if let cg = CGImageSourceCreateImageAtIndex(source, 0, nil),
+                   cg.width >= 3, cg.height >= 3 {
                     decoded = cg
                     break
                 }
-                if let img = NSImage(data: data),
-                   let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-                    decoded = cg
-                    break
-                }
-            }
-            if decoded == nil, let nsImage = NSImage(pasteboard: pb) {
-                decoded = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil)
             }
             cgImage = decoded
         }

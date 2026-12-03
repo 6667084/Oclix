@@ -388,6 +388,8 @@ public final class ScrollCaptureController {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
         // Click & scroll wheel events pass straight through to the underlying scrollable app!
         panel.ignoresMouseEvents = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
@@ -428,6 +430,8 @@ public final class ScrollCaptureController {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
         panel.isMovableByWindowBackground = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
 
@@ -467,11 +471,19 @@ public final class ScrollCaptureController {
         autoScrollTask = nil
         if let m = keyMonitor { NSEvent.removeMonitor(m); keyMonitor = nil }
         if let m = globalKeyMonitor { NSEvent.removeMonitor(m); globalKeyMonitor = nil }
-        borderPanel?.orderOut(nil)
+        let retiringBorder = borderPanel
+        let retiringControl = controlPanel
+        retiringBorder?.orderOut(nil)
         borderPanel = nil
-        controlPanel?.orderOut(nil)
+        retiringControl?.orderOut(nil)
         controlPanel = nil
         targetScreen = nil
+        if retiringBorder != nil || retiringControl != nil {
+            DispatchQueue.main.async {
+                _ = retiringBorder
+                _ = retiringControl
+            }
+        }
     }
 }
 

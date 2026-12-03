@@ -1,5 +1,6 @@
 import AppKit
 import CoreImage
+import CoreText
 import Foundation
 
 public enum AnnotationTool: String, CaseIterable, Sendable {
@@ -120,6 +121,18 @@ public enum AnnotationRenderer {
         "✅", "❌", "⚠️", "🚀", "👀", "🎉"
     ]
 
+    public static func cgColor(fromHex hex: String, alpha: CGFloat = 1.0) -> CGColor {
+        let cleaned = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        var rgb: UInt64 = 0
+        guard cleaned.count == 6, Scanner(string: cleaned).scanHexInt64(&rgb) else {
+            return CGColor(srgbRed: 1.0, green: 0.23, blue: 0.19, alpha: alpha)
+        }
+        let r = CGFloat((rgb >> 16) & 0xFF) / 255.0
+        let g = CGFloat((rgb >> 8) & 0xFF) / 255.0
+        let b = CGFloat(rgb & 0xFF) / 255.0
+        return CGColor(srgbRed: r, green: g, blue: b, alpha: alpha)
+    }
+
     public static func color(fromHex hex: String, alpha: CGFloat = 1.0) -> NSColor {
         let cleaned = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
         var rgb: UInt64 = 0
@@ -132,18 +145,33 @@ public enum AnnotationRenderer {
         return NSColor(srgbRed: r, green: g, blue: b, alpha: alpha)
     }
 
-    public static func resolveFont(family: String, size: CGFloat, weight: NSFont.Weight = .medium) -> NSFont {
+    /// Thread-safe CoreText font resolution safe to call both on MainActor (live preview) and off-main (export).
+    public static func resolveCTFont(family: String, size: CGFloat, bold: Bool = false) -> CTFont {
         let clampedSize = max(8, size)
         let trimmed = family.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
-            if let font = NSFontManager.shared.font(withFamily: trimmed, traits: [], weight: 5, size: clampedSize) {
-                return font
+            let attrs: [CFString: Any] = [kCTFontFamilyNameAttribute: trimmed as CFString]
+            let desc = CTFontDescriptorCreateWithAttributes(attrs as CFDictionary)
+            let candidate = CTFontCreateWithFontDescriptor(desc, clampedSize, nil)
+            let resolvedFamily = CTFontCopyFamilyName(candidate) as String
+            if resolvedFamily.caseInsensitiveCompare(trimmed) == .orderedSame {
+                return candidate
             }
-            if let font = NSFont(name: trimmed, size: clampedSize) {
-                return font
+            let byName = CTFontCreateWithName(trimmed as CFString, clampedSize, nil)
+            let resolvedName = CTFontCopyPostScriptName(byName) as String
+            if !resolvedName.isEmpty {
+                return byName
             }
         }
-        return NSFont.systemFont(ofSize: clampedSize, weight: weight)
+        if let uiFont = CTFontCreateUIFontForLanguage(bold ? .emphasizedSystem : .system, clampedSize, nil) {
+            return uiFont
+        }
+        return CTFontCreateWithName("HelveticaNeue" as CFString, clampedSize, nil)
+    }
+
+    public static func resolveFont(family: String, size: CGFloat, weight: NSFont.Weight = .medium) -> NSFont {
+        let bold = (weight.rawValue >= NSFont.Weight.semibold.rawValue)
+        return resolveCTFont(family: family, size: size, bold: bold) as NSFont
     }
 
     public static func textAttributes(
@@ -254,7 +282,7 @@ public enum AnnotationRenderer {
             width: abs(p2.x - p1.x),
             height: abs(p2.y - p1.y)
         )
-        let strokeColor = color(fromHex: item.strokeHex).cgColor
+        let strokeColor = cgColor(fromHex: item.strokeHex)
         let lw = max(1.0, item.lineWidth * pixelScale)
 
         switch item.tool {
@@ -273,9 +301,9 @@ public enum AnnotationRenderer {
                     drawOpaqueRedactionBlock(in: ctx, rect: redactionRect)
                 } else {
                     ctx.saveGState()
-                    ctx.setFillColor(NSColor(red: 0.06, green: 0.06, blue: 0.07, alpha: 1.0).cgColor)
+                    ctx.setFillColor(CGColor(srgbRed: 0.06, green: 0.06, blue: 0.07, alpha: 1.0))
                     ctx.fill(rect)
-                    ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.75).cgColor)
+                    ctx.setStrokeColor(CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.75))
                     ctx.setLineDash(phase: 0, lengths: [4, 4])
                     ctx.stroke(rect)
                     ctx.restoreGState()
@@ -318,7 +346,7 @@ public enum AnnotationRenderer {
                     ctx.restoreGState()
                 } else {
                     ctx.saveGState()
-                    ctx.setFillColor(NSColor.gray.withAlphaComponent(0.65).cgColor)
+                    ctx.setFillColor(CGColor(srgbRed: 0.5, green: 0.5, blue: 0.5, alpha: 0.65))
                     ctx.fill(rect)
                     ctx.restoreGState()
                 }
@@ -369,7 +397,7 @@ public enum AnnotationRenderer {
                     y: canvasRect.minY + $0.y * canvasRect.height
                 )
             }
-            let hiColor = color(fromHex: item.strokeHex, alpha: 0.36).cgColor
+            let hiColor = cgColor(fromHex: item.strokeHex, alpha: 0.36)
             drawSmoothStroke(in: ctx, points: pts, color: hiColor, lineWidth: max(12.0 * pixelScale, lw * 4.2))
 
         case .number:
@@ -378,52 +406,118 @@ public enum AnnotationRenderer {
             ctx.saveGState()
             ctx.setFillColor(strokeColor)
             ctx.fillEllipse(in: circleRect)
-            ctx.setStrokeColor(NSColor.white.cgColor)
+            ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
             ctx.setLineWidth(max(1.5, 1.8 * pixelScale))
             ctx.strokeEllipse(in: circleRect)
             ctx.restoreGState()
 
-            let label = "\(item.sequenceNumber)" as NSString
-            let numAttrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: radius * 1.15, weight: .bold),
-                .foregroundColor: item.strokeHex.uppercased() == "#FFFFFF" ? NSColor.black : NSColor.white
-            ]
-            let sz = label.size(withAttributes: numAttrs)
-            let drawPt = CGPoint(x: p1.x - sz.width / 2, y: p1.y - sz.height / 2)
-            drawNSString(label, at: drawPt, attributes: numAttrs, in: ctx)
+            let labelColor = item.strokeHex.uppercased() == "#FFFFFF"
+                ? CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
+                : CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
+            let font = resolveCTFont(family: "", size: radius * 1.15, bold: true)
+            drawCoreText(
+                "\(item.sequenceNumber)",
+                at: p1,
+                font: font,
+                color: labelColor,
+                underlined: false,
+                shadowScale: 0,
+                centered: true,
+                in: ctx
+            )
 
         case .text:
             let trimmed = item.text
             guard !trimmed.isEmpty else { return }
-            let attrs = textAttributes(for: item, pixelScale: pixelScale)
-            let nsText = trimmed as NSString
-            let drawPt = CGPoint(x: p1.x, y: p1.y)
-            drawNSString(nsText, at: drawPt, attributes: attrs, in: ctx)
+            let font = resolveCTFont(family: item.fontFamily, size: item.fontSize * pixelScale, bold: true)
+            drawCoreText(
+                trimmed,
+                at: p1,
+                font: font,
+                color: strokeColor,
+                underlined: item.isUnderlined,
+                shadowScale: pixelScale,
+                centered: false,
+                in: ctx
+            )
 
         case .emoji:
             let emojiStr = item.text
             guard !emojiStr.isEmpty else { return }
-            let font = NSFont.systemFont(ofSize: max(14, item.fontSize * pixelScale))
-            let attrs: [NSAttributedString.Key: Any] = [.font: font]
-            let nsEmoji = emojiStr as NSString
-            let sz = nsEmoji.size(withAttributes: attrs)
-            let drawPt = CGPoint(x: p1.x - sz.width / 2, y: p1.y - sz.height / 2)
-            drawNSString(nsEmoji, at: drawPt, attributes: attrs, in: ctx)
+            let font = resolveCTFont(family: "Apple Color Emoji", size: max(14, item.fontSize * pixelScale), bold: false)
+            drawCoreText(
+                emojiStr,
+                at: p1,
+                font: font,
+                color: CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1),
+                underlined: false,
+                shadowScale: 0,
+                centered: true,
+                in: ctx
+            )
         }
     }
 
-    private static func drawNSString(
-        _ text: NSString,
+    /// 100% thread-safe CoreText renderer (zero `NSGraphicsContext` / `NSString.draw` main-thread mutations).
+    private static func drawCoreText(
+        _ text: String,
         at point: CGPoint,
-        attributes: [NSAttributedString.Key: Any],
+        font: CTFont,
+        color: CGColor,
+        underlined: Bool,
+        shadowScale: CGFloat,
+        centered: Bool,
         in ctx: CGContext
     ) {
-        NSGraphicsContext.saveGraphicsState()
-        let prev = NSGraphicsContext.current
-        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
-        text.draw(at: point, withAttributes: attributes)
-        NSGraphicsContext.current = prev
-        NSGraphicsContext.restoreGraphicsState()
+        let lines = text.components(separatedBy: .newlines)
+        guard !lines.isEmpty else { return }
+
+        var attrs: [CFString: Any] = [
+            kCTFontAttributeName: font,
+            kCTForegroundColorAttributeName: color
+        ]
+        if underlined {
+            attrs[kCTUnderlineStyleAttributeName] = CTUnderlineStyle.single.rawValue
+            attrs[kCTUnderlineColorAttributeName] = color
+        }
+
+        ctx.saveGState()
+        ctx.textMatrix = .identity
+        if shadowScale > 0 {
+            ctx.setShadow(
+                offset: CGSize(width: 0, height: -1 * shadowScale),
+                blur: 2.0 * shadowScale,
+                color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.45)
+            )
+        }
+
+        var cursorY = point.y
+        for (idx, lineText) in lines.enumerated() {
+            let cfAttr = CFAttributedStringCreate(nil, lineText as CFString, attrs as CFDictionary)
+            guard let cfAttr else { continue }
+            let ctLine = CTLineCreateWithAttributedString(cfAttr)
+            var ascent: CGFloat = 0
+            var descent: CGFloat = 0
+            var leading: CGFloat = 0
+            let width = CGFloat(CTLineGetTypographicBounds(ctLine, &ascent, &descent, &leading))
+            let lineHeight = max(CTFontGetSize(font) * 1.15, ascent + descent + leading)
+
+            let xPos: CGFloat
+            let baselineY: CGFloat
+            if centered {
+                xPos = point.x - width * 0.5
+                baselineY = point.y - (ascent - descent) * 0.5 - CGFloat(idx) * lineHeight
+            } else {
+                xPos = point.x
+                baselineY = (idx == 0) ? (cursorY + descent) : (cursorY - lineHeight + descent)
+                cursorY = baselineY - descent
+            }
+
+            ctx.textPosition = CGPoint(x: xPos, y: baselineY)
+            CTLineDraw(ctLine, ctx)
+        }
+
+        ctx.restoreGState()
     }
 
     private static func drawSmoothStroke(
@@ -532,7 +626,11 @@ public enum AnnotationRenderer {
             var x = rect.minX
             while x < rect.maxX {
                 let isLight = (row + col) % 2 == 0
-                ctx.setFillColor(isLight ? NSColor(white: 0.72, alpha: 0.88).cgColor : NSColor(white: 0.42, alpha: 0.88).cgColor)
+                ctx.setFillColor(
+                    isLight
+                        ? CGColor(srgbRed: 0.72, green: 0.72, blue: 0.72, alpha: 0.88)
+                        : CGColor(srgbRed: 0.42, green: 0.42, blue: 0.42, alpha: 0.88)
+                )
                 ctx.fill(CGRect(x: x, y: y, width: step, height: step))
                 x += step
                 col += 1

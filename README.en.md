@@ -39,7 +39,7 @@
 ### 1. Finder Right-Click Manager (Click)
 - **Mutually Authenticated Zero-Disk-Read Kernel IPC**: Sandboxed `OclixFinderSync.appex` and `Oclix.app` mutually verify each other over the container Unix socket via XNU `LOCAL_PEERCRED` + `LOCAL_PEERTOKEN` + `csops_audittoken` (zero forbidden parent-bundle reads inside App Sandbox, 50–100x faster verification, `SO_NOSIGPIPE` hardened, cross-restart serialized replay protection, and automatic detection/cleanup of stale duplicate extension registrations).
 - **Open With External Apps**: Async scanning of 25+ popular terminals, IDEs, editors, and design tools (including `~/Applications` and JetBrains Toolbox) with full in-app editing of launch arguments, environment variables, and terminal target modes.
-- **New Folder & New File Templates**: Built-in **New Folder** plus `.txt`, `.md`, `.json`, standards-compliant OOXML `.docx` / `.xlsx` / `.pptx`, and custom user templates using exclusive atomic creation (`O_CREAT | O_EXCL`) and safe Finder-only auto-rename.
+- **New File Templates & Disk Access Support**: Built-in `.txt`, `.md`, `.json`, standards-compliant OOXML `.docx` / `.xlsx` / `.pptx`, and custom user templates using exclusive atomic creation (`O_CREAT | O_EXCL`) and safe Finder-only auto-rename, with macOS folder usage descriptions and one-click Full Disk Access diagnostics in Permissions.
 - **Custom Menu Ordering & Smart Copy Path**: Reorder both **top-level menu sections** and **items within every group** (Open With apps, Built-in actions, File templates, Quick folders, Custom shells). Copy File Path / Copy Folder Path writes directly to `NSPasteboard.general` on FinderSync's main thread (0ms latency) and is automatically hidden on empty folder background clicks; Direct Delete enforces explicit item selection and TOCTOU inode verification; direct **OCR / Visual Translate** on selected images.
 - **Flexible Layout & External Volume Safety**: Configure top-level vs. `Oclix` submenu per item, choose original/monochrome/no icon styles, and work seamlessly on external drives and iCloud Drive without altering sidebar drive icons.
 
@@ -47,7 +47,7 @@
 - **GPU-Layered Multi-Display Capture**: Concurrent multi-display `ScreenCaptureKit` snapshots with hardware-accelerated layer separation (smooth dragging on 5K displays), HiDPI-aware geometric intersection mapping across mixed-DPI monitors and full-screen Spaces, excluding Oclix's own windows, with an independent 8x pixel magnifier and `Space` full-screen selection.
 - **Irreversible Privacy Redaction & Pinned Screenshots**: Rectangle, vector arrow, 100% opaque solid privacy redaction blocks across all outputs (zero pixelated source pixels retained), undo, and aspect-ratio-safe floating pinned windows (scroll to zoom, `Option + scroll` or context menu for opacity, `ESC`/double-click to close, right-click to OCR/Translate/async Save).
 - **Apple Vision Image-Only Offline OCR**: Transitive row-clustered line sorting, text + multi-QR/barcode recognition, accurate clipboard image & Finder-copied image file OCR (never misreading Finder icon thumbnails), and drag-and-drop image recognition onto the menu bar icon.
-- **Smart CJK/PDF Paragraph Formatting**: Joins hard line breaks, repairs English word hyphens, cleans spurious CJ spaces while preserving Korean inter-word spaces, and supports custom vocabulary & preferred languages.
+- **Smart CJK & Paragraph Formatting**: Joins hard line breaks, repairs English word hyphens, cleans spurious CJ spaces while preserving Korean inter-word spaces, and supports custom vocabulary & preferred languages.
 - **Automation**: Built-in `oclix` CLI, `oclix://` URL schemes (sensitive actions such as `oclix://translate?text=...`, `clipboard-ocr`, and `selection-translate` are opt-in in General Settings), Raycast Script Commands (`Resources/Integrations/Raycast/`), and extensible `OCREngine` protocol.
 
 ### 3. Visual & Hover Translation, Multi-Engine Comparison & Proxy (Oculus · Translate)
@@ -72,7 +72,7 @@ Download from [GitHub Releases](https://github.com/6667084/Oclix/releases):
 
 Verify checksum:
 ```bash
-shasum -a 256 -c Oclix-1.4.0-arm64.dmg.sha256
+shasum -a 256 -c Oclix-1.4.1-arm64.dmg.sha256
 ```
 
 If opening an ad-hoc signed community release for the first time, clear the quarantine flag once:
@@ -98,8 +98,8 @@ git clone https://github.com/6667084/Oclix.git
 cd Oclix
 
 swift test
-bash scripts/build_app.sh --arch arm64 --version 1.4.0
-bash scripts/build_app.sh --arch universal --version 1.4.0
+bash scripts/build_app.sh --arch arm64 --version 1.4.1
+bash scripts/build_app.sh --arch universal --version 1.4.1
 ```
 
 ---

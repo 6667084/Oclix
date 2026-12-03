@@ -18,7 +18,12 @@ public final class OCREditorPanelController {
         language: AppLanguage,
         onTranslate: @escaping (String) -> Void
     ) {
-        panel?.orderOut(nil)
+        let retiring = panel
+        retiring?.orderOut(nil)
+        panel = nil
+        if let retiring {
+            DispatchQueue.main.async { _ = retiring }
+        }
 
         let width: CGFloat = 560
         let height: CGFloat = 390
@@ -35,6 +40,8 @@ public final class OCREditorPanelController {
         p.title = "Oclix OCR"
         p.level = .floating
         p.isFloatingPanel = true
+        p.isReleasedWhenClosed = false
+        p.hidesOnDeactivate = false
         p.minSize = NSSize(width: 480, height: 320)
         p.setFrameAutosaveName("OclixOCREditorPanel")
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
@@ -62,8 +69,12 @@ public final class OCREditorPanelController {
     }
 
     public func close() {
-        panel?.orderOut(nil)
+        let retiring = panel
+        retiring?.orderOut(nil)
         panel = nil
+        if let retiring {
+            DispatchQueue.main.async { _ = retiring }
+        }
     }
 }
 

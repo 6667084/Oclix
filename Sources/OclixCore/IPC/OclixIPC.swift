@@ -132,7 +132,6 @@ public final class OclixInstanceLock: @unchecked Sendable {
 public enum FinderActionCommand: String, Codable, Sendable {
     case openWithApp
     case createNewFile
-    case createNewFolder
     case copyPath
     case copyFileName
     case directDelete

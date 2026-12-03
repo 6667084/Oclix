@@ -51,13 +51,6 @@ public final class FinderActionExecutor {
             createNewFile(template: template, in: dir, language: settings.language)
             return (true, nil)
 
-        case .createNewFolder:
-            guard isBuiltInEnabled(.newFolder, in: settings), let dir = directoryURL else {
-                return (false, "New folder action disabled or directory missing")
-            }
-            createNewFolder(in: dir, language: settings.language)
-            return (true, nil)
-
         case .copyPath:
             guard isBuiltInEnabled(.copyPath, in: settings), request.isFromItemSelection, !urls.isEmpty else {
                 return (false, "Action disabled or no items selected")
@@ -180,7 +173,7 @@ public final class FinderActionExecutor {
 
         if shouldOpenParent {
             if let first = targets.first {
-                resolvedTargets = [isDirectory(first) ? first : first.deletingLastPathComponent()]
+                resolvedTargets = [isRegularDirectory(first) ? first : first.deletingLastPathComponent()]
             } else if let dir = directory {
                 resolvedTargets = [dir]
             }
@@ -203,10 +196,20 @@ public final class FinderActionExecutor {
         }
         config.activates = true
 
-        NSWorkspace.shared.open(resolvedTargets, withApplicationAt: appURL, configuration: config) { [weak self] _, error in
-            if let error {
-                Task { @MainActor [weak self] in
-                    self?.onToastMessage?(L10n.tr("rc.app_open_failed", language: language, app.name, error.localizedDescription), true)
+        if resolvedTargets.isEmpty {
+            NSWorkspace.shared.openApplication(at: appURL, configuration: config) { [weak self] _, error in
+                if let error {
+                    Task { @MainActor [weak self] in
+                        self?.onToastMessage?(L10n.tr("rc.app_open_failed", language: language, app.name, error.localizedDescription), true)
+                    }
+                }
+            }
+        } else {
+            NSWorkspace.shared.open(resolvedTargets, withApplicationAt: appURL, configuration: config) { [weak self] _, error in
+                if let error {
+                    Task { @MainActor [weak self] in
+                        self?.onToastMessage?(L10n.tr("rc.app_open_failed", language: language, app.name, error.localizedDescription), true)
+                    }
                 }
             }
         }
@@ -274,7 +277,12 @@ public final class FinderActionExecutor {
                 } else if errno == EEXIST {
                     continue
                 } else {
-                    onToastMessage?(L10n.tr("common.save_failed", language: language, String(cString: strerror(errno))), true)
+                    let errCode = errno
+                    if errCode == EPERM || errCode == EACCES {
+                        onToastMessage?(L10n.tr("rc.disk_permission_denied", language: language), true)
+                    } else {
+                        onToastMessage?(L10n.tr("common.save_failed", language: language, String(cString: strerror(errCode))), true)
+                    }
                     return
                 }
 
@@ -285,6 +293,9 @@ public final class FinderActionExecutor {
                     break
                 } catch let nsErr as NSError where nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSFileWriteFileExistsError {
                     continue
+                } catch let nsErr as NSError where Self.isPermissionDeniedError(nsErr) {
+                    onToastMessage?(L10n.tr("rc.disk_permission_denied", language: language), true)
+                    return
                 } catch {
                     onToastMessage?(L10n.tr("common.save_failed", language: language, error.localizedDescription), true)
                     return
@@ -302,40 +313,6 @@ public final class FinderActionExecutor {
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(300))
                 // Verify Finder is actually frontmost before posting Return keystroke
-                guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder" else {
-                    return
-                }
-                self.triggerFinderRenameKeystroke()
-            }
-        }
-    }
-
-    private func createNewFolder(in directory: URL, language: AppLanguage) {
-        let baseName = L10n.tr("rc.new_folder.default_name", language: language)
-        var createdURL: URL?
-
-        for attempt in 1...500 {
-            let folderName = attempt == 1 ? baseName : "\(baseName) \(attempt)"
-            let candidate = directory.appendingPathComponent(folderName, isDirectory: true)
-            if Darwin.mkdir(candidate.path, 0o755) == 0 {
-                createdURL = candidate
-                break
-            } else if errno == EEXIST {
-                continue
-            } else {
-                onToastMessage?(L10n.tr("common.save_failed", language: language, String(cString: strerror(errno))), true)
-                return
-            }
-        }
-
-        guard let finalURL = createdURL else {
-            onToastMessage?(L10n.tr("common.save_failed", language: language, "Too many identically named folders (>500)"), true)
-            return
-        }
-        NSWorkspace.shared.activateFileViewerSelecting([finalURL])
-        if AXIsProcessTrusted() {
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(300))
                 guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder" else {
                     return
                 }
@@ -661,6 +638,7 @@ public final class FinderActionExecutor {
 
     private func toggleHidden(_ urls: [URL], language: AppLanguage) {
         var failures: [String] = []
+        var sawPermissionDenied = false
         for var url in urls {
             do {
                 let values = try url.resourceValues(forKeys: [.isHiddenKey])
@@ -668,12 +646,19 @@ public final class FinderActionExecutor {
                 var newValues = URLResourceValues()
                 newValues.isHidden = !currentlyHidden
                 try url.setResourceValues(newValues)
-            } catch {
+            } catch let nsErr as NSError {
+                if Self.isPermissionDeniedError(nsErr) {
+                    sawPermissionDenied = true
+                }
                 failures.append(url.lastPathComponent)
             }
         }
         if !failures.isEmpty {
-            onToastMessage?(L10n.tr("common.save_failed", language: language, failures.joined(separator: ", ")), true)
+            if sawPermissionDenied {
+                onToastMessage?(L10n.tr("rc.disk_permission_denied", language: language), true)
+            } else {
+                onToastMessage?(L10n.tr("common.save_failed", language: language, failures.joined(separator: ", ")), true)
+            }
         }
     }
 
@@ -758,5 +743,27 @@ public final class FinderActionExecutor {
 
     private func isDirectory(_ url: URL) -> Bool {
         (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+    }
+
+    private func isRegularDirectory(_ url: URL) -> Bool {
+        if let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey]) {
+            return (values.isDirectory == true) && (values.isPackage != true)
+        }
+        return isDirectory(url) && !NSWorkspace.shared.isFilePackage(atPath: url.path)
+    }
+
+    private static func isPermissionDeniedError(_ error: NSError) -> Bool {
+        if error.domain == NSCocoaErrorDomain,
+           error.code == NSFileWriteNoPermissionError || error.code == NSFileReadNoPermissionError {
+            return true
+        }
+        if error.domain == NSPOSIXErrorDomain,
+           error.code == Int(EPERM) || error.code == Int(EACCES) {
+            return true
+        }
+        if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return isPermissionDeniedError(underlying)
+        }
+        return false
     }
 }

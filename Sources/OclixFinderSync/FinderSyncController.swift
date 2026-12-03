@@ -20,6 +20,12 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
     private var snapshotFetchInFlight = false
     private var iconCache: [String: NSImage] = [:]
     private let maxIconCacheEntries = 64
+    // FinderSync XPC strips `NSMenuItem.representedObject` when bridging menus to Finder.app,
+    // while preserving integer `NSMenuItem.tag`. Map monotonic non-zero tags to frozen action payloads.
+    private var nextActionTag: Int = 1
+    private var actionPayloadsByTag: [Int: MenuActionPayload] = [:]
+    private var actionTagOrder: [Int] = []
+    private let maxActionPayloads = 512
     private var workspaceObservers: [NSObjectProtocol] = []
     private var dncObservers: [NSObjectProtocol] = []
 
@@ -246,8 +252,29 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
         // NEVER falling back to the containing directory when right-clicking empty folder space.
         let explicitItems: [URL] = isItemMenu ? selectedURLs : []
         let hasExplicitItems = !explicitItems.isEmpty
-        let containerTargets: [URL] = !selectedURLs.isEmpty ? selectedURLs : (targetedURL.map { [$0] } ?? [])
-        let directoryPath = targetedURL?.path
+        let containerTargets: [URL]
+        if isItemMenu && !explicitItems.isEmpty {
+            containerTargets = explicitItems
+        } else if let targeted = targetedURL {
+            containerTargets = [targeted]
+        } else {
+            containerTargets = selectedURLs
+        }
+
+        // Resolve working directory reliably even when Finder reports nil `targetedURL` (e.g. Desktop/expanded subfolders).
+        let directoryURL: URL?
+        if isItemMenu {
+            if let targeted = targetedURL {
+                directoryURL = targeted
+            } else if let first = explicitItems.first {
+                directoryURL = first.deletingLastPathComponent()
+            } else {
+                directoryURL = nil
+            }
+        } else {
+            directoryURL = targetedURL ?? selectedURLs.first.map { Self.isRegularDirectory($0) ? $0 : $0.deletingLastPathComponent() }
+        }
+        let directoryPath = directoryURL?.path
 
         // Classify selected items: pure folders vs pure files vs mixed (packages like .app count as files)
         let folderCount = explicitItems.filter { Self.isRegularDirectory($0) }.count
@@ -350,19 +377,6 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
                 for cfg in snap.builtInActions where cfg.isEnabled {
                     if cfg.kind == .ocrImage || cfg.kind == .translateImage { continue }
                     switch cfg.kind {
-                    case .newFolder:
-                        if directoryPath != nil {
-                            addItem(makeActionItem(
-                                title: L10n.tr("rc.action.new_folder", language: lang),
-                                symbol: cfg.kind.symbolName,
-                                command: .createNewFolder,
-                                targetPaths: [],
-                                directoryPath: directoryPath,
-                                isFromItemSelection: false,
-                                iconStyle: snap.iconStyle
-                            ), placement: cfg.placement)
-                        }
-
                     case .copyPath:
                         // Only shown when right-clicking actual file(s) or folder(s); NEVER shown on empty container space!
                         if hasExplicitItems {
@@ -501,6 +515,32 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
 
     // MARK: - Action Dispatch (Authenticated Socket with Cold-Start Launch & Retry)
 
+    private func registerActionPayload(_ payload: MenuActionPayload) -> Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let tag = nextActionTag
+        nextActionTag = (nextActionTag >= 1_000_000) ? 1 : (nextActionTag + 1)
+        actionPayloadsByTag[tag] = payload
+        actionTagOrder.append(tag)
+        while actionTagOrder.count > maxActionPayloads {
+            let evicted = actionTagOrder.removeFirst()
+            actionPayloadsByTag.removeValue(forKey: evicted)
+        }
+        return tag
+    }
+
+    private func resolveActionPayload(for sender: NSMenuItem) -> MenuActionPayload? {
+        if sender.tag > 0 {
+            stateLock.lock()
+            let found = actionPayloadsByTag[sender.tag]
+            stateLock.unlock()
+            if let found {
+                return found
+            }
+        }
+        return sender.representedObject as? MenuActionPayload
+    }
+
     private func makeActionItem(
         title: String,
         symbol: String,
@@ -514,13 +554,15 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
     ) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: #selector(handleMenuAction(_:)), keyEquivalent: "")
         item.target = self
-        item.representedObject = MenuActionPayload(
+        let payload = MenuActionPayload(
             command: command,
             itemId: itemId,
             targetPaths: targetPaths,
             directoryPath: directoryPath,
             isFromItemSelection: isFromItemSelection
         )
+        item.tag = registerActionPayload(payload)
+        item.representedObject = payload
         applyIcon(to: item, symbol: symbol, appPath: appIconPath, style: iconStyle)
         return item
     }
@@ -571,7 +613,10 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
     }
 
     @objc private func handleMenuAction(_ sender: NSMenuItem) {
-        guard let payload = sender.representedObject as? MenuActionPayload else { return }
+        guard let payload = resolveActionPayload(for: sender) else {
+            Self.logger.error("Failed to resolve Finder menu payload (tag=\(sender.tag), title=\(sender.title, privacy: .public))")
+            return
+        }
 
         // For copy-path / copy-filename, write directly to the general pasteboard synchronously on the main thread
         // inside FinderSync so ⌘V works IMMEDIATELY (0ms) even if the host app is asleep, cold-starting, or IPC is busy.
