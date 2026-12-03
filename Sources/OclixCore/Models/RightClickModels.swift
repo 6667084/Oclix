@@ -31,6 +31,160 @@ public enum AppCategory: String, Codable, CaseIterable, Sendable {
     case custom
 }
 
+public enum ExternalAppContextMode: String, Codable, CaseIterable, Sendable, Identifiable {
+    case automatic
+    case filesAndFolders
+    case filesOnly
+    case foldersOnly
+
+    public var id: String { rawValue }
+}
+
+public enum AppContextCapabilityDetector {
+    private static let knownFolderCapableBundleIDs: Set<String> = [
+        "com.apple.Terminal",
+        "com.googlecode.iterm2",
+        "dev.warp.Warp-Stable",
+        "com.mitchellh.ghostty",
+        "com.github.wez.wezterm",
+        "org.alacritty",
+        "com.microsoft.VSCode",
+        "com.microsoft.VSCodeInsiders",
+        "com.todesktop.230313mzl4w4u92", // Cursor
+        "com.exafunction.windsurf",
+        "com.trae.app",
+        "cn.trae.app",
+        "dev.zed.Zed",
+        "dev.zcode.app",
+        "com.google.antigravity",
+        "com.apple.dt.Xcode",
+        "com.jetbrains.intellij",
+        "com.jetbrains.intellij.ce",
+        "com.jetbrains.pycharm",
+        "com.jetbrains.pycharm.ce",
+        "com.jetbrains.WebStorm",
+        "com.jetbrains.goland",
+        "com.jetbrains.CLion",
+        "com.jetbrains.rider",
+        "com.jetbrains.PhpStorm",
+        "com.jetbrains.rubymine",
+        "com.jetbrains.datagrip",
+        "com.google.android.studio",
+        "abnerworks.Typora",
+        "md.obsidian",
+        "com.sublimetext.4",
+        "com.sublimetext.3",
+        "com.coteditor.CotEditor",
+        "com.panic.Nova",
+        "com.barebones.bbedit",
+        "com.DanPristupov.Fork",
+        "com.fournova.Tower3",
+        "com.github.GitHubClient",
+        "com.torusknot.SourceTreeNotMAS",
+        "com.panic.Transmit",
+        "com.apple.finder"
+    ]
+
+    private static let knownFileOnlyBundleIDPrefixes: [String] = [
+        "com.adobe.Photoshop",
+        "com.adobe.illustrator",
+        "com.adobe.InDesign",
+        "com.adobe.PremierePro",
+        "com.adobe.AfterEffects",
+        "com.adobe.Lightroom",
+        "com.adobe.Acrobat",
+        "com.adobe.Reader",
+        "com.figma.Desktop",
+        "com.bohemiancoding.sketch3",
+        "com.seriflabs.affinity",
+        "com.pixelmatorteam.",
+        "com.apple.Preview",
+        "com.apple.TextEdit",
+        "com.apple.iWork.",
+        "com.microsoft.Word",
+        "com.microsoft.Excel",
+        "com.microsoft.Powerpoint",
+        "com.kingsoft.wpsoffice",
+        "asc.onlyoffice.",
+        "com.colliderli.iina",
+        "org.videolan.vlc",
+        "com.apple.QuickTimePlayerX",
+        "com.apple.Safari",
+        "com.google.Chrome",
+        "company.thebrowser.Browser",
+        "com.microsoft.edgemac",
+        "org.mozilla.firefox",
+        "com.brave.Browser"
+    ]
+
+    /// Infers whether an external app can meaningfully open a folder / empty directory background.
+    /// Uses preset metadata + curated bundle ID rules + `Contents/Info.plist` `CFBundleDocumentTypes` inspection.
+    public static func supportsFolderContext(for app: ExternalAppItem) -> Bool {
+        if app.isTerminal || app.category == .terminal || app.category == .ide || app.category == .notes {
+            return true
+        }
+        if app.category == .design {
+            return false
+        }
+
+        let bid = app.bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !bid.isEmpty {
+            if knownFolderCapableBundleIDs.contains(bid) {
+                return true
+            }
+            if knownFileOnlyBundleIDPrefixes.contains(where: { bid.hasPrefix($0) }) {
+                return false
+            }
+        }
+
+        let lowerName = app.name.lowercased()
+        if lowerName.contains("photoshop") || lowerName.contains("figma") || lowerName.contains("sketch")
+            || lowerName.contains("preview") || lowerName.contains("textedit") || lowerName.contains("illustrator") {
+            return false
+        }
+
+        return infoPlistDeclaresFolderSupport(appPath: app.appPath)
+    }
+
+    public static func resolvedVisibility(for app: ExternalAppItem) -> (showsInFile: Bool, showsInFolder: Bool) {
+        switch app.contextMode {
+        case .filesAndFolders:
+            return (true, true)
+        case .filesOnly:
+            return (true, false)
+        case .foldersOnly:
+            return (false, true)
+        case .automatic:
+            return (true, supportsFolderContext(for: app))
+        }
+    }
+
+    public static func infoPlistDeclaresFolderSupport(appPath: String) -> Bool {
+        let plistURL = URL(fileURLWithPath: appPath).appendingPathComponent("Contents/Info.plist")
+        guard let data = try? Data(contentsOf: plistURL),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let docTypes = plist["CFBundleDocumentTypes"] as? [[String: Any]] else {
+            return false
+        }
+        for dt in docTypes {
+            if let role = (dt["CFBundleTypeRole"] as? String)?.lowercased(), role == "none" {
+                continue
+            }
+            if let utis = dt["LSItemContentTypes"] as? [String] {
+                if utis.contains("public.folder") || utis.contains("public.directory") {
+                    return true
+                }
+            }
+            if let osTypes = dt["CFBundleTypeOSTypes"] as? [String] {
+                if osTypes.contains("fold") {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+}
+
 public struct ExternalAppItem: Codable, Identifiable, Equatable, Sendable {
     public var id: String
     public var name: String
@@ -42,6 +196,7 @@ public struct ExternalAppItem: Codable, Identifiable, Equatable, Sendable {
     public var category: AppCategory
     public var isTerminal: Bool
     public var terminalOpenMode: TerminalOpenMode
+    public var contextMode: ExternalAppContextMode
     public var placement: MenuPlacement
     public var isEnabled: Bool
     public var symbolName: String
@@ -57,6 +212,7 @@ public struct ExternalAppItem: Codable, Identifiable, Equatable, Sendable {
         category: AppCategory = .custom,
         isTerminal: Bool = false,
         terminalOpenMode: TerminalOpenMode = .automatic,
+        contextMode: ExternalAppContextMode = .automatic,
         placement: MenuPlacement = .topLevel,
         isEnabled: Bool = true,
         symbolName: String = "app.dashed"
@@ -71,6 +227,7 @@ public struct ExternalAppItem: Codable, Identifiable, Equatable, Sendable {
         self.category = category
         self.isTerminal = isTerminal
         self.terminalOpenMode = terminalOpenMode
+        self.contextMode = contextMode
         self.placement = placement
         self.isEnabled = isEnabled
         self.symbolName = symbolName
@@ -78,7 +235,7 @@ public struct ExternalAppItem: Codable, Identifiable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case id, name, bundleIdentifier, appPath, arguments, argumentsList
-        case environmentVariables, category, isTerminal, terminalOpenMode
+        case environmentVariables, category, isTerminal, terminalOpenMode, contextMode
         case placement, isEnabled, symbolName
     }
 
@@ -94,6 +251,7 @@ public struct ExternalAppItem: Codable, Identifiable, Equatable, Sendable {
         category = try c.decodeIfPresent(AppCategory.self, forKey: .category) ?? .custom
         isTerminal = try c.decodeIfPresent(Bool.self, forKey: .isTerminal) ?? false
         terminalOpenMode = try c.decodeIfPresent(TerminalOpenMode.self, forKey: .terminalOpenMode) ?? .automatic
+        contextMode = try c.decodeIfPresent(ExternalAppContextMode.self, forKey: .contextMode) ?? .automatic
         placement = try c.decodeIfPresent(MenuPlacement.self, forKey: .placement) ?? .topLevel
         isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
         symbolName = try c.decodeIfPresent(String.self, forKey: .symbolName) ?? "app.dashed"
@@ -408,13 +566,40 @@ public struct FinderMenuAppDescriptor: Codable, Equatable, Sendable, Identifiabl
     public var appPath: String
     public var symbolName: String
     public var placement: MenuPlacement
+    public var showsInFileContext: Bool
+    public var showsInFolderContext: Bool
 
-    public init(id: String, name: String, appPath: String, symbolName: String, placement: MenuPlacement) {
+    public init(
+        id: String,
+        name: String,
+        appPath: String,
+        symbolName: String,
+        placement: MenuPlacement,
+        showsInFileContext: Bool = true,
+        showsInFolderContext: Bool = true
+    ) {
         self.id = id
         self.name = name
         self.appPath = appPath
         self.symbolName = symbolName
         self.placement = placement
+        self.showsInFileContext = showsInFileContext
+        self.showsInFolderContext = showsInFolderContext
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, appPath, symbolName, placement, showsInFileContext, showsInFolderContext
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        appPath = try c.decode(String.self, forKey: .appPath)
+        symbolName = try c.decode(String.self, forKey: .symbolName)
+        placement = try c.decode(MenuPlacement.self, forKey: .placement)
+        showsInFileContext = try c.decodeIfPresent(Bool.self, forKey: .showsInFileContext) ?? true
+        showsInFolderContext = try c.decodeIfPresent(Bool.self, forKey: .showsInFolderContext) ?? true
     }
 }
 

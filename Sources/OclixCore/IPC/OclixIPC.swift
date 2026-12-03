@@ -108,7 +108,7 @@ public final class OclixInstanceLock: @unchecked Sendable {
         let parent = URL(fileURLWithPath: lockPath).deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
 
-        let opened = Darwin.open(lockPath, O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK, 0o600)
+        let opened = Darwin.open(lockPath, O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK | O_CLOEXEC, 0o600)
         guard opened >= 0 else { return false }
 
         _ = Darwin.ftruncate(opened, 0)
@@ -875,6 +875,9 @@ public final class OclixIPCServer: @unchecked Sendable {
             return .bindFailed("socket() failed: \(String(cString: strerror(errno)))")
         }
 
+        // Prevent child processes (e.g. ProcessRunner / shell actions) from inheriting the IPC socket FD.
+        _ = Darwin.fcntl(fd, F_SETFD, FD_CLOEXEC)
+
         // CRITICAL: Set SO_NOSIGPIPE on the listening socket so every accepted client FD inherits it
         // immediately from the kernel — even if a peer disconnects before accept()/setsockopt() runs!
         var noSigPipe: Int32 = 1
@@ -984,6 +987,8 @@ public final class OclixIPCServer: @unchecked Sendable {
                 onServerStoppedUnexpectedly?(reason)
                 return
             }
+
+            _ = Darwin.fcntl(clientFD, F_SETFD, FD_CLOEXEC)
 
             // Ensure accepted client socket is blocking with explicit send/recv timeouts
             let cFlags = Darwin.fcntl(clientFD, F_GETFL, 0)
@@ -1397,6 +1402,7 @@ public final class OclixIPCClient: Sendable {
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
         defer { Darwin.close(fd) }
+        _ = Darwin.fcntl(fd, F_SETFD, FD_CLOEXEC)
 
         let deadline = CFAbsoluteTimeGetCurrent() + Double(max(50, timeoutMilliseconds)) / 1000.0
         IPCFraming.applyTimeouts(fd: fd, milliseconds: timeoutMilliseconds)

@@ -23,6 +23,8 @@ public struct TranslationSettingsView: View {
     @State private var proxyTestNotice: String? = nil
     @State private var proxyTestIsError: Bool = false
     @State private var keyLoadDebounceTask: Task<Void, Never>? = nil
+    @State private var openAIKeyLoadTask: Task<Void, Never>? = nil
+    @State private var deepLKeyLoadTask: Task<Void, Never>? = nil
     @State private var closeHandlerToken: UUID? = nil
     @State private var isSyncingDrafts = false
     @State private var openAIKeyDirty = false
@@ -235,6 +237,8 @@ public struct TranslationSettingsView: View {
         }
         .onDisappear {
             keyLoadDebounceTask?.cancel()
+            openAIKeyLoadTask?.cancel()
+            deepLKeyLoadTask?.cancel()
             proxyTestTask?.cancel()
             router.unregisterCloseHandler(closeHandlerToken)
             closeHandlerToken = nil
@@ -680,48 +684,67 @@ public struct TranslationSettingsView: View {
     }
 
     private func reloadOpenAIKeyFromKeychain(forEndpoint endpoint: String) {
-        let wasSyncing = isSyncingDrafts
-        isSyncingDrafts = true
-        defer { isSyncingDrafts = wasSyncing }
-        lastLoadedOpenAIOrigin = KeychainSecretStore.validatedOrigin(forEndpoint: endpoint)
+        openAIKeyLoadTask?.cancel()
+        let origin = KeychainSecretStore.validatedOrigin(forEndpoint: endpoint)
+        lastLoadedOpenAIOrigin = origin
         guard let acct = KeychainSecretStore.openAIAccount(forEndpoint: endpoint) else {
+            let wasSyncing = isSyncingDrafts
+            isSyncingDrafts = true
             lastLoadedOpenAIKeyValue = ""
             openAIKeyDraft = ""
             openAIKeyLoadError = nil
             openAIKeyDirty = false
+            isSyncingDrafts = wasSyncing
             return
         }
-        switch KeychainSecretStore.loadSecretStatus(account: acct) {
-        case .found(let secret):
-            lastLoadedOpenAIKeyValue = secret
-            openAIKeyDraft = secret
-            openAIKeyLoadError = nil
-            openAIKeyDirty = false
-        case .notFound:
-            lastLoadedOpenAIKeyValue = ""
-            openAIKeyDraft = ""
-            openAIKeyLoadError = nil
-            openAIKeyDirty = false
-        case .error(let status):
-            lastLoadedOpenAIKeyValue = ""
-            openAIKeyDraft = ""
-            openAIKeyLoadError = status
-            openAIKeyDirty = false
+        // Load Keychain off main thread so clicking the Translation tab never stalls UI on securityd XPC.
+        openAIKeyLoadTask = Task { @MainActor in
+            let status = await Task.detached(priority: .userInitiated) {
+                KeychainSecretStore.loadSecretStatus(account: acct)
+            }.value
+            guard !Task.isCancelled, lastLoadedOpenAIOrigin == origin else { return }
+            let wasSyncing = isSyncingDrafts
+            isSyncingDrafts = true
+            defer { isSyncingDrafts = wasSyncing }
+            switch status {
+            case .found(let secret):
+                lastLoadedOpenAIKeyValue = secret
+                openAIKeyDraft = secret
+                openAIKeyLoadError = nil
+                openAIKeyDirty = false
+            case .notFound:
+                lastLoadedOpenAIKeyValue = ""
+                openAIKeyDraft = ""
+                openAIKeyLoadError = nil
+                openAIKeyDirty = false
+            case .error(let errStatus):
+                lastLoadedOpenAIKeyValue = ""
+                openAIKeyDraft = ""
+                openAIKeyLoadError = errStatus
+                openAIKeyDirty = false
+            }
         }
     }
 
     private func reloadDeepLKeyFromKeychain(useFreeAPI: Bool) {
+        deepLKeyLoadTask?.cancel()
         let acct = KeychainSecretStore.deepLAccount(useFreeAPI: useFreeAPI)
-        switch KeychainSecretStore.loadSecretStatus(account: acct) {
-        case .found(let secret):
-            deepLKeyDraft = secret
-            deepLKeyLoadError = nil
-        case .notFound:
-            deepLKeyDraft = ""
-            deepLKeyLoadError = nil
-        case .error(let status):
-            deepLKeyDraft = ""
-            deepLKeyLoadError = status
+        deepLKeyLoadTask = Task { @MainActor in
+            let status = await Task.detached(priority: .userInitiated) {
+                KeychainSecretStore.loadSecretStatus(account: acct)
+            }.value
+            guard !Task.isCancelled else { return }
+            switch status {
+            case .found(let secret):
+                deepLKeyDraft = secret
+                deepLKeyLoadError = nil
+            case .notFound:
+                deepLKeyDraft = ""
+                deepLKeyLoadError = nil
+            case .error(let errStatus):
+                deepLKeyDraft = ""
+                deepLKeyLoadError = errStatus
+            }
         }
     }
 

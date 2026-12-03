@@ -126,7 +126,11 @@ public struct BackupAndUpdateView: View {
                     mirrorPrefixDraft = coordinator.settings.updateMirrorPrefix
                 }
                 .onDisappear {
-                    commitMirrorPrefix()
+                    let draft = mirrorPrefixDraft
+                    let coord = coordinator
+                    Task { @MainActor in
+                        Self.commitMirrorPrefixValue(draft, coordinator: coord)
+                    }
                 }
             }
 
@@ -359,20 +363,30 @@ public struct BackupAndUpdateView: View {
     }
 
     private func commitMirrorPrefix() {
-        let trimmed = mirrorPrefixDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = Self.commitMirrorPrefixValue(mirrorPrefixDraft, coordinator: coordinator)
+        if let normalized {
+            mirrorPrefixDraft = normalized
+        } else {
+            mirrorPrefixDraft = coordinator.settings.updateMirrorPrefix
+        }
+    }
+
+    @MainActor
+    @discardableResult
+    private static func commitMirrorPrefixValue(_ rawDraft: String, coordinator: AppCoordinator) -> String? {
+        let trimmed = rawDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalized: String
         if trimmed.isEmpty {
             normalized = ""
         } else if let valid = UpdateTrustPolicy.normalizedMirrorPrefix(trimmed) {
             normalized = valid
         } else {
-            mirrorPrefixDraft = coordinator.settings.updateMirrorPrefix
-            return
+            return nil
         }
-        mirrorPrefixDraft = normalized
         if coordinator.settings.updateMirrorPrefix != normalized {
             coordinator.updateSettings { $0.updateMirrorPrefix = normalized }
         }
+        return normalized
     }
 
     private func formatMB(_ bytes: Int64) -> String {

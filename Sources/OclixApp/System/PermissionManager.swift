@@ -4,6 +4,7 @@ import Darwin
 import FinderSync
 import Foundation
 import OclixCore
+import Security
 
 public enum FinderExtensionStatus: Sendable, Equatable {
     case enabled(path: String)
@@ -29,6 +30,7 @@ public struct SystemEnvironmentSnapshot: Sendable, Equatable {
     public var socketPathBytes: Int
     public var socketPathValid: Bool
     public var registeredExtensionPaths: [String]
+    public var hasStableCodeIdentity: Bool
 
     public init(
         macOSVersionString: String = ProcessInfo.processInfo.operatingSystemVersionString,
@@ -40,7 +42,8 @@ public struct SystemEnvironmentSnapshot: Sendable, Equatable {
         socketPath: String = OclixIPC.defaultSocketPath(),
         socketPathBytes: Int = 0,
         socketPathValid: Bool = true,
-        registeredExtensionPaths: [String] = []
+        registeredExtensionPaths: [String] = [],
+        hasStableCodeIdentity: Bool = false
     ) {
         self.macOSVersionString = macOSVersionString
         self.architectureDisplay = architectureDisplay
@@ -52,6 +55,7 @@ public struct SystemEnvironmentSnapshot: Sendable, Equatable {
         self.socketPathBytes = socketPathBytes
         self.socketPathValid = socketPathValid
         self.registeredExtensionPaths = registeredExtensionPaths
+        self.hasStableCodeIdentity = hasStableCodeIdentity
     }
 }
 
@@ -118,11 +122,12 @@ public final class PermissionManager: ObservableObject {
     private var lastCheckedPair: (String, String) = ("en", "zh-Hans")
 
     private init() {
-        environment = Self.collectLocalEnvironment(registeredExtensionPaths: [])
+        environment = Self.collectLocalEnvironment(registeredExtensionPaths: [], hasStableCodeIdentity: false)
         launchAtLoginState = LaunchAtLoginManager.status
     }
 
-    /// Single-flight coalesced refresh with parallel Finder extension + Translation pack probes.
+    /// Single-flight coalesced refresh with parallel Finder extension, FDA, signing identity & Translation pack probes.
+    /// Avoids redundant `@Published` mutations when values did not change so tab transitions stay stutter-free.
     public func refreshAll(
         force: Bool = false,
         translationSource: String = "en",
@@ -138,17 +143,21 @@ public final class PermissionManager: ObservableObject {
         }
 
         let pairChanged = (lastCheckedPair.0 != translationSource || lastCheckedPair.1 != translationTarget)
-        if !force && !pairChanged && snapshot.hasCompletedInitialCheck && Date().timeIntervalSince(lastRefreshCompletedAt) < 1.2 {
-            // Still update ultra-fast synchronous flags (TCC + LaunchAtLogin)
+        if !force && !pairChanged && snapshot.hasCompletedInitialCheck && Date().timeIntervalSince(lastRefreshCompletedAt) < 5.0 {
+            // Still update ultra-fast synchronous TCC flags without triggering unnecessary view redraws
             syncFastLocalFlags()
             return
         }
 
-        isRefreshing = true
+        if !isRefreshing {
+            isRefreshing = true
+        }
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                self.isRefreshing = false
+                if self.isRefreshing {
+                    self.isRefreshing = false
+                }
                 self.inFlightRefreshTask = nil
                 self.lastRefreshCompletedAt = Date()
             }
@@ -156,11 +165,6 @@ public final class PermissionManager: ObservableObject {
             let prevAX = self.snapshot.accessibilityGranted
             let screen = CGPreflightScreenCaptureAccess()
             let ax = AXIsProcessTrusted()
-            self.launchAtLoginState = LaunchAtLoginManager.status
-
-            // Update fast synchronous flags immediately so UI does not stall waiting on XPC/pluginkit
-            self.snapshot.screenRecordingGranted = screen
-            self.snapshot.accessibilityGranted = ax
 
             let expectedAppexPath = Bundle.main.builtInPlugInsURL?
                 .appendingPathComponent("OclixFinderSync.appex")
@@ -168,16 +172,33 @@ public final class PermissionManager: ObservableObject {
 
             async let finderProbe = Self.probeFinderExtensionOffMain(expectedAppexPath: expectedAppexPath)
             async let fdaProbe = Self.probeFullDiskAccessOffMain()
+            async let identityProbe = Self.probeStableCodeIdentityOffMain()
+            async let loginProbe = Task.detached(priority: .utility) { LaunchAtLoginManager.status }.value
             async let langPack = AppleTranslationBridge.shared.checkAvailability(
                 sourceCode: translationSource,
                 targetCode: translationTarget
             )
 
-            let (extResult, fdaGranted, packStatus) = await (finderProbe, fdaProbe, langPack)
+            let (extResult, fdaGranted, stableIdentity, loginState, packStatus) = await (
+                finderProbe,
+                fdaProbe,
+                identityProbe,
+                loginProbe,
+                langPack
+            )
 
             self.lastCheckedPair = (translationSource, translationTarget)
-            self.environment = Self.collectLocalEnvironment(registeredExtensionPaths: extResult.allPaths)
-            self.snapshot = PermissionSnapshot(
+            if self.launchAtLoginState != loginState {
+                self.launchAtLoginState = loginState
+            }
+            let nextEnv = Self.collectLocalEnvironment(
+                registeredExtensionPaths: extResult.allPaths,
+                hasStableCodeIdentity: stableIdentity
+            )
+            if self.environment != nextEnv {
+                self.environment = nextEnv
+            }
+            let nextSnapshot = PermissionSnapshot(
                 screenRecordingGranted: screen,
                 accessibilityGranted: ax,
                 fullDiskAccessGranted: fdaGranted,
@@ -187,8 +208,11 @@ public final class PermissionManager: ObservableObject {
                 checkedLanguagePair: (translationSource, translationTarget),
                 hasCompletedInitialCheck: true
             )
+            if self.snapshot != nextSnapshot {
+                self.snapshot = nextSnapshot
+            }
 
-            if extResult.status.isReady {
+            if extResult.status.isReady && self.lastFinderExtensionError != nil {
                 self.lastFinderExtensionError = nil
             }
             if !prevAX && ax {
@@ -203,12 +227,11 @@ public final class PermissionManager: ObservableObject {
         let prevAX = snapshot.accessibilityGranted
         let screen = CGPreflightScreenCaptureAccess()
         let ax = AXIsProcessTrusted()
-        launchAtLoginState = LaunchAtLoginManager.status
-        if snapshot.screenRecordingGranted != screen {
-            snapshot.screenRecordingGranted = screen
-        }
-        if snapshot.accessibilityGranted != ax {
-            snapshot.accessibilityGranted = ax
+        if snapshot.screenRecordingGranted != screen || snapshot.accessibilityGranted != ax {
+            var updated = snapshot
+            updated.screenRecordingGranted = screen
+            updated.accessibilityGranted = ax
+            snapshot = updated
         }
         if !prevAX && ax {
             onAccessibilityBecameGranted?()
@@ -234,6 +257,37 @@ public final class PermissionManager: ObservableObject {
     @discardableResult
     public func openFullDiskAccessSettings() -> Bool {
         openSettingsURL("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+    }
+
+    @discardableResult
+    public func openFilesAndFoldersSettings() -> Bool {
+        openSettingsURL("x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders")
+    }
+
+    /// Resets legacy cdhash-pinned TCC entries for Oclix so users upgrading from <= v1.4.1 can
+    /// cleanly re-grant once under the new stable identifier Designated Requirement.
+    public func resetStaleTCCPermissions() async -> (allCleared: Bool, anyCleared: Bool) {
+        let bundleID = Bundle.main.bundleIdentifier ?? OclixIPC.hostBundleIdentifier
+        let outcome: (Bool, Bool) = await Task.detached(priority: .userInitiated) {
+            let services = ["ScreenCapture", "Accessibility", "SystemPolicyAllFiles"]
+            var allOK = true
+            var anyOK = false
+            for service in services {
+                if let res = try? ProcessRunner.run(
+                    executablePath: "/usr/bin/tccutil",
+                    arguments: ["reset", service, bundleID],
+                    timeoutSeconds: 6
+                ), res.terminationStatus == 0 {
+                    anyOK = true
+                } else {
+                    allOK = false
+                }
+            }
+            return (allOK, anyOK)
+        }.value
+
+        await refreshAll(force: true, translationSource: lastCheckedPair.0, translationTarget: lastCheckedPair.1)
+        return outcome
     }
 
     /// Opens macOS 15 Sequoia's Finder Extension management pane using official FinderSync API first,
@@ -348,7 +402,7 @@ public final class PermissionManager: ObservableObject {
                 "\(home)/Library/Safari/CloudTabs.db"
             ]
             for path in probePaths {
-                let fd = Darwin.open(path, O_RDONLY)
+                let fd = Darwin.open(path, O_RDONLY | O_CLOEXEC)
                 if fd >= 0 {
                     Darwin.close(fd)
                     return true
@@ -410,7 +464,35 @@ public final class PermissionManager: ObservableObject {
         }.value
     }
 
-    private static func collectLocalEnvironment(registeredExtensionPaths: [String]) -> SystemEnvironmentSnapshot {
+    /// Checks whether the running binary's Designated Requirement is identifier/certificate-anchored
+    /// (rather than per-build `cdhash`-only) so macOS TCC permissions survive future app updates.
+    private nonisolated static func probeStableCodeIdentityOffMain() async -> Bool {
+        await Task.detached(priority: .utility) {
+            var selfCode: SecCode?
+            guard SecCodeCopySelf([], &selfCode) == errSecSuccess, let code = selfCode else {
+                return false
+            }
+            var staticCode: SecStaticCode?
+            guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let sc = staticCode else {
+                return false
+            }
+            var req: SecRequirement?
+            guard SecCodeCopyDesignatedRequirement(sc, [], &req) == errSecSuccess, let dr = req else {
+                return false
+            }
+            var reqStr: CFString?
+            guard SecRequirementCopyString(dr, [], &reqStr) == errSecSuccess, let text = reqStr as String? else {
+                return false
+            }
+            let lower = text.lowercased()
+            return lower.contains("identifier ") && !lower.contains("cdhash")
+        }.value
+    }
+
+    private static func collectLocalEnvironment(
+        registeredExtensionPaths: [String],
+        hasStableCodeIdentity: Bool
+    ) -> SystemEnvironmentSnapshot {
         let bundleURL = Bundle.main.bundleURL.resolvingSymlinksInPath()
         let bundlePath = bundleURL.path
         let isApp = bundleURL.pathExtension.lowercased() == "app"
@@ -429,7 +511,8 @@ public final class PermissionManager: ObservableObject {
             socketPath: sockPath,
             socketPathBytes: sockCheck.byteCount,
             socketPathValid: sockCheck.valid,
-            registeredExtensionPaths: registeredExtensionPaths
+            registeredExtensionPaths: registeredExtensionPaths,
+            hasStableCodeIdentity: hasStableCodeIdentity
         )
     }
 

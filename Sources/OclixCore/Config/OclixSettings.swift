@@ -8,6 +8,103 @@ public enum AppAppearance: String, Codable, CaseIterable, Sendable, Identifiable
     public var id: String { rawValue }
 }
 
+public enum DiskAccessMode: String, Codable, CaseIterable, Sendable, Identifiable {
+    case fullDiskAccess
+    case specificFolders
+
+    public var id: String { rawValue }
+}
+
+public struct AuthorizedFolderEntry: Codable, Identifiable, Equatable, Sendable {
+    public var id: String
+    public var path: String
+    public var displayName: String
+    public var bookmarkData: Data?
+    public var addedAt: Date
+
+    public init(
+        id: String = UUID().uuidString,
+        path: String,
+        displayName: String? = nil,
+        bookmarkData: Data? = nil,
+        addedAt: Date = Date()
+    ) {
+        let canonical = URL(fileURLWithPath: path).standardizedFileURL.path
+        self.id = id
+        self.path = canonical
+        let fallbackName = URL(fileURLWithPath: canonical).lastPathComponent
+        self.displayName = (displayName?.isEmpty == false) ? displayName! : (fallbackName.isEmpty ? canonical : fallbackName)
+        self.bookmarkData = bookmarkData
+        self.addedAt = addedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, path, displayName, bookmarkData, addedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        let rawPath = try c.decode(String.self, forKey: .path)
+        let canonical = URL(fileURLWithPath: rawPath).standardizedFileURL.path
+        path = canonical
+        let fallbackName = URL(fileURLWithPath: canonical).lastPathComponent
+        displayName = try c.decodeIfPresent(String.self, forKey: .displayName)
+            ?? (fallbackName.isEmpty ? canonical : fallbackName)
+        bookmarkData = try c.decodeIfPresent(Data.self, forKey: .bookmarkData)
+        addedAt = try c.decodeIfPresent(Date.self, forKey: .addedAt) ?? Date()
+    }
+}
+
+public enum DiskFolderAuthorizationPolicy {
+    /// Returns true iff `targetURL` is identical to or strictly inside `authorizedFolderPath`.
+    /// Prevents prefix collisions (e.g. `/Users/a/Doc` will NOT match `/Users/a/Documents`).
+    public static func isURL(_ targetURL: URL, insideAuthorizedPath authorizedFolderPath: String) -> Bool {
+        let targetStd = normalizePath(targetURL.standardizedFileURL.path)
+        let targetRes = normalizePath(targetURL.resolvingSymlinksInPath().standardizedFileURL.path)
+        let authURL = URL(fileURLWithPath: authorizedFolderPath)
+        let authStd = normalizePath(authURL.standardizedFileURL.path)
+        let authRes = normalizePath(authURL.resolvingSymlinksInPath().standardizedFileURL.path)
+
+        return matchesHierarchy(candidate: targetStd, root: authStd)
+            || matchesHierarchy(candidate: targetRes, root: authRes)
+    }
+
+    public static func isPathAuthorized(_ targetURL: URL, entries: [AuthorizedFolderEntry]) -> Bool {
+        for entry in entries {
+            if isURL(targetURL, insideAuthorizedPath: entry.path) {
+                return true
+            }
+            if let bookmark = entry.bookmarkData {
+                var isStale = false
+                if let resolved = try? URL(
+                    resolvingBookmarkData: bookmark,
+                    options: [.withoutUI, .withoutMounting],
+                    relativeTo: nil,
+                    bookmarkDataIsStale: &isStale
+                ), isURL(targetURL, insideAuthorizedPath: resolved.path) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func normalizePath(_ raw: String) -> String {
+        guard raw.count > 1 else { return raw }
+        var p = raw
+        while p.count > 1 && p.hasSuffix("/") {
+            p.removeLast()
+        }
+        return p
+    }
+
+    private static func matchesHierarchy(candidate: String, root: String) -> Bool {
+        if root == "/" { return candidate.hasPrefix("/") }
+        return candidate == root || candidate.hasPrefix(root + "/")
+    }
+}
+
 public enum OCRFeedbackMode: String, Codable, CaseIterable, Sendable, Identifiable {
     case toastPreview
     case silent
@@ -245,6 +342,10 @@ public struct OclixSettings: Codable, Equatable, Sendable {
     public var updateMirrorPrefix: String
     public var allowExternalSensitiveURLActions: Bool
 
+    // Disk Access Policy (Full Disk Access vs Specific Authorized Folders)
+    public var diskAccessMode: DiskAccessMode
+    public var authorizedFolders: [AuthorizedFolderEntry]
+
     // Independent module toggles
     public var enableRightClickModule: Bool
     public var enableOCRModule: Bool
@@ -272,6 +373,8 @@ public struct OclixSettings: Codable, Equatable, Sendable {
         autoCheckUpdates: Bool = true,
         updateMirrorPrefix: String = "https://gh-proxy.com/",
         allowExternalSensitiveURLActions: Bool = false,
+        diskAccessMode: DiskAccessMode = .fullDiskAccess,
+        authorizedFolders: [AuthorizedFolderEntry] = [],
         enableRightClickModule: Bool = true,
         enableOCRModule: Bool = true,
         enableTranslationModule: Bool = true,
@@ -291,6 +394,8 @@ public struct OclixSettings: Codable, Equatable, Sendable {
         self.autoCheckUpdates = autoCheckUpdates
         self.updateMirrorPrefix = updateMirrorPrefix
         self.allowExternalSensitiveURLActions = allowExternalSensitiveURLActions
+        self.diskAccessMode = diskAccessMode
+        self.authorizedFolders = authorizedFolders
         self.enableRightClickModule = enableRightClickModule
         self.enableOCRModule = enableOCRModule
         self.enableTranslationModule = enableTranslationModule
@@ -305,6 +410,7 @@ public struct OclixSettings: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case version, language, appearance, showDockIcon, launchAtLogin, hasCompletedOnboarding
         case autoCheckUpdates, updateMirrorPrefix, allowExternalSensitiveURLActions
+        case diskAccessMode, authorizedFolders
         case enableRightClickModule, enableOCRModule, enableTranslationModule
         case saveHistory, historyRetentionDays, shortcuts, rightClick, ocr, translation
     }
@@ -320,6 +426,8 @@ public struct OclixSettings: Codable, Equatable, Sendable {
         autoCheckUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
         updateMirrorPrefix = try c.decodeIfPresent(String.self, forKey: .updateMirrorPrefix) ?? "https://gh-proxy.com/"
         allowExternalSensitiveURLActions = try c.decodeIfPresent(Bool.self, forKey: .allowExternalSensitiveURLActions) ?? false
+        diskAccessMode = try c.decodeIfPresent(DiskAccessMode.self, forKey: .diskAccessMode) ?? .fullDiskAccess
+        authorizedFolders = try c.decodeIfPresent([AuthorizedFolderEntry].self, forKey: .authorizedFolders) ?? []
         enableRightClickModule = try c.decodeIfPresent(Bool.self, forKey: .enableRightClickModule) ?? true
         enableOCRModule = try c.decodeIfPresent(Bool.self, forKey: .enableOCRModule) ?? true
         enableTranslationModule = try c.decodeIfPresent(Bool.self, forKey: .enableTranslationModule) ?? true
@@ -354,13 +462,16 @@ public struct OclixSettings: Codable, Equatable, Sendable {
             customShellPlacement: rightClick.customShellPlacement,
             externalApps: rightClick.externalApps
                 .filter(\.isEnabled)
-                .map {
-                    FinderMenuAppDescriptor(
-                        id: $0.id,
-                        name: $0.name,
-                        appPath: $0.appPath,
-                        symbolName: $0.symbolName,
-                        placement: $0.placement
+                .map { app in
+                    let vis = AppContextCapabilityDetector.resolvedVisibility(for: app)
+                    return FinderMenuAppDescriptor(
+                        id: app.id,
+                        name: app.name,
+                        appPath: app.appPath,
+                        symbolName: app.symbolName,
+                        placement: app.placement,
+                        showsInFileContext: vis.showsInFile,
+                        showsInFolderContext: vis.showsInFolder
                     )
                 },
             fileTemplates: rightClick.fileTemplates

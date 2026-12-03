@@ -1217,4 +1217,120 @@ struct OclixCoreTests {
         )
         #expect(clampedOCR.captureSnapHoverSeconds == 0.1)
     }
+
+    @Test("Dual disk access modes enforce strict folder hierarchy without prefix collisions and sanitize imported backups")
+    func diskAccessDualModeAndFolderContainment() throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("oclix-diskmode-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let allowedDir = tmpRoot.appendingPathComponent("Doc", isDirectory: true)
+        let nestedDir = allowedDir.appendingPathComponent("Sub/Deep", isDirectory: true)
+        let siblingPrefixDir = tmpRoot.appendingPathComponent("Documents", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        try FileManager.default.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: siblingPrefixDir, withIntermediateDirectories: true)
+
+        let entry = AuthorizedFolderEntry(path: allowedDir.path)
+        #expect(DiskFolderAuthorizationPolicy.isPathAuthorized(allowedDir, entries: [entry]) == true)
+        #expect(DiskFolderAuthorizationPolicy.isPathAuthorized(nestedDir, entries: [entry]) == true)
+        // Prefix collision MUST be rejected (`/Doc` must NEVER authorize `/Documents`)
+        #expect(DiskFolderAuthorizationPolicy.isPathAuthorized(siblingPrefixDir, entries: [entry]) == false)
+
+        // Backup import with sanitizeHighRiskActions MUST strip foreign authorizedFolders
+        let store = SharedConfigStore(baseDirectory: tmpRoot, secretStore: InMemorySecretStore())
+        var settings = OclixSettings()
+        settings.diskAccessMode = .specificFolders
+        settings.authorizedFolders = [entry]
+        let exported = try store.exportBackupData(settings: settings, vocabulary: [])
+        let imported = try store.importBackupData(exported, sanitizeHighRiskActions: true)
+        #expect(imported.settings.diskAccessMode == .specificFolders)
+        #expect(imported.settings.authorizedFolders.isEmpty)
+    }
+
+    @Test("AppContextCapabilityDetector hides file-only apps like Photoshop on empty folders while keeping IDEs/Terminals and honoring user overrides")
+    func externalAppFolderContextFiltering() throws {
+        let photoshop = ExternalAppItem(
+            name: "Adobe Photoshop 2026",
+            bundleIdentifier: "com.adobe.Photoshop",
+            appPath: "/Applications/Adobe Photoshop 2026/Adobe Photoshop 2026.app",
+            category: .design
+        )
+        let psCustomCategory = ExternalAppItem(
+            name: "Adobe Photoshop 2026",
+            bundleIdentifier: "com.adobe.Photoshop",
+            appPath: "/Applications/Adobe Photoshop 2026/Adobe Photoshop 2026.app",
+            category: .custom
+        )
+        let terminal = ExternalAppItem(
+            name: "Terminal",
+            bundleIdentifier: "com.apple.Terminal",
+            appPath: "/System/Applications/Utilities/Terminal.app",
+            category: .terminal,
+            isTerminal: true
+        )
+        let vscode = ExternalAppItem(
+            name: "VS Code",
+            bundleIdentifier: "com.microsoft.VSCode",
+            appPath: "/Applications/Visual Studio Code.app",
+            category: .ide
+        )
+        let textEdit = ExternalAppItem(
+            name: "TextEdit",
+            bundleIdentifier: "com.apple.TextEdit",
+            appPath: "/System/Applications/TextEdit.app",
+            category: .custom
+        )
+
+        #expect(AppContextCapabilityDetector.resolvedVisibility(for: photoshop) == (true, false))
+        #expect(AppContextCapabilityDetector.resolvedVisibility(for: psCustomCategory) == (true, false))
+        #expect(AppContextCapabilityDetector.resolvedVisibility(for: textEdit) == (true, false))
+        #expect(AppContextCapabilityDetector.resolvedVisibility(for: terminal) == (true, true))
+        #expect(AppContextCapabilityDetector.resolvedVisibility(for: vscode) == (true, true))
+
+        // Synthetic custom app declaring public.folder in Info.plist
+        let tmpApp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("OclixFolderCapable-\(UUID().uuidString.prefix(6)).app", isDirectory: true)
+        let contentsDir = tmpApp.appendingPathComponent("Contents", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpApp) }
+        try FileManager.default.createDirectory(at: contentsDir, withIntermediateDirectories: true)
+        let infoPlist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+            <key>CFBundleIdentifier</key><string>com.example.FolderEditor</string>
+            <key>CFBundleDocumentTypes</key>
+            <array><dict>
+                <key>CFBundleTypeRole</key><string>Editor</string>
+                <key>LSItemContentTypes</key><array><string>public.folder</string></array>
+            </dict></array>
+        </dict></plist>
+        """
+        try infoPlist.write(to: contentsDir.appendingPathComponent("Info.plist"), atomically: true, encoding: .utf8)
+
+        let customFolderApp = ExternalAppItem(
+            name: "FolderEditor",
+            bundleIdentifier: "com.example.FolderEditor",
+            appPath: tmpApp.path,
+            category: .custom
+        )
+        #expect(AppContextCapabilityDetector.resolvedVisibility(for: customFolderApp) == (true, true))
+
+        // User override always wins over automatic detection
+        var forcedPhotoshop = photoshop
+        forcedPhotoshop.contextMode = .filesAndFolders
+        #expect(AppContextCapabilityDetector.resolvedVisibility(for: forcedPhotoshop) == (true, true))
+
+        var folderOnlyTerminal = terminal
+        folderOnlyTerminal.contextMode = .foldersOnly
+        #expect(AppContextCapabilityDetector.resolvedVisibility(for: folderOnlyTerminal) == (false, true))
+
+        // Snapshot propagates visibility flags cleanly to FinderSync
+        var settings = OclixSettings()
+        settings.rightClick.externalApps = [photoshop, terminal, customFolderApp]
+        let snap = settings.makeFinderSnapshot()
+        #expect(snap.externalApps.count == 3)
+        #expect(snap.externalApps[0].showsInFileContext == true && snap.externalApps[0].showsInFolderContext == false)
+        #expect(snap.externalApps[1].showsInFileContext == true && snap.externalApps[1].showsInFolderContext == true)
+        #expect(snap.externalApps[2].showsInFileContext == true && snap.externalApps[2].showsInFolderContext == true)
+    }
 }

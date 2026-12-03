@@ -335,8 +335,16 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
                 }
 
             case .externalApps:
-                // External Apps (Open With) in user-defined order
+                // External Apps (Open With) in user-defined order.
+                // When right-clicking empty folder background or folder-only selection, filter out pure file-only
+                // apps (such as Photoshop, Figma, Preview, TextEdit) that cannot meaningfully open a folder.
+                let isFolderOnlyContext = !hasExplicitItems || allSelectedAreFolders
                 for app in snap.externalApps {
+                    if isFolderOnlyContext {
+                        guard app.showsInFolderContext else { continue }
+                    } else {
+                        guard app.showsInFileContext else { continue }
+                    }
                     addItem(makeActionItem(
                         title: app.name,
                         symbol: app.symbolName,
@@ -710,7 +718,9 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
                 cfg.activates = true
                 NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: cfg) { _, error in
                     if error != nil {
-                        NSWorkspace.shared.open(url)
+                        DispatchQueue.main.async {
+                            NSWorkspace.shared.open(url)
+                        }
                     }
                 }
             } else {

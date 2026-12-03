@@ -1,5 +1,28 @@
 # Changelog / 更新日志
 
+## [1.4.2] - 2026-12-03
+
+### Permissions Persistence, Crash Fix, Smart Context Filtering & UI Smoothness / 权限持久化、自定义应用闪退根治、右键智能过滤与界面丝滑度升级
+- **彻底解决每次更新后「屏幕录制 / 辅助功能 / 完全磁盘访问」权限失效的根因**：
+  - 根因定位：此前开源 Ad-hoc 签名未指定显式 Designated Requirement（DR），macOS 自动将 DR 绑定为当前构建二进制的 `cdhash`，每次更新都会导致 `cdhash` 变化、TCC 授权静默失配（系统设置中虽仍勾选但必须删掉重新添加）；
+  - 构建与校验流水线（`scripts/build_app.sh`、`scripts/verify_cask_alignment.sh`）现为 `Oclix.app`、`OclixFinderSync.appex` 与 `cli/oclix` 显式写入固定标识符 DR（`designated => identifier "io.github.6667084.oclix"`），未来版本更新 DR 字节完全一致，权限一次授权长期保留；
+  - 权限页新增 **签名标识状态诊断** 与 **「重置旧授权记录」一键迁移按钮**（从 v1.4.1 或更早版本升级后清理一次旧 `cdhash` 记录并重新开启一次即可永久生效）。
+- **磁盘访问权限升级为双可选模式**：
+  - **完全磁盘访问**：一键前往系统设置直接授权，全盘目录免反复询问，省心直达；
+  - **指定文件夹授权**：支持用户自由添加与管理指定授权目录（支持多选并持久化 Bookmark）；首次切换至该模式时主动询问是否立即选择目录，后续在未授权文件夹内触发新建文件、彻底删除、切换隐藏或自定义脚本时自动弹窗询问授权并就地完成操作，兼顾最小权限与便捷性。
+- **彻底修复右键「用自定义应用打开」文件（如 TXT 文档）闪退（Swift 6 SIGTRAP）**：
+  - 根因定位：`@MainActor FinderActionExecutor` 中向 AppKit Objective-C 回调版 `NSWorkspace.shared.open(_:withApplicationAt:configuration:completionHandler:)` 与 `openApplication(at:configuration:completionHandler:)` 传递 Swift 闭包时，Swift 6 编译器在闭包入口注入主线程执行器断言，而 LaunchServices 在后台队列派发 `_LSFireCompletionHandler`，导致每次成功打开文件后立即触发 `_dispatch_assert_queue_fail` (`SIGTRAP`) 闪退；
+  - 全面切换为 Swift 原生结构化并发 `async throws` 重载（`try await NSWorkspace.shared.open(...)` / `openApplication(...)`），同时加固扩展回退逻辑的线程派发，并完善自定义应用添加去重与自动预设识别。
+- **访达空白文件夹右键智能过滤外部应用（支持手动覆写）**：
+  - 新增 `AppContextCapabilityDetector` 与应用级 `显示时机` 配置（`自动判断 / 文件与文件夹 / 仅选中文件 / 仅文件夹与空白处`）；
+  - 在空白文件夹背景或纯文件夹上右键时，自动隐藏无法打开文件夹的纯文件类应用（如 Adobe Photoshop、Figma、Preview、TextEdit、Office、浏览器等），保留终端、IDE、代码编辑器以及 `Info.plist` 声明支持 `public.folder` / `public.directory` 的自定义应用；右键选中文件时正常展示全部已启用应用，并在应用编辑弹窗中支持按需手动覆写。
+- **消除界面切换与截图工具条点击卡顿 + 精简 OCR / 翻译工具条按钮为双图标**：
+  - **截图工具条精简与防跳动**：将截图工具条中面积过大的彩色文字胶囊「OCR 识别」「识图翻译」精简为两个克制清晰的带色图标按钮（保留悬停提示，契合高频快捷键使用习惯）；按选区上下空间智能锚定二级属性条展开方向，切换不同标注工具时主工具栏位置纹丝不动；将 250+ 系统字体同步枚举重构为一次性缓存的精选常用中英文字体列表，点击「文字」工具毫秒级响应；
+  - **主控台与设置页切换全面去卡顿**：移除 `DashboardView` 顶层对 `PermissionManager` / `UpdateManager` 的冗余订阅并改用无闪烁本地选中态同步；`AppCoordinator` 设置落盘与访达同步通知改为后台串行防抖队列（退出时同步刷盘保零丢失）；`TranslationSettingsView` 钥匙串读取移出主线程；`RightClickSettingsView` 的文件存在检测与图标加载移入后台并发缓存并合并刷新；`PermissionManager` 延长非强制检测缓存窗口并避免无变化时的冗余视图重绘；修复 `BackupAndUpdateView` 离开页面时同步修改状态引发的切换卡顿。
+- **单实例锁与 IPC 套接字文件描述符防继承加固**：为 `OclixInstanceLock`、`OclixIPCServer` / `OclixIPCClient` 套接字及底层文件探测描述符统一补齐 `O_CLOEXEC` / `FD_CLOEXEC`，防止自定义脚本、插件查询或一键更新重启期间子进程继承实例锁或 IPC 句柄导致新实例无法拉起。
+
+---
+
 ## [1.4.1] - 2026-12-03
 
 ### Critical Fixes & Stability Hardening / 访达右键全面修复、历史跳动修复与全应用防闪退加固

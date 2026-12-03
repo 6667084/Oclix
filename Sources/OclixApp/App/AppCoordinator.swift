@@ -60,6 +60,9 @@ public final class AppCoordinator: ObservableObject {
     private var wakeObserver: NSObjectProtocol?
     private var becomeActiveObserver: NSObjectProtocol?
     private let snapshotBox: LockedFinderSnapshotBox
+    private let settingsIOQueue = DispatchQueue(label: "io.github.6667084.oclix.settings-io", qos: .utility)
+    private var pendingSettingsSaveWork: DispatchWorkItem?
+    private var pendingSettingsToPersist: OclixSettings?
     private var isShuttingDown = false
     private var hasLoadedInitialData = false
     private var pendingEarlyHistory: [HistoryRecord] = []
@@ -339,6 +342,7 @@ public final class AppCoordinator: ObservableObject {
 
     public func shutdown() {
         isShuttingDown = true
+        flushPendingSettingsSave()
         ipcRestartTask?.cancel()
         ipcRestartTask = nil
         ipcStableResetTask?.cancel()
@@ -463,20 +467,61 @@ public final class AppCoordinator: ObservableObject {
             }
             return false
         }
-        var didSave = false
-        do {
-            try configStore.saveSettings(settings)
-            didSave = true
-        } catch {
-            toastController.showMessage(
-                L10n.tr("common.save_failed", language: settings.language, error.localizedDescription),
-                style: .error
-            )
-        }
+        scheduleSettingsPersistence(settings)
         if pingFinder {
             pingFinderSnapshotChanged()
         }
-        return didSave
+        return true
+    }
+
+    private func scheduleSettingsPersistence(_ snapshot: OclixSettings) {
+        pendingSettingsToPersist = snapshot
+        pendingSettingsSaveWork?.cancel()
+        let store = configStore
+        let lang = snapshot.language
+        let work = DispatchWorkItem { [weak self] in
+            do {
+                try store.saveSettings(snapshot)
+            } catch {
+                let errDesc = error.localizedDescription
+                Task { @MainActor [weak self] in
+                    self?.toastController.showMessage(
+                        L10n.tr("common.save_failed", language: lang, errDesc),
+                        style: .error
+                    )
+                }
+            }
+        }
+        pendingSettingsSaveWork = work
+        settingsIOQueue.asyncAfter(deadline: .now() + 0.06, execute: work)
+    }
+
+    public func flushPendingSettingsSave() {
+        pendingSettingsSaveWork?.cancel()
+        pendingSettingsSaveWork = nil
+        let pending = pendingSettingsToPersist
+        pendingSettingsToPersist = nil
+        if let pending, !hasUnrecoveredCorruptedSettings, legacyMigrationWarning == nil {
+            let store = configStore
+            settingsIOQueue.sync {
+                try? store.saveSettings(pending)
+            }
+        } else {
+            settingsIOQueue.sync {}
+        }
+    }
+
+    public func addAuthorizedFolders(_ entries: [AuthorizedFolderEntry]) {
+        guard !entries.isEmpty else { return }
+        updateSettings { s in
+            for entry in entries {
+                if let existingIdx = s.authorizedFolders.firstIndex(where: { $0.path == entry.path }) {
+                    s.authorizedFolders[existingIdx] = entry
+                } else {
+                    s.authorizedFolders.append(entry)
+                }
+            }
+        }
     }
 
     public func acknowledgeLegacyMigrationWarning() {
@@ -496,12 +541,14 @@ public final class AppCoordinator: ObservableObject {
 
     public func pingFinderSnapshotChanged(showFeedback: Bool = false) {
         updateLatestFinderSnapshot(settings.makeFinderSnapshot())
-        DistributedNotificationCenter.default().postNotificationName(
-            OclixIPC.snapshotChangedPingNotification,
-            object: nil,
-            userInfo: nil,
-            deliverImmediately: true
-        )
+        settingsIOQueue.async {
+            DistributedNotificationCenter.default().postNotificationName(
+                OclixIPC.snapshotChangedPingNotification,
+                object: nil,
+                userInfo: nil,
+                deliverImmediately: true
+            )
+        }
         if showFeedback {
             toastController.showMessage(L10n.tr("rc.synced_toast", language: settings.language), style: .success)
         }
@@ -1786,6 +1833,15 @@ public final class AppCoordinator: ObservableObject {
         }
         finderExecutor.onOpenSettings = { [weak self] in
             self?.onOpenRoute?(.rightClick)
+        }
+        finderExecutor.onAuthorizeFolder = { [weak self] entry in
+            self?.addAuthorizedFolders([entry])
+        }
+        finderExecutor.onSwitchToFullDiskAccess = { [weak self] in
+            guard let self else { return }
+            self.updateSettings { $0.diskAccessMode = .fullDiskAccess }
+            self.onOpenRoute?(.permissions)
+            PermissionManager.shared.openFullDiskAccessSettings()
         }
         finderExecutor.onToastMessage = { [weak self] msg, isError in
             self?.toastController.showMessage(msg, style: isError ? .error : .success)

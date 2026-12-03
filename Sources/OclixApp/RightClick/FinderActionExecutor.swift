@@ -9,10 +9,13 @@ public final class FinderActionExecutor {
     public var onOCRFileURLs: (([URL]) -> Void)?
     public var onTranslateFileURLs: (([URL]) -> Void)?
     public var onOpenSettings: (() -> Void)?
+    public var onAuthorizeFolder: ((AuthorizedFolderEntry) -> Void)?
+    public var onSwitchToFullDiskAccess: (() -> Void)?
     /// Parameters: `(message, isError)` so errors always display warning styling rather than green checkmarks.
     public var onToastMessage: ((String, Bool) -> Void)?
 
     private var isDeleteDialogActive = false
+    private var isFolderAuthDialogActive = false
 
     public init() {}
 
@@ -48,6 +51,16 @@ public final class FinderActionExecutor {
                   let dir = directoryURL else {
                 return (false, "Template disabled or directory missing")
             }
+            if requiresFolderAuthorizationPrompt(for: [dir], settings: settings) {
+                let lang = settings.language
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if self.promptAndAuthorizeFolder(for: dir, language: lang) {
+                        self.createNewFile(template: template, in: dir, language: lang)
+                    }
+                }
+                return (true, nil)
+            }
             createNewFile(template: template, in: dir, language: settings.language)
             return (true, nil)
 
@@ -75,14 +88,34 @@ public final class FinderActionExecutor {
             }
             // Dispatch modal confirmation on next main runloop turn so synchronous IPC ACK never blocks waiting for user click
             let lang = settings.language
+            let parentDirs = uniqueParentDirectories(for: urls)
+            let needsAuth = requiresFolderAuthorizationPrompt(for: parentDirs, settings: settings)
             Task { @MainActor [weak self] in
-                self?.directDelete(urls, language: lang)
+                guard let self else { return }
+                if needsAuth {
+                    for parentDir in parentDirs where !DiskFolderAuthorizationPolicy.isPathAuthorized(parentDir, entries: settings.authorizedFolders) {
+                        guard self.promptAndAuthorizeFolder(for: parentDir, language: lang) else { return }
+                    }
+                }
+                self.directDelete(urls, language: lang)
             }
             return (true, nil)
 
         case .toggleHidden:
             guard isBuiltInEnabled(.toggleHidden, in: settings), request.isFromItemSelection, !urls.isEmpty else {
                 return (false, "Toggle hidden disabled or missing explicit item selection")
+            }
+            let parentDirs = uniqueParentDirectories(for: urls)
+            if requiresFolderAuthorizationPrompt(for: parentDirs, settings: settings) {
+                let lang = settings.language
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    for parentDir in parentDirs where !DiskFolderAuthorizationPolicy.isPathAuthorized(parentDir, entries: settings.authorizedFolders) {
+                        guard self.promptAndAuthorizeFolder(for: parentDir, language: lang) else { return }
+                    }
+                    self.toggleHidden(urls, language: lang)
+                }
+                return (true, nil)
             }
             toggleHidden(urls, language: settings.language)
             return (true, nil)
@@ -116,6 +149,17 @@ public final class FinderActionExecutor {
             guard let shellID = request.itemId,
                   let action = settings.rightClick.customShellActions.first(where: { $0.id == shellID && $0.isEnabled }) else {
                 return (false, "Shell action disabled or not found")
+            }
+            let targetDir = directoryURL ?? FileManager.default.homeDirectoryForCurrentUser
+            if requiresFolderAuthorizationPrompt(for: [targetDir], settings: settings) {
+                let lang = settings.language
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if self.promptAndAuthorizeFolder(for: targetDir, language: lang) {
+                        self.runShellAction(action, targets: urls, directory: targetDir)
+                    }
+                }
+                return (true, nil)
             }
             runShellAction(action, targets: urls, directory: directoryURL)
             return (true, nil)
@@ -196,22 +240,98 @@ public final class FinderActionExecutor {
         }
         config.activates = true
 
-        if resolvedTargets.isEmpty {
-            NSWorkspace.shared.openApplication(at: appURL, configuration: config) { [weak self] _, error in
-                if let error {
-                    Task { @MainActor [weak self] in
-                        self?.onToastMessage?(L10n.tr("rc.app_open_failed", language: language, app.name, error.localizedDescription), true)
-                    }
+        // Use Swift async/await overloads instead of Objective-C completion-handler closures:
+        // LaunchServices invokes completion blocks on background dispatch queues, which triggers
+        // Swift 6's MainActor executor assertion (`_dispatch_assert_queue_fail` / SIGTRAP) if a
+        // closure is formed inside a `@MainActor` method.
+        let targetsToOpen = resolvedTargets
+        let appName = app.name
+        Task { @MainActor [weak self] in
+            do {
+                if targetsToOpen.isEmpty {
+                    _ = try await NSWorkspace.shared.openApplication(at: appURL, configuration: config)
+                } else {
+                    _ = try await NSWorkspace.shared.open(targetsToOpen, withApplicationAt: appURL, configuration: config)
                 }
+            } catch {
+                self?.onToastMessage?(L10n.tr("rc.app_open_failed", language: language, appName, error.localizedDescription), true)
             }
+        }
+    }
+
+    // MARK: - Specific Folders Authorization Prompt
+
+    private func uniqueParentDirectories(for urls: [URL]) -> [URL] {
+        var seen = Set<String>()
+        var result: [URL] = []
+        for url in urls {
+            let parent = url.standardizedFileURL.deletingLastPathComponent()
+            if seen.insert(parent.path).inserted {
+                result.append(parent)
+            }
+        }
+        return result
+    }
+
+    private func requiresFolderAuthorizationPrompt(for directories: [URL], settings: OclixSettings) -> Bool {
+        guard settings.diskAccessMode == .specificFolders else { return false }
+        return directories.contains { !DiskFolderAuthorizationPolicy.isPathAuthorized($0, entries: settings.authorizedFolders) }
+    }
+
+    /// Asks the user to authorize `directory` when operating in Specific Folders mode,
+    /// using `NSOpenPanel` pre-navigated to `directory` so macOS TCC Files & Folders also records consent.
+    private func promptAndAuthorizeFolder(for directory: URL, language: AppLanguage) -> Bool {
+        guard !isFolderAuthDialogActive else { return false }
+        isFolderAuthDialogActive = true
+        defer { isFolderAuthDialogActive = false }
+
+        let targetDir = directory.standardizedFileURL
+        NSApp.activate(ignoringOtherApps: true)
+
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = L10n.tr("rc.folder_auth.title", language: language)
+        alert.informativeText = L10n.tr("rc.folder_auth.message", language: language, targetDir.path)
+        alert.addButton(withTitle: L10n.tr("rc.folder_auth.authorize", language: language))
+        alert.addButton(withTitle: L10n.tr("rc.folder_auth.switch_full", language: language))
+        alert.addButton(withTitle: L10n.tr("common.cancel", language: language))
+
+        let response = alert.runModal()
+        if response == .alertSecondButtonReturn {
+            onSwitchToFullDiskAccess?()
+            return false
+        }
+        guard response == .alertFirstButtonReturn else {
+            return false
+        }
+
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = false
+        panel.directoryURL = targetDir
+        panel.prompt = L10n.tr("perm.disk_mode.panel_prompt", language: language)
+        panel.message = L10n.tr("rc.folder_auth.panel_message", language: language, targetDir.lastPathComponent)
+
+        guard panel.runModal() == .OK, let chosenURL = panel.url else {
+            return false
+        }
+
+        let bookmark = try? chosenURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+        let entry = AuthorizedFolderEntry(
+            path: chosenURL.standardizedFileURL.path,
+            displayName: chosenURL.lastPathComponent,
+            bookmarkData: bookmark
+        )
+        onAuthorizeFolder?(entry)
+
+        if DiskFolderAuthorizationPolicy.isURL(targetDir, insideAuthorizedPath: entry.path) {
+            onToastMessage?(L10n.tr("rc.folder_auth.granted_toast", language: language, entry.displayName), false)
+            return true
         } else {
-            NSWorkspace.shared.open(resolvedTargets, withApplicationAt: appURL, configuration: config) { [weak self] _, error in
-                if let error {
-                    Task { @MainActor [weak self] in
-                        self?.onToastMessage?(L10n.tr("rc.app_open_failed", language: language, app.name, error.localizedDescription), true)
-                    }
-                }
-            }
+            onToastMessage?(L10n.tr("rc.folder_auth.wrong_folder", language: language), true)
+            return false
         }
     }
 
@@ -253,7 +373,7 @@ public final class FinderActionExecutor {
             switch sourceMode {
             case .textContent(let data):
                 // Exclusive atomic creation via O_CREAT | O_EXCL prevents concurrent overwrites
-                let fd = Darwin.open(candidate.path, O_CREAT | O_EXCL | O_WRONLY, 0o644)
+                let fd = Darwin.open(candidate.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o644)
                 if fd >= 0 {
                     defer { Darwin.close(fd) }
                     let written: Bool = data.withUnsafeBytes { raw in
@@ -507,7 +627,7 @@ public final class FinderActionExecutor {
             return .identityChanged
         }
 
-        let parentFD = Darwin.open(parentURL.path, O_RDONLY | O_DIRECTORY)
+        let parentFD = Darwin.open(parentURL.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard parentFD >= 0 else {
             return .failed(String(cString: strerror(errno)))
         }

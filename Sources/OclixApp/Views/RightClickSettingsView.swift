@@ -120,7 +120,7 @@ public struct RightClickSettingsView: View {
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(Array(apps.enumerated()), id: \.element.id) { idx, app in
-                        let existsOnDisk = FileManager.default.fileExists(atPath: app.appPath)
+                        let existsOnDisk = iconCache.exists(forPath: app.appPath)
                         HStack(spacing: 10) {
                             Toggle("", isOn: Binding(
                                 get: {
@@ -702,11 +702,42 @@ public struct RightClickSettingsView: View {
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
-        if panel.runModal() == .OK, let url = panel.url {
+        if panel.runModal() == .OK, let rawURL = panel.url {
+            let url = rawURL.standardizedFileURL
             let bundle = Bundle(url: url)
             let name = url.deletingPathExtension().lastPathComponent
-            let bid = bundle?.bundleIdentifier ?? name
-            let item = ExternalAppItem(name: name, bundleIdentifier: bid, appPath: url.path)
+            let bid = bundle?.bundleIdentifier ?? ""
+
+            let alreadyExists = coordinator.settings.rightClick.externalApps.contains { existing in
+                let samePath = URL(fileURLWithPath: existing.appPath).standardizedFileURL.path == url.path
+                let sameBID = !bid.isEmpty && existing.bundleIdentifier == bid
+                return samePath || sameBID
+            }
+            if alreadyExists {
+                coordinator.toastController.showMessage(
+                    L10n.tr("rc.app_already_exists", language: lang, name),
+                    style: .info
+                )
+                return
+            }
+
+            let preset = PresetCatalog.knownApps.first { p in
+                (!bid.isEmpty && p.bundleIdentifiers.contains(bid))
+                    || p.candidatePaths.contains(url.path)
+            }
+            let item = ExternalAppItem(
+                name: name,
+                bundleIdentifier: bid,
+                appPath: url.path,
+                category: preset?.category ?? .custom,
+                isTerminal: preset?.isTerminal ?? false,
+                terminalOpenMode: (preset?.isTerminal ?? false) ? .automatic : .selectedTarget,
+                contextMode: .automatic,
+                placement: .topLevel,
+                isEnabled: true,
+                symbolName: preset?.symbolName ?? "app.dashed"
+            )
+            iconCache.invalidate(path: url.path)
             coordinator.updateSettings { $0.rightClick.externalApps.append(item) }
         }
     }
@@ -751,6 +782,7 @@ private struct ExternalAppEditSheet: View {
     @State private var name: String
     @State private var isTerminal: Bool
     @State private var terminalOpenMode: TerminalOpenMode
+    @State private var contextMode: ExternalAppContextMode
     @State private var arguments: String
     @State private var envText: String
     @State private var argsError: String? = nil
@@ -762,10 +794,18 @@ private struct ExternalAppEditSheet: View {
         _name = State(initialValue: app.name)
         _isTerminal = State(initialValue: app.isTerminal)
         _terminalOpenMode = State(initialValue: app.terminalOpenMode)
+        _contextMode = State(initialValue: app.contextMode)
         let joinedArgs = app.argumentsList.isEmpty ? app.arguments : app.argumentsList.joined(separator: " ")
         _arguments = State(initialValue: joinedArgs)
         let envLines = app.environmentVariables.keys.sorted().map { "\($0)=\(app.environmentVariables[$0] ?? "")" }.joined(separator: "\n")
         _envText = State(initialValue: envLines)
+    }
+
+    private var autoDetectedSupportsFolder: Bool {
+        var preview = original
+        preview.name = name
+        preview.isTerminal = isTerminal
+        return AppContextCapabilityDetector.supportsFolderContext(for: preview)
     }
 
     var body: some View {
@@ -781,6 +821,22 @@ private struct ExternalAppEditSheet: View {
                         Text(L10n.tr("rc.edit_app.mode_auto", language: language)).tag(TerminalOpenMode.automatic)
                         Text(L10n.tr("rc.edit_app.mode_parent", language: language)).tag(TerminalOpenMode.parentFolder)
                         Text(L10n.tr("rc.edit_app.mode_target", language: language)).tag(TerminalOpenMode.selectedTarget)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Picker(L10n.tr("rc.edit_app.context_mode", language: language), selection: $contextMode) {
+                        Text(L10n.tr("rc.edit_app.context.auto", language: language)).tag(ExternalAppContextMode.automatic)
+                        Text(L10n.tr("rc.edit_app.context.both", language: language)).tag(ExternalAppContextMode.filesAndFolders)
+                        Text(L10n.tr("rc.edit_app.context.files_only", language: language)).tag(ExternalAppContextMode.filesOnly)
+                        Text(L10n.tr("rc.edit_app.context.folders_only", language: language)).tag(ExternalAppContextMode.foldersOnly)
+                    }
+                    if contextMode == .automatic {
+                        Text(L10n.tr(
+                            autoDetectedSupportsFolder ? "rc.edit_app.context.detected_both" : "rc.edit_app.context.detected_files",
+                            language: language
+                        ))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     }
                 }
                 TextField(L10n.tr("rc.edit_app.args", language: language), text: $arguments)
@@ -813,6 +869,7 @@ private struct ExternalAppEditSheet: View {
                     if !trimmedName.isEmpty { updated.name = trimmedName }
                     updated.isTerminal = isTerminal
                     updated.terminalOpenMode = terminalOpenMode
+                    updated.contextMode = contextMode
                     let trimmedArgs = arguments.trimmingCharacters(in: .whitespacesAndNewlines)
                     do {
                         let parsedArgs = trimmedArgs.isEmpty ? [] : try ShellArgumentParser.parse(trimmedArgs)

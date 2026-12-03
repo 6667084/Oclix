@@ -535,6 +535,10 @@ public final class CaptureOverlayController {
 
         toolbarState.activeTool = .none
         toolbarState.canUndo = !annotations.isEmpty
+        // Anchor secondary tool attribute bar away from the selection edge so opening/switching tools
+        // NEVER shifts the primary toolbar row out from under the user's cursor!
+        let spaceBelowSelection = globalRect.minY - screen.visibleFrame.minY
+        toolbarState.secondaryBarAbovePrimary = (spaceBelowSelection < 118)
 
         let view = CaptureToolbarView(
             language: currentLanguage,
@@ -625,15 +629,25 @@ public final class CaptureOverlayController {
     private func repositionToolbarPanel() {
         guard let panel = toolbarPanel,
               let hosting = toolbarHostingView,
-              activeSelectionScreen != nil,
+              let screen = activeSelectionScreen,
               activeSelectionGlobalRect.width >= 6 else {
             return
         }
-        // Defer one tick so SwiftUI finishes updating secondary attribute bar layout before measuring fittingSize
+        // Keep primary toolbar row anchored at its current screen edge without a 1-frame jump
+        let spaceBelowSelection = activeSelectionGlobalRect.minY - screen.visibleFrame.minY
+        let shouldPlaceSecondaryAbove = (spaceBelowSelection < 118)
+        if toolbarState.secondaryBarAbovePrimary != shouldPlaceSecondaryAbove {
+            toolbarState.secondaryBarAbovePrimary = shouldPlaceSecondaryAbove
+        }
         DispatchQueue.main.async { [weak self, weak panel, weak hosting] in
             guard let self, let panel, let hosting, let screen = self.activeSelectionScreen else { return }
             let frame = self.computeToolbarFrame(for: hosting, selection: self.activeSelectionGlobalRect, on: screen)
-            panel.setFrame(frame, display: true)
+            if abs(panel.frame.origin.x - frame.origin.x) > 0.5
+                || abs(panel.frame.origin.y - frame.origin.y) > 0.5
+                || abs(panel.frame.width - frame.width) > 0.5
+                || abs(panel.frame.height - frame.height) > 0.5 {
+                panel.setFrame(frame, display: true, animate: false)
+            }
         }
     }
 
@@ -644,26 +658,35 @@ public final class CaptureOverlayController {
     ) -> NSRect {
         hosting.layoutSubtreeIfNeeded()
         let fitted = hosting.fittingSize
-        let toolbarWidth = max(420, ceil(fitted.width))
+        let toolbarWidth = max(300, ceil(fitted.width))
         let toolbarHeight = max(60, ceil(fitted.height))
 
-        let desiredOrigin = ScreenCoordinateMapper.clampToolbarOrigin(
-            selectionInAppKit: Rect2D(
-                x: globalRect.origin.x,
-                y: globalRect.origin.y,
-                width: globalRect.width,
-                height: globalRect.height
-            ),
-            toolbarSize: (width: Double(toolbarWidth), height: Double(toolbarHeight)),
-            visibleFrame: Rect2D(
-                x: screen.visibleFrame.origin.x,
-                y: screen.visibleFrame.origin.y,
-                width: screen.visibleFrame.width,
-                height: screen.visibleFrame.height
-            ),
-            margin: 4
-        )
-        return NSRect(x: desiredOrigin.x, y: desiredOrigin.y, width: toolbarWidth, height: toolbarHeight)
+        let visible = screen.visibleFrame
+        let margin: CGFloat = 4
+        let minX = visible.minX + margin
+        let maxX = max(minX, visible.maxX - toolbarWidth - margin)
+        let minY = visible.minY + margin
+        let maxY = max(minY, visible.maxY - toolbarHeight - margin)
+
+        let desiredX = globalRect.maxX - toolbarWidth
+        let clampedX = min(max(desiredX, minX), maxX)
+
+        // When secondary bar expands below primary (`!secondaryBarAbovePrimary`), pin TOP edge under selection;
+        // when secondary bar expands above primary (`secondaryBarAbovePrimary`), pin BOTTOM edge above selection
+        // (or inset near bottom edge) so the primary row stays completely stationary during tool switches!
+        let desiredY: CGFloat
+        if !toolbarState.secondaryBarAbovePrimary {
+            desiredY = globalRect.minY - toolbarHeight - 4
+        } else {
+            let aboveY = globalRect.maxY + 4
+            if aboveY <= maxY {
+                desiredY = aboveY
+            } else {
+                desiredY = max(minY, globalRect.minY + 10)
+            }
+        }
+        let clampedY = min(max(desiredY, minY), maxY)
+        return NSRect(x: clampedX, y: clampedY, width: toolbarWidth, height: toolbarHeight)
     }
 
     private enum ImageRenderMode: Sendable {

@@ -5,33 +5,19 @@ import SwiftUI
 public struct DashboardView: View {
     @ObservedObject public var coordinator: AppCoordinator
     @ObservedObject public var router: WindowRouter
-    @ObservedObject private var permissions = PermissionManager.shared
-    @ObservedObject private var updater = UpdateManager.shared
+    @State private var sidebarSelection: AppRoute
 
     public init(coordinator: AppCoordinator, router: WindowRouter) {
         self.coordinator = coordinator
         self.router = router
+        _sidebarSelection = State(initialValue: router.selectedRoute)
     }
 
     private var lang: AppLanguage { coordinator.settings.language }
 
-    /// Deferred selection binding prevents NSOutlineView from publishing @Published mutations
-    /// synchronously inside a SwiftUI view update pass.
-    private var sidebarSelection: Binding<AppRoute> {
-        Binding(
-            get: { router.selectedRoute },
-            set: { next in
-                guard next != router.selectedRoute else { return }
-                Task { @MainActor in
-                    router.selectedRoute = next
-                }
-            }
-        )
-    }
-
     public var body: some View {
         NavigationSplitView {
-            List(selection: sidebarSelection) {
+            List(selection: $sidebarSelection) {
                 Section {
                     ForEach(AppRoute.workspaceRoutes) { route in
                         sidebarRow(route)
@@ -51,13 +37,15 @@ public struct DashboardView: View {
                 .navigationTitle(router.selectedRoute.localizedTitle(language: lang))
         }
         .frame(minWidth: 720, minHeight: 500)
-        .task {
-            let pair = coordinator.preferredTranslationCheckPair
-            await permissions.refreshAll(
-                force: false,
-                translationSource: pair.source,
-                translationTarget: pair.target
-            )
+        .onChange(of: sidebarSelection) { _, next in
+            if router.selectedRoute != next {
+                router.selectedRoute = next
+            }
+        }
+        .onChange(of: router.selectedRoute) { _, next in
+            if sidebarSelection != next {
+                sidebarSelection = next
+            }
         }
     }
 
@@ -71,7 +59,7 @@ public struct DashboardView: View {
     private var detailView: some View {
         switch router.selectedRoute {
         case .overview:
-            OverviewView(coordinator: coordinator, router: router, permissions: permissions, updater: updater)
+            OverviewView(coordinator: coordinator, router: router)
         case .history:
             HistoryView(coordinator: coordinator)
         case .vocabulary:

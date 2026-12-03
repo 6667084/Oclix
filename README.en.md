@@ -38,8 +38,8 @@
 
 ### 1. Finder Right-Click Manager (Click)
 - **Mutually Authenticated Zero-Disk-Read Kernel IPC**: Sandboxed `OclixFinderSync.appex` and `Oclix.app` mutually verify each other over the container Unix socket via XNU `LOCAL_PEERCRED` + `LOCAL_PEERTOKEN` + `csops_audittoken` (zero forbidden parent-bundle reads inside App Sandbox, 50–100x faster verification, `SO_NOSIGPIPE` hardened, cross-restart serialized replay protection, and automatic detection/cleanup of stale duplicate extension registrations).
-- **Open With External Apps**: Async scanning of 25+ popular terminals, IDEs, editors, and design tools (including `~/Applications` and JetBrains Toolbox) with full in-app editing of launch arguments, environment variables, and terminal target modes.
-- **New File Templates & Disk Access Support**: Built-in `.txt`, `.md`, `.json`, standards-compliant OOXML `.docx` / `.xlsx` / `.pptx`, and custom user templates using exclusive atomic creation (`O_CREAT | O_EXCL`) and safe Finder-only auto-rename, with macOS folder usage descriptions and one-click Full Disk Access diagnostics in Permissions.
+- **Open With External Apps (Smart Folder Filtering)**: Async scanning of 25+ popular terminals, IDEs, editors, and design tools (including `~/Applications` and JetBrains Toolbox) with automatic folder-capability detection (hides file-only apps like Photoshop, Figma, Preview, or TextEdit when right-clicking empty folders while keeping terminals/IDEs) plus per-app context overrides, launch arguments, environment variables, and terminal target modes.
+- **New File Templates & Dual Disk Access Modes**: Built-in `.txt`, `.md`, `.json`, standards-compliant OOXML `.docx` / `.xlsx` / `.pptx`, and custom user templates using exclusive atomic creation (`O_CREAT | O_EXCL`) and safe Finder-only auto-rename; supports both **Full Disk Access** (one-step convenience) and **Specific Folders Authorization** (per-directory allowlist with on-demand authorization prompts), backed by an identifier-pinned signing requirement so macOS permissions persist across future updates.
 - **Custom Menu Ordering & Smart Copy Path**: Reorder both **top-level menu sections** and **items within every group** (Open With apps, Built-in actions, File templates, Quick folders, Custom shells). Copy File Path / Copy Folder Path writes directly to `NSPasteboard.general` on FinderSync's main thread (0ms latency) and is automatically hidden on empty folder background clicks; Direct Delete enforces explicit item selection and TOCTOU inode verification; direct **OCR / Visual Translate** on selected images.
 - **Flexible Layout & External Volume Safety**: Configure top-level vs. `Oclix` submenu per item, choose original/monochrome/no icon styles, and work seamlessly on external drives and iCloud Drive without altering sidebar drive icons.
 
@@ -72,7 +72,7 @@ Download from [GitHub Releases](https://github.com/6667084/Oclix/releases):
 
 Verify checksum:
 ```bash
-shasum -a 256 -c Oclix-1.4.1-arm64.dmg.sha256
+shasum -a 256 -c Oclix-1.4.2-arm64.dmg.sha256
 ```
 
 If opening an ad-hoc signed community release for the first time, clear the quarantine flag once:
@@ -98,8 +98,8 @@ git clone https://github.com/6667084/Oclix.git
 cd Oclix
 
 swift test
-bash scripts/build_app.sh --arch arm64 --version 1.4.1
-bash scripts/build_app.sh --arch universal --version 1.4.1
+bash scripts/build_app.sh --arch arm64 --version 1.4.2
+bash scripts/build_app.sh --arch universal --version 1.4.2
 ```
 
 ---

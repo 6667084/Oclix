@@ -570,6 +570,8 @@ public final class SharedConfigStore: @unchecked Sendable {
                 }
             }
             importedSettings.allowExternalSensitiveURLActions = false
+            // Never trust foreign backup folder-authorization bookmarks without fresh local user consent
+            importedSettings.authorizedFolders = []
         }
 
         return ImportedBackupResult(

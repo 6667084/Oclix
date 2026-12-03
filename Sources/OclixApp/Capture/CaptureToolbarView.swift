@@ -7,12 +7,15 @@ public final class CaptureToolbarState: ObservableObject {
     @Published public var activeTool: AnnotationTool = .none
     @Published public var canUndo: Bool = false
     @Published public var canRedo: Bool = false
+    /// Controls whether the contextual tool options bar opens above or below the primary row so
+    /// clicking annotation tools never shifts the primary row out from under the cursor.
+    @Published public var secondaryBarAbovePrimary: Bool = false
 
     // Shared annotation styling
     @Published public var strokeHex: String = "#FF3B30"
     @Published public var lineWidth: CGFloat = 3.0
 
-    // Text tool styling (calls macOS system font families)
+    // Text tool styling (calls curated installed macOS system font families — zero 300-item Picker lag)
     @Published public var fontFamily: String = "" // "" = System Default
     @Published public var fontSize: CGFloat = 20.0
     @Published public var isUnderlined: Bool = false
@@ -30,12 +33,42 @@ public final class CaptureToolbarState: ObservableObject {
 
     public let systemFontFamilies: [String]
 
+    /// Cached once per process so starting screenshot capture or toggling the Text tool never enumerates
+    /// 300+ system fonts synchronously on the main thread.
+    private static let cachedCuratedFontFamilies: [String] = {
+        let installed = Set(NSFontManager.shared.availableFontFamilies)
+        let preferredOrder = [
+            "PingFang SC",
+            "Hiragino Sans GB",
+            "Songti SC",
+            "Kaiti SC",
+            "Heiti SC",
+            "Helvetica Neue",
+            "Avenir Next",
+            "Arial",
+            "Georgia",
+            "Times New Roman",
+            "Menlo",
+            "Monaco",
+            "Courier New",
+            "Optima",
+            "Futura",
+            "Verdana",
+            "Trebuchet MS",
+            "Marker Felt",
+            "Chalkboard SE"
+        ]
+        var result = preferredOrder.filter { installed.contains($0) }
+        if result.isEmpty {
+            result = installed.sorted().prefix(20).map { $0 }
+        }
+        return result
+    }()
+
     public init(activeTool: AnnotationTool = .none, canUndo: Bool = false) {
         self.activeTool = activeTool
         self.canUndo = canUndo
-        self.systemFontFamilies = NSFontManager.shared.availableFontFamilies.sorted {
-            $0.localizedCaseInsensitiveCompare($1) == .orderedAscending
-        }
+        self.systemFontFamilies = Self.cachedCuratedFontFamilies
     }
 }
 
@@ -95,90 +128,101 @@ public struct CaptureToolbarView: View {
 
     public var body: some View {
         VStack(alignment: .center, spacing: 6) {
-            // Primary toolbar row
-            HStack(spacing: 4) {
-                toolButton(tool: .rectangle, symbol: "rectangle", help: L10n.tr("capture.rect", language: language))
-                toolButton(tool: .ellipse, symbol: "circle", help: L10n.tr("capture.ellipse", language: language))
-                toolButton(tool: .arrow, symbol: "arrow.up.right", help: L10n.tr("capture.arrow", language: language))
-                toolButton(tool: .line, symbol: "line.diagonal", help: L10n.tr("capture.line", language: language))
-                toolButton(tool: .pen, symbol: "pencil.tip", help: L10n.tr("capture.pen", language: language))
-                toolButton(tool: .highlighter, symbol: "highlighter", help: L10n.tr("capture.highlighter", language: language))
-                toolButton(tool: .number, symbol: "1.circle", help: L10n.tr("capture.number", language: language))
-                toolButton(tool: .text, symbol: "textformat", help: L10n.tr("capture.text", language: language))
-                toolButton(tool: .emoji, symbol: "face.smiling", help: L10n.tr("capture.emoji", language: language))
-                toolButton(tool: .mosaic, symbol: "checkerboard.rectangle", help: L10n.tr("capture.mosaic", language: language))
-
-                Divider().frame(height: 20).padding(.horizontal, 2)
-
-                if enableScrollCapture {
-                    iconButton(
-                        symbol: "arrow.up.and.down.text.horizontal",
-                        help: L10n.tr("capture.scroll", language: language),
-                        action: onScrollCapture
-                    )
-                }
-
-                iconButton(
-                    symbol: "arrow.uturn.backward",
-                    help: L10n.tr("capture.undo", language: language),
-                    disabled: !state.canUndo,
-                    action: onUndo
-                )
-                iconButton(
-                    symbol: "arrow.uturn.forward",
-                    help: L10n.tr("capture.redo", language: language),
-                    disabled: !state.canRedo,
-                    action: onRedo
-                )
-
-                Divider().frame(height: 20).padding(.horizontal, 2)
-
-                if enableOCR {
-                    primaryActionButton(
-                        title: L10n.tr("capture.ocr", language: language),
-                        symbol: "text.viewfinder",
-                        tint: Color(nsColor: .systemBlue),
-                        action: onOCR
-                    )
-                }
-                if enableTranslate {
-                    primaryActionButton(
-                        title: L10n.tr("capture.translate", language: language),
-                        symbol: "translate",
-                        tint: Color(red: 0.13, green: 0.56, blue: 0.28),
-                        action: onTranslate
-                    )
-                }
-
-                iconButton(symbol: "pin", help: L10n.tr("capture.pin", language: language), action: onPin)
-                iconButton(symbol: "doc.on.doc", help: L10n.tr("capture.copy", language: language), action: onCopy)
-                iconButton(symbol: "square.and.arrow.down", help: L10n.tr("capture.save", language: language), action: onSave)
-                iconButton(symbol: "xmark", help: L10n.tr("capture.cancel", language: language), tint: .secondary, action: onCancel)
+            if state.secondaryBarAbovePrimary && state.activeTool != .none {
+                secondaryOptionsCard
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 6)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
-            )
-            .shadow(color: .black.opacity(0.22), radius: 8, y: 3)
 
-            // Secondary tool options row (contextual attributes)
-            if state.activeTool != .none {
-                secondaryOptionsBar
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
-                    )
-                    .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+            primaryToolbarRow
+
+            if !state.secondaryBarAbovePrimary && state.activeTool != .none {
+                secondaryOptionsCard
             }
         }
         .fixedSize(horizontal: true, vertical: true)
         .padding(14)
+    }
+
+    private var primaryToolbarRow: some View {
+        HStack(spacing: 4) {
+            toolButton(tool: .rectangle, symbol: "rectangle", help: L10n.tr("capture.rect", language: language))
+            toolButton(tool: .ellipse, symbol: "circle", help: L10n.tr("capture.ellipse", language: language))
+            toolButton(tool: .arrow, symbol: "arrow.up.right", help: L10n.tr("capture.arrow", language: language))
+            toolButton(tool: .line, symbol: "line.diagonal", help: L10n.tr("capture.line", language: language))
+            toolButton(tool: .pen, symbol: "pencil.tip", help: L10n.tr("capture.pen", language: language))
+            toolButton(tool: .highlighter, symbol: "highlighter", help: L10n.tr("capture.highlighter", language: language))
+            toolButton(tool: .number, symbol: "1.circle", help: L10n.tr("capture.number", language: language))
+            toolButton(tool: .text, symbol: "textformat", help: L10n.tr("capture.text", language: language))
+            toolButton(tool: .emoji, symbol: "face.smiling", help: L10n.tr("capture.emoji", language: language))
+            toolButton(tool: .mosaic, symbol: "checkerboard.rectangle", help: L10n.tr("capture.mosaic", language: language))
+
+            Divider().frame(height: 20).padding(.horizontal, 2)
+
+            if enableScrollCapture {
+                iconButton(
+                    symbol: "arrow.up.and.down.text.horizontal",
+                    help: L10n.tr("capture.scroll", language: language),
+                    action: onScrollCapture
+                )
+            }
+
+            iconButton(
+                symbol: "arrow.uturn.backward",
+                help: L10n.tr("capture.undo", language: language),
+                disabled: !state.canUndo,
+                action: onUndo
+            )
+            iconButton(
+                symbol: "arrow.uturn.forward",
+                help: L10n.tr("capture.redo", language: language),
+                disabled: !state.canRedo,
+                action: onRedo
+            )
+
+            Divider().frame(height: 20).padding(.horizontal, 2)
+
+            // Compact icon-only OCR & Translate triggers (dedicated shortcuts already exist for both)
+            if enableOCR {
+                tintedIconActionButton(
+                    symbol: "text.viewfinder",
+                    help: L10n.tr("capture.ocr", language: language),
+                    tint: Color(nsColor: .systemBlue),
+                    action: onOCR
+                )
+            }
+            if enableTranslate {
+                tintedIconActionButton(
+                    symbol: "translate",
+                    help: L10n.tr("capture.translate", language: language),
+                    tint: Color(red: 0.13, green: 0.56, blue: 0.28),
+                    action: onTranslate
+                )
+            }
+
+            iconButton(symbol: "pin", help: L10n.tr("capture.pin", language: language), action: onPin)
+            iconButton(symbol: "doc.on.doc", help: L10n.tr("capture.copy", language: language), action: onCopy)
+            iconButton(symbol: "square.and.arrow.down", help: L10n.tr("capture.save", language: language), action: onSave)
+            iconButton(symbol: "xmark", help: L10n.tr("capture.cancel", language: language), tint: .secondary, action: onCancel)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.22), radius: 8, y: 3)
+    }
+
+    private var secondaryOptionsCard: some View {
+        secondaryOptionsBar
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+            )
+            .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
     }
 
     @ViewBuilder
@@ -403,23 +447,17 @@ public struct CaptureToolbarView: View {
         }
     }
 
-    private func primaryActionButton(title: String, symbol: String, tint: Color, action: @escaping () -> Void) -> some View {
+    private func tintedIconActionButton(symbol: String, help: String, tint: Color, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 4) {
-                Image(systemName: symbol)
-                    .font(.system(size: 11.5, weight: .semibold))
-                Text(title)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: true)
-            }
-            .foregroundStyle(.white)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(tint, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            Image(systemName: symbol)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(width: 26, height: 26)
+                .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(title)
+        .help(help)
+        .accessibilityLabel(help)
     }
 
     private func toolButton(tool: AnnotationTool, symbol: String, help: String) -> some View {

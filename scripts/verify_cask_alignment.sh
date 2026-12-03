@@ -92,6 +92,17 @@ verify_dmg_contents() {
     exit 1
   fi
 
+  local dr_out
+  dr_out="$(codesign -d -r- "$app" 2>&1 || true)"
+  if echo "$dr_out" | grep -q "cdhash"; then
+    echo "Oclix.app inside $dmg_path has a cdhash-pinned Designated Requirement (breaks TCC persistence): $dr_out" >&2
+    exit 1
+  fi
+  if ! echo "$dr_out" | grep -q 'identifier "io.github.6667084.oclix"'; then
+    echo "Oclix.app inside $dmg_path is missing stable identifier Designated Requirement: $dr_out" >&2
+    exit 1
+  fi
+
   local binaries=(
     "$app/Contents/MacOS/Oclix"
     "$app/Contents/MacOS/cli/oclix"

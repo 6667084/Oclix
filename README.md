@@ -40,8 +40,8 @@ macOS 日常高频工作流里，我们常常要同时安装 3～4 个菜单栏�
 
 ### 1. 访达右键管理（Click）
 基于沙盒 `FinderSync Extension` 与主应用双进程架构，通过扩展容器内短路径 Unix Domain Socket + **零磁盘读取 XNU 内核 `LOCAL_PEERCRED` / `LOCAL_PEERTOKEN` / `csops_audittoken` 双向验签**（App Sandbox 下零拒绝、校验速度提升 50–100 倍、防本地进程伪造、防恶意服务端窃听、防跨重启重放与瞬时断链 `SIGPIPE`、多副本扩展路径冲突自动检测与一键清理）：
-- **用指定 App 打开**：自动异步扫描并内置 **25+ 热门开发/效率应用预设**（含 `~/Applications` 与 JetBrains Toolbox，覆盖 Terminal、iTerm2、Warp、Ghostty、WezTerm、Alacritty、VS Code、Cursor、Windsurf、Trae、Zed、Xcode、JetBrains 全家桶、Typora、Obsidian、Sublime Text、CotEditor、Photoshop、Figma、Preview、IINA）；支持编辑应用名称、终端打开模式、带引号的安全启动参数与环境变量。
-- **新建常用文件**：内置 `.txt`、`.md`、`.json`、完整 ECMA-376 标准 OOXML `.docx` / `.xlsx` / `.pptx` 及任意自定义文件模板，独占原子创建防并发覆盖，创建后自动选中并在访达前台安全进入重命名；内置桌面/文稿/下载/外置宗卷权限说明与权限页「完全磁盘访问权限」一键检测入口。
+- **用指定 App 打开（智能上下文过滤）**：自动异步扫描并内置 **25+ 热门开发/效率应用预设**（含 `~/Applications` 与 JetBrains Toolbox，覆盖 Terminal、iTerm2、Warp、Ghostty、WezTerm、Alacritty、VS Code、Cursor、Windsurf、Trae、Zed、Xcode、JetBrains 全家桶、Typora、Obsidian、Sublime Text、CotEditor、Photoshop、Figma、Preview、IINA）；自动识别应用文件夹打开能力——在空白文件夹右键时自动隐藏 Photoshop / Figma / TextEdit 等纯文件应用，同时支持在编辑弹窗中自定义显示时机、应用名称、终端打开模式、带引号的安全启动参数与环境变量。
+- **新建常用文件与双模式磁盘权限**：内置 `.txt`、`.md`、`.json`、完整 ECMA-376 标准 OOXML `.docx` / `.xlsx` / `.pptx` 及任意自定义文件模板，独占原子创建防并发覆盖，创建后自动选中并在访达前台安全进入重命名；权限页支持 **「完全磁盘访问」**（全盘免问、一步省心）与 **「指定文件夹授权」**（按目录列表授权，未授权目录操作时自动询问）两种可选模式，且应用签名固定标识符 DR，版本自动更新后持续保留系统授权。
 - **高频文件动作与智能上下文区分**：复制文件路径 / 复制文件夹路径（0ms 扩展主线程直写剪贴板，空白区域自动隐藏）、复制文件名、彻底删除（仅针对明确选中的项目、强制主机二次确认、完整滚动清单展示全部目标、删除前二次核验目标与父目录 inode/设备身份防 TOCTOU 替换、自动保护系统路径/用户目录/挂载卷根）、切换文件隐藏状态、隔空投送（AirDrop）、常用目录快速直达（Pin）、自定义 Shell 脚本动作（通过固定 `osascript` 参数与安全编码防路径注入，内置静态预览默认隔离模式且仅绑定 `127.0.0.1`）。
 - **菜单自定义排序与视觉联动**：支持自由排列**顶层菜单区块顺序**以及外部应用、内置操作、文件模板、常用目录、自定义脚本的**内部顺序**；选中图片（PNG/JPG/HEIC/WebP 等）时右键直达「Oclix OCR 识别文字」与「Oclix 识图翻译」。
 - **菜单定制与外接盘保护**：每个动作支持自由切换 **顶层直出** 或 **收进 Oclix 子菜单**，支持原色应用图标 / 单色 SF Symbol / 无图标三种风格；覆盖外接硬盘、U盘与 iCloud Drive，且不污染侧边栏磁盘图标。
@@ -85,7 +85,7 @@ macOS 日常高频工作流里，我们常常要同时安装 3～4 个菜单栏�
 打开 `.dmg` 后将 **Oclix.app** 拖入「应用程序」文件夹即可。验证下载完整性：
 
 ```bash
-shasum -a 256 -c Oclix-1.4.1-arm64.dmg.sha256
+shasum -a 256 -c Oclix-1.4.2-arm64.dmg.sha256
 ```
 
 > **关于开源免签版本的首次打开提示**：  
@@ -163,10 +163,10 @@ cd Oclix
 swift test
 
 # 构建 Apple Silicon 原生版 .app 与 .dmg
-bash scripts/build_app.sh --arch arm64 --version 1.4.1
+bash scripts/build_app.sh --arch arm64 --version 1.4.2
 
 # 构建 Universal (arm64 + x86_64) 通用版 .app 与 .dmg
-bash scripts/build_app.sh --arch universal --version 1.4.1
+bash scripts/build_app.sh --arch universal --version 1.4.2
 ```
 
 如需在 Xcode 中打开工程，可使用仓库内置的 `project.yml` 执行 `xcodegen generate`（采用只读引用 `INFOPLIST_FILE` 与 `CODE_SIGN_ENTITLEMENTS`，不会覆盖仓库配置文件，并自动内置签名 CLI）。

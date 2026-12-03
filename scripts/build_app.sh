@@ -3,14 +3,14 @@ set -euo pipefail
 
 # Oclix Unified macOS Bundle & DMG Builder
 # Supports: --arch arm64 | x86_64 | universal
-#           --version 1.4.1
-#           --build-number 10401
+#           --version 1.4.2
+#           --build-number 10402
 #           --sign-identity "-" (default ad-hoc, or Developer ID Application: ...)
 #           --skip-dmg
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 ARCH="arm64"
-VERSION="1.4.1"
+VERSION="1.4.2"
 BUILD_NUMBER=""
 SIGN_IDENTITY="${OCLIX_SIGN_IDENTITY:--}"
 SKIP_DMG="false"
@@ -152,21 +152,48 @@ cp Resources/Assets/AppIcon.icns "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 cp -R Resources/Templates/. "$APP_BUNDLE/Contents/Resources/Templates/"
 
 # Codesign (inner components first, then outer app bundle)
+# For ad-hoc signing (`-`), embed an explicit identifier-anchored Designated Requirement
+# (`designated => identifier "..."`) instead of the default per-build `cdhash` requirement so
+# macOS TCC grants (Screen Recording, Accessibility, Full Disk Access, Files & Folders) survive updates.
 echo "==> Signing bundle with identity '${SIGN_IDENTITY}'..."
 SIGN_FLAGS=(--force --sign "$SIGN_IDENTITY")
 if [[ "$SIGN_IDENTITY" != "-" ]]; then
   SIGN_FLAGS+=(--options runtime --timestamp)
+  codesign "${SIGN_FLAGS[@]}" --entitlements Resources/FinderSync.entitlements "$APPEX_BUNDLE"
+  codesign "${SIGN_FLAGS[@]}" "$APP_BUNDLE/Contents/MacOS/cli/oclix"
+  codesign "${SIGN_FLAGS[@]}" --entitlements Resources/Oclix.entitlements "$APP_BUNDLE"
+else
+  codesign "${SIGN_FLAGS[@]}" \
+    --identifier "io.github.6667084.oclix.FinderSync" \
+    -r='designated => identifier "io.github.6667084.oclix.FinderSync"' \
+    --entitlements Resources/FinderSync.entitlements \
+    "$APPEX_BUNDLE"
+  codesign "${SIGN_FLAGS[@]}" \
+    --identifier "io.github.6667084.oclix.cli" \
+    -r='designated => identifier "io.github.6667084.oclix.cli"' \
+    "$APP_BUNDLE/Contents/MacOS/cli/oclix"
+  codesign "${SIGN_FLAGS[@]}" \
+    --identifier "io.github.6667084.oclix" \
+    -r='designated => identifier "io.github.6667084.oclix"' \
+    --entitlements Resources/Oclix.entitlements \
+    "$APP_BUNDLE"
 fi
 
-codesign "${SIGN_FLAGS[@]}" --entitlements Resources/FinderSync.entitlements "$APPEX_BUNDLE"
-codesign "${SIGN_FLAGS[@]}" "$APP_BUNDLE/Contents/MacOS/cli/oclix"
-codesign "${SIGN_FLAGS[@]}" --entitlements Resources/Oclix.entitlements "$APP_BUNDLE"
-
-echo "==> Verifying binary architectures & deep strict signature..."
+echo "==> Verifying binary architectures, strict signature & stable Designated Requirement..."
 file "$APP_BUNDLE/Contents/MacOS/Oclix"
 file "$APP_BUNDLE/Contents/MacOS/cli/oclix"
 file "$APPEX_BUNDLE/Contents/MacOS/OclixFinderSync"
 codesign --verify --deep --strict --all-architectures "$APP_BUNDLE"
+DR_OUTPUT="$(codesign -d -r- "$APP_BUNDLE" 2>&1)"
+echo "$DR_OUTPUT"
+if echo "$DR_OUTPUT" | grep -q "cdhash"; then
+  echo "ERROR: Oclix.app Designated Requirement is cdhash-pinned; TCC grants would break across updates!" >&2
+  exit 1
+fi
+if ! echo "$DR_OUTPUT" | grep -q 'identifier "io.github.6667084.oclix"'; then
+  echo "ERROR: Oclix.app Designated Requirement missing identifier \"io.github.6667084.oclix\"!" >&2
+  exit 1
+fi
 
 if [[ "$SKIP_DMG" == "false" ]]; then
   DMG_STAGE="$STAGE_DIR/dmg-root"

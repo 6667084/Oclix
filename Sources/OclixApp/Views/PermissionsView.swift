@@ -6,7 +6,9 @@ public struct PermissionsView: View {
     @ObservedObject public var coordinator: AppCoordinator
     @ObservedObject private var permissions = PermissionManager.shared
     @State private var isPreparingPack = false
+    @State private var isResettingTCC = false
     @State private var packFeedback: String?
+    @State private var showingEnableFolderModePrompt = false
 
     public init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
@@ -50,8 +52,44 @@ public struct PermissionsView: View {
                 }
 
                 finderExtensionRow
-                fullDiskAccessRow
                 translationPackRow
+
+                if permissions.environment.isRunningFromAppBundle && hasAnyMissingTCCPermission {
+                    HStack(alignment: .center, spacing: 10) {
+                        Image(systemName: "checkmark.seal")
+                            .foregroundStyle(.secondary)
+                        Text(L10n.tr("perm.tcc_persistence_note", language: lang))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 8)
+                        Button {
+                            guard !isResettingTCC else { return }
+                            isResettingTCC = true
+                            Task { @MainActor in
+                                let outcome = await permissions.resetStaleTCCPermissions()
+                                isResettingTCC = false
+                                let msgKey = outcome.allCleared ? "perm.tcc_reset_done" : "perm.tcc_reset_partial"
+                                coordinator.toastController.showMessage(
+                                    L10n.tr(msgKey, language: lang),
+                                    style: .info,
+                                    duration: 4.5
+                                )
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                if isResettingTCC {
+                                    ProgressView().controlSize(.mini)
+                                }
+                                Text(L10n.tr("perm.tcc_reset_stale", language: lang))
+                            }
+                        }
+                        .controlSize(.small)
+                        .fixedSize()
+                        .disabled(isResettingTCC)
+                    }
+                    .padding(.vertical, 2)
+                }
             } header: {
                 HStack {
                     Text(L10n.tr("perm.title", language: lang))
@@ -81,11 +119,27 @@ public struct PermissionsView: View {
                 }
             }
 
+            Section(L10n.tr("perm.disk_access_section", language: lang)) {
+                diskAccessSectionContent
+            }
+
             Section(L10n.tr("perm.env_title", language: lang)) {
                 environmentRows
             }
         }
         .formStyle(.grouped)
+        .confirmationDialog(
+            L10n.tr("perm.disk_mode.enable_prompt.title", language: lang),
+            isPresented: $showingEnableFolderModePrompt,
+            titleVisibility: .visible
+        ) {
+            Button(L10n.tr("perm.disk_mode.enable_prompt.pick", language: lang)) {
+                pickAuthorizedFolders()
+            }
+            Button(L10n.tr("perm.disk_mode.enable_prompt.later", language: lang), role: .cancel) {}
+        } message: {
+            Text(L10n.tr("perm.disk_mode.enable_prompt.message", language: lang))
+        }
         .task {
             await permissions.refreshAll(
                 force: false,
@@ -93,6 +147,13 @@ public struct PermissionsView: View {
                 translationTarget: checkPair.target
             )
         }
+    }
+
+    private var hasAnyMissingTCCPermission: Bool {
+        let s = permissions.snapshot
+        guard s.hasCompletedInitialCheck else { return false }
+        let missingFDA = (coordinator.settings.diskAccessMode == .fullDiskAccess) && !s.fullDiskAccessGranted
+        return !s.screenRecordingGranted || !s.accessibilityGranted || missingFDA
     }
 
     // MARK: - FinderSync Extension Row
@@ -170,31 +231,139 @@ public struct PermissionsView: View {
         }
     }
 
-    // MARK: - Full Disk Access Row (Recommended for Finder Right-Click file operations)
+    // MARK: - Disk Access Dual Mode (Full Disk Access vs Specific Authorized Folders)
 
-    private var fullDiskAccessRow: some View {
-        let granted = permissions.snapshot.fullDiskAccessGranted
-        let statusLabel: String = {
-            if !permissions.snapshot.hasCompletedInitialCheck && permissions.isRefreshing {
-                return L10n.tr("perm.status.checking", language: lang)
+    @ViewBuilder
+    private var diskAccessSectionContent: some View {
+        Picker(L10n.tr("perm.disk_mode.label", language: lang), selection: Binding(
+            get: { coordinator.settings.diskAccessMode },
+            set: { nextMode in
+                guard nextMode != coordinator.settings.diskAccessMode else { return }
+                coordinator.updateSettings { $0.diskAccessMode = nextMode }
+                if nextMode == .specificFolders && coordinator.settings.authorizedFolders.isEmpty {
+                    showingEnableFolderModePrompt = true
+                }
             }
-            return L10n.tr(granted ? "perm.status.granted" : "perm.status.optional", language: lang)
-        }()
-        let note: String? = granted ? nil : L10n.tr("perm.full_disk_access.desc", language: lang)
-
-        return permissionRow(
-            title: L10n.tr("perm.full_disk_access", language: lang),
-            statusText: statusLabel,
-            ready: granted,
-            note: note
-        ) {
-            Button(L10n.tr("perm.open_settings", language: lang)) {
-                permissions.openFullDiskAccessSettings()
-            }
-            .controlSize(.small)
-            .fixedSize()
-            .accessibilityLabel("\(L10n.tr("perm.full_disk_access", language: lang)) \(L10n.tr("perm.open_settings", language: lang))")
+        )) {
+            Text(L10n.tr("perm.disk_mode.full", language: lang)).tag(DiskAccessMode.fullDiskAccess)
+            Text(L10n.tr("perm.disk_mode.folders", language: lang)).tag(DiskAccessMode.specificFolders)
         }
+        .pickerStyle(.segmented)
+
+        if coordinator.settings.diskAccessMode == .fullDiskAccess {
+            let granted = permissions.snapshot.fullDiskAccessGranted
+            let statusLabel: String = {
+                if !permissions.snapshot.hasCompletedInitialCheck && permissions.isRefreshing {
+                    return L10n.tr("perm.status.checking", language: lang)
+                }
+                return L10n.tr(granted ? "perm.status.granted" : "perm.status.optional", language: lang)
+            }()
+            let note: String? = granted ? nil : L10n.tr("perm.full_disk_access.desc", language: lang)
+
+            permissionRow(
+                title: L10n.tr("perm.full_disk_access", language: lang),
+                statusText: statusLabel,
+                ready: granted,
+                note: note
+            ) {
+                Button(L10n.tr("perm.open_settings", language: lang)) {
+                    permissions.openFullDiskAccessSettings()
+                }
+                .controlSize(.small)
+                .fixedSize()
+                .accessibilityLabel("\(L10n.tr("perm.full_disk_access", language: lang)) \(L10n.tr("perm.open_settings", language: lang))")
+            }
+        } else {
+            let folders = coordinator.settings.authorizedFolders
+            let ready = !folders.isEmpty || permissions.snapshot.fullDiskAccessGranted
+            let statusLabel = folders.isEmpty
+                ? L10n.tr("perm.disk_mode.folders.empty", language: lang)
+                : L10n.tr("perm.disk_mode.folders.count", language: lang, folders.count)
+
+            permissionRow(
+                title: L10n.tr("perm.disk_mode.folders", language: lang),
+                statusText: statusLabel,
+                ready: ready,
+                note: nil
+            ) {
+                HStack(spacing: 8) {
+                    Button(L10n.tr("perm.disk_mode.add_folder", language: lang)) {
+                        pickAuthorizedFolders()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .fixedSize()
+
+                    Button(L10n.tr("perm.disk_mode.open_files_folders", language: lang)) {
+                        permissions.openFilesAndFoldersSettings()
+                    }
+                    .controlSize(.small)
+                    .fixedSize()
+                }
+            }
+
+            Text(L10n.tr("perm.disk_mode.folders.desc", language: lang))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if !folders.isEmpty {
+                ForEach(folders) { entry in
+                    HStack(spacing: 10) {
+                        Image(systemName: "folder.badge.checkmark")
+                            .foregroundStyle(.secondary)
+                            .frame(width: 18)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(entry.displayName)
+                                .font(.system(size: 13, weight: .medium))
+                            Text(entry.path)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        Spacer(minLength: 6)
+                        Button(role: .destructive) {
+                            coordinator.updateSettings { s in
+                                s.authorizedFolders.removeAll { $0.id == entry.id }
+                            }
+                        } label: {
+                            Image(systemName: "trash")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel(L10n.tr("common.delete", language: lang))
+                        .help(L10n.tr("common.delete", language: lang))
+                    }
+                }
+            }
+        }
+    }
+
+    private func pickAuthorizedFolders() {
+        NSApp.activate(ignoringOtherApps: true)
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.canCreateDirectories = false
+        panel.prompt = L10n.tr("perm.disk_mode.panel_prompt", language: lang)
+        panel.message = L10n.tr("perm.disk_mode.panel_message", language: lang)
+        guard panel.runModal() == .OK else { return }
+
+        let pickedURLs = panel.urls
+        guard !pickedURLs.isEmpty else { return }
+
+        var newEntries: [AuthorizedFolderEntry] = []
+        for url in pickedURLs {
+            let bookmark = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+            newEntries.append(AuthorizedFolderEntry(
+                path: url.standardizedFileURL.path,
+                displayName: url.lastPathComponent,
+                bookmarkData: bookmark
+            ))
+        }
+        coordinator.addAuthorizedFolders(newEntries)
     }
 
     // MARK: - Translation Language Pack Row
@@ -293,6 +462,19 @@ public struct PermissionsView: View {
             Text(env.architectureDisplay)
                 .font(.system(size: 12.5, design: .monospaced))
                 .foregroundStyle(.secondary)
+        }
+
+        if env.isRunningFromAppBundle {
+            LabeledContent(L10n.tr("perm.env_code_identity", language: lang)) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(env.hasStableCodeIdentity ? Color.green : Color.orange)
+                        .frame(width: 7, height: 7)
+                    Text(L10n.tr(env.hasStableCodeIdentity ? "perm.env_identity_stable" : "perm.env_identity_cdhash", language: lang))
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(env.hasStableCodeIdentity ? Color.secondary : Color.orange)
+                }
+            }
         }
 
         LabeledContent(L10n.tr("perm.env_install_path", language: lang)) {

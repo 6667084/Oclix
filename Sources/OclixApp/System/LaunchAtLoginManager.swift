@@ -9,7 +9,7 @@ public enum LaunchAtLoginState: Equatable, Sendable {
 
 @MainActor
 public enum LaunchAtLoginManager {
-    public static var status: LaunchAtLoginState {
+    public nonisolated static var status: LaunchAtLoginState {
         switch SMAppService.mainApp.status {
         case .enabled:
             return .enabled

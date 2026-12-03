@@ -5,9 +5,14 @@ import SwiftUI
 public struct OverviewView: View {
     @ObservedObject var coordinator: AppCoordinator
     @ObservedObject var router: WindowRouter
-    @ObservedObject var permissions: PermissionManager
-    @ObservedObject var updater: UpdateManager
+    @ObservedObject private var permissions = PermissionManager.shared
+    @ObservedObject private var updater = UpdateManager.shared
     @State private var copiedRecentID: UUID? = nil
+
+    public init(coordinator: AppCoordinator, router: WindowRouter) {
+        self.coordinator = coordinator
+        self.router = router
+    }
 
     private var lang: AppLanguage { coordinator.settings.language }
 
@@ -178,6 +183,16 @@ public struct OverviewView: View {
             .frame(maxWidth: 760, alignment: .leading)
             .padding(24)
             .frame(maxWidth: .infinity, alignment: .center)
+        }
+        .task {
+            if !permissions.snapshot.hasCompletedInitialCheck {
+                let pair = coordinator.preferredTranslationCheckPair
+                await permissions.refreshAll(
+                    force: false,
+                    translationSource: pair.source,
+                    translationTarget: pair.target
+                )
+            }
         }
     }
 

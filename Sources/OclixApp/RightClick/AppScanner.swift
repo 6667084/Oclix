@@ -91,17 +91,23 @@ public enum AppScanner {
     }
 }
 
-/// Thread-safe in-memory icon cache so SwiftUI views never hit LaunchServices/disk synchronously inside `body`.
+/// Thread-safe in-memory icon & existence cache so SwiftUI views never hit LaunchServices or disk I/O
+/// synchronously inside `body`, and coalesces completion publishes to eliminate per-row redraw storms.
 @MainActor
 public final class AppIconCache: ObservableObject {
     public static let shared = AppIconCache()
 
     private let cache = NSCache<NSString, NSImage>()
+    private var existenceCache: [String: Bool] = [:]
     private var inFlight = Set<String>()
+    private var pendingPublishTask: Task<Void, Never>?
+    private let fallbackIcon: NSImage
     @Published public private(set) var revision: UInt = 0
 
     private init() {
         cache.countLimit = 128
+        self.fallbackIcon = NSImage(systemSymbolName: "app.dashed", accessibilityDescription: nil)
+            ?? NSImage(size: NSSize(width: 20, height: 20))
     }
 
     public func icon(forPath path: String) -> NSImage {
@@ -109,20 +115,53 @@ public final class AppIconCache: ObservableObject {
         if let hit = cache.object(forKey: key) {
             return hit
         }
-        if !inFlight.contains(path) {
-            inFlight.insert(path)
-            Task.detached(priority: .utility) { [weak self] in
-                let img = NSWorkspace.shared.icon(forFile: path)
-                img.size = NSSize(width: 20, height: 20)
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    self.cache.setObject(img, forKey: path as NSString)
-                    self.inFlight.remove(path)
-                    self.revision &+= 1
-                }
+        ensureLoaded(path: path)
+        return fallbackIcon
+    }
+
+    public func exists(forPath path: String) -> Bool {
+        if let cached = existenceCache[path] {
+            return cached
+        }
+        ensureLoaded(path: path)
+        return true
+    }
+
+    public func invalidate(path: String? = nil) {
+        if let path {
+            cache.removeObject(forKey: path as NSString)
+            existenceCache.removeValue(forKey: path)
+        } else {
+            cache.removeAllObjects()
+            existenceCache.removeAll()
+        }
+        scheduleCoalescedPublish()
+    }
+
+    private func ensureLoaded(path: String) {
+        guard !inFlight.contains(path) else { return }
+        inFlight.insert(path)
+        Task.detached(priority: .utility) { [weak self] in
+            let exists = FileManager.default.fileExists(atPath: path)
+            let img = NSWorkspace.shared.icon(forFile: path)
+            img.size = NSSize(width: 20, height: 20)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.cache.setObject(img, forKey: path as NSString)
+                self.existenceCache[path] = exists
+                self.inFlight.remove(path)
+                self.scheduleCoalescedPublish()
             }
         }
-        return NSImage(systemSymbolName: "app.dashed", accessibilityDescription: nil)
-            ?? NSImage(size: NSSize(width: 20, height: 20))
+    }
+
+    private func scheduleCoalescedPublish() {
+        guard pendingPublishTask == nil else { return }
+        pendingPublishTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(30))
+            guard let self else { return }
+            self.pendingPublishTask = nil
+            self.revision &+= 1
+        }
     }
 }
