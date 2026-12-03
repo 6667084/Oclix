@@ -8,9 +8,20 @@ import SwiftUI
 /// Uses normalized row-band signatures across the interior horizontal span to ignore fixed sidebars/scrollbars
 /// and finds the vertical overlap shift between consecutive frames cleanly in pure Swift + CoreGraphics.
 public final class VerticalImageStitcher: @unchecked Sendable {
-    public private(set) var stitchedImage: CGImage?
-    public private(set) var frameCount: Int = 0
-    public private(set) var consecutiveStaticFrames: Int = 0
+    private let lock = NSLock()
+    private var _stitchedImage: CGImage?
+    private var _frameCount: Int = 0
+    private var _consecutiveStaticFrames: Int = 0
+
+    public var stitchedImage: CGImage? {
+        lock.withLock { _stitchedImage }
+    }
+    public var frameCount: Int {
+        lock.withLock { _frameCount }
+    }
+    public var consecutiveStaticFrames: Int {
+        lock.withLock { _consecutiveStaticFrames }
+    }
 
     private let maxStitchedHeightPx: Int = 24_000
     private var lastFrame: CGImage?
@@ -28,17 +39,20 @@ public final class VerticalImageStitcher: @unchecked Sendable {
     }
 
     public func append(frame: CGImage) -> AppendOutcome {
+        lock.lock()
+        defer { lock.unlock() }
+
         let (luma, lw, lh) = Self.extractDownsampledLuma(from: frame)
         guard lw >= 8, lh >= 12 else { return .staticFrame }
 
-        guard let existing = stitchedImage, let prevFrame = lastFrame else {
-            stitchedImage = frame
+        guard let existing = _stitchedImage, let prevFrame = lastFrame else {
+            _stitchedImage = frame
             lastFrame = frame
             lastFrameLuma = luma
             lastLumaW = lw
             lastLumaH = lh
-            frameCount = 1
-            consecutiveStaticFrames = 0
+            _frameCount = 1
+            _consecutiveStaticFrames = 0
             return .firstFrame(heightPx: frame.height)
         }
 
@@ -56,7 +70,7 @@ public final class VerticalImageStitcher: @unchecked Sendable {
             aRowStart: lh / 8, bRowStart: lh / 8, bandRows: (lh * 3) / 4
         )
         if zeroShiftError < 2.2 {
-            consecutiveStaticFrames += 1
+            _consecutiveStaticFrames += 1
             return .staticFrame
         }
 
@@ -98,7 +112,7 @@ public final class VerticalImageStitcher: @unchecked Sendable {
         let scaleY = Double(frame.height) / Double(lh)
         let rawDeltaPx = Int((Double(bestShift) * scaleY).rounded())
         guard rawDeltaPx >= 6 else {
-            consecutiveStaticFrames += 1
+            _consecutiveStaticFrames += 1
             return .staticFrame
         }
 
@@ -114,11 +128,11 @@ public final class VerticalImageStitcher: @unchecked Sendable {
             newStripHeightPx: clampedDelta,
             overlapBlendPx: min(8, clampedDelta / 2, prevFrame.height / 4)
         ) {
-            stitchedImage = merged
+            _stitchedImage = merged
             lastFrame = frame
             lastFrameLuma = luma
-            frameCount += 1
-            consecutiveStaticFrames = 0
+            _frameCount += 1
+            _consecutiveStaticFrames = 0
             return .stitched(deltaYPx: clampedDelta, totalHeightPx: merged.height)
         }
 

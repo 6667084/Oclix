@@ -282,6 +282,7 @@ public enum PresetCatalog {
             script: "find \"$OCLIX_DIR\" -maxdepth 2 -name '.DS_Store' -delete",
             runInTerminal: false,
             placement: .submenu,
+            contextScope: .foldersAndEmptySpace,
             isEnabled: true
         ),
         .init(
@@ -290,7 +291,64 @@ public enum PresetCatalog {
             script: "/usr/bin/python3 -I -m http.server 8000 --bind 127.0.0.1 --directory \"$OCLIX_DIR\"",
             runInTerminal: true,
             placement: .submenu,
+            contextScope: .foldersAndEmptySpace,
             isEnabled: false
+        )
+    ]
+
+    public struct ShellActionPreset: Identifiable, Sendable {
+        public let id: String
+        public let nameZh: String
+        public let nameEn: String
+        public let script: String
+        public let runInTerminal: Bool
+        public let contextScope: RightClickContextScope
+
+        public func localizedName(language: AppLanguage) -> String {
+            L10n.resolvedCode(for: language) == "zh-Hans" ? nameZh : nameEn
+        }
+    }
+
+    public static let shellActionPresets: [ShellActionPreset] = [
+        .init(
+            id: "preset-zip",
+            nameZh: "打包所选项目为 ZIP",
+            nameEn: "Compress Selected to ZIP",
+            script: "cd \"$OCLIX_DIR\" && /usr/bin/zip -r \"archive-$(date +%Y%m%d-%H%M%S).zip\" -- ${${(f)OCLIX_TARGETS}:t}",
+            runInTerminal: false,
+            contextScope: .itemsOnly
+        ),
+        .init(
+            id: "preset-sha256",
+            nameZh: "计算文件 SHA-256 并复制",
+            nameEn: "Compute & Copy File SHA-256",
+            script: "shasum -a 256 -- ${(f)OCLIX_TARGETS} | pbcopy",
+            runInTerminal: false,
+            contextScope: .filesOnly
+        ),
+        .init(
+            id: "preset-du",
+            nameZh: "终端查看目录占用大小",
+            nameEn: "Inspect Folder Disk Usage in Terminal",
+            script: "du -hd 1 \"$OCLIX_DIR\" 2>/dev/null | sort -hr | head -n 30",
+            runInTerminal: true,
+            contextScope: .foldersAndEmptySpace
+        ),
+        .init(
+            id: "preset-git-status",
+            nameZh: "终端查看 Git 状态",
+            nameEn: "Check Git Status in Terminal",
+            script: "cd \"$OCLIX_DIR\" && git status -sb && git log -n 5 --oneline",
+            runInTerminal: true,
+            contextScope: .foldersAndEmptySpace
+        ),
+        .init(
+            id: "preset-clean-dsstore",
+            nameZh: "清理当前目录 .DS_Store",
+            nameEn: "Clean .DS_Store in Folder",
+            script: "find \"$OCLIX_DIR\" -maxdepth 2 -name '.DS_Store' -delete",
+            runInTerminal: false,
+            contextScope: .foldersAndEmptySpace
         )
     ]
 

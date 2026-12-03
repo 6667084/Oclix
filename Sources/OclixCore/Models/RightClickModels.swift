@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum MenuIconStyle: String, Codable, CaseIterable, Sendable, Identifiable {
@@ -38,6 +39,108 @@ public enum ExternalAppContextMode: String, Codable, CaseIterable, Sendable, Ide
     case foldersOnly
 
     public var id: String { rawValue }
+}
+
+/// Fine-grained Finder context scope controlling where a right-click section or action appears.
+public enum RightClickContextScope: String, Codable, CaseIterable, Sendable, Identifiable {
+    case all
+    case emptySpaceOnly
+    case foldersAndEmptySpace
+    case itemsOnly
+    case filesOnly
+    case foldersOnly
+
+    public var id: String { rawValue }
+
+    public var localizationKey: String {
+        switch self {
+        case .all: return "rc.scope.all"
+        case .emptySpaceOnly: return "rc.scope.empty_space"
+        case .foldersAndEmptySpace: return "rc.scope.folders_and_empty"
+        case .itemsOnly: return "rc.scope.items_only"
+        case .filesOnly: return "rc.scope.files_only"
+        case .foldersOnly: return "rc.scope.folders_only"
+        }
+    }
+
+    public func matches(
+        hasExplicitItems: Bool,
+        allSelectedAreFolders: Bool,
+        allSelectedAreFiles: Bool,
+        isSidebar: Bool = false
+    ) -> Bool {
+        if isSidebar {
+            switch self {
+            case .all, .foldersAndEmptySpace, .foldersOnly:
+                return hasExplicitItems && allSelectedAreFolders
+            case .emptySpaceOnly, .itemsOnly, .filesOnly:
+                return false
+            }
+        }
+        switch self {
+        case .all:
+            return true
+        case .emptySpaceOnly:
+            return !hasExplicitItems
+        case .foldersAndEmptySpace:
+            return !hasExplicitItems || allSelectedAreFolders
+        case .itemsOnly:
+            return hasExplicitItems
+        case .filesOnly:
+            return hasExplicitItems && allSelectedAreFiles
+        case .foldersOnly:
+            return hasExplicitItems && allSelectedAreFolders
+        }
+    }
+}
+
+/// Shared protection list preventing destructive or hidden-attribute Finder operations on critical OS/user roots.
+public enum ProtectedPathPolicy {
+    /// Resolves the true user home directory via POSIX `getpwuid` so sandboxed extensions (whose
+    /// `FileManager.homeDirectoryForCurrentUser` points inside `~/Library/Containers/...`) apply the exact
+    /// same home-directory protection as the unsandboxed host app.
+    public static func realUserHomeDirectory() -> String {
+        if let pw = getpwuid(getuid()), let dirPtr = pw.pointee.pw_dir {
+            let path = String(cString: dirPtr)
+            if !path.isEmpty {
+                return URL(fileURLWithPath: path).standardizedFileURL.path
+            }
+        }
+        return FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+    }
+
+    public static func isProtectedSystemPath(_ url: URL) -> Bool {
+        let standardized = url.standardizedFileURL.path
+        let resolved = url.resolvingSymlinksInPath().standardizedFileURL.path
+        let realHome = realUserHomeDirectory()
+        let processHome = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+
+        var forbidden: Set<String> = [
+            "/", "/System", "/Applications", "/Library", "/Users", "/Volumes",
+            "/bin", "/sbin", "/usr", "/etc", "/var", "/private", "/private/var", "/private/etc",
+            realHome,
+            "\(realHome)/Desktop", "\(realHome)/Documents", "\(realHome)/Downloads", "\(realHome)/Library"
+        ]
+        if processHome != realHome {
+            forbidden.insert(processHome)
+            forbidden.insert("\(processHome)/Desktop")
+            forbidden.insert("\(processHome)/Documents")
+            forbidden.insert("\(processHome)/Downloads")
+            forbidden.insert("\(processHome)/Library")
+        }
+        if forbidden.contains(standardized) || forbidden.contains(resolved) {
+            return true
+        }
+        if let mounted = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: []) {
+            for vol in mounted {
+                let volPath = vol.standardizedFileURL.path
+                if standardized == volPath || resolved == volPath {
+                    return true
+                }
+            }
+        }
+        return false
+    }
 }
 
 public enum AppContextCapabilityDetector {
@@ -334,6 +437,7 @@ public struct CustomShellAction: Codable, Identifiable, Equatable, Sendable {
     public var script: String
     public var runInTerminal: Bool
     public var placement: MenuPlacement
+    public var contextScope: RightClickContextScope
     public var isEnabled: Bool
 
     public init(
@@ -342,6 +446,7 @@ public struct CustomShellAction: Codable, Identifiable, Equatable, Sendable {
         script: String,
         runInTerminal: Bool = false,
         placement: MenuPlacement = .submenu,
+        contextScope: RightClickContextScope = .all,
         isEnabled: Bool = true
     ) {
         self.id = id
@@ -349,7 +454,23 @@ public struct CustomShellAction: Codable, Identifiable, Equatable, Sendable {
         self.script = script
         self.runInTerminal = runInTerminal
         self.placement = placement
+        self.contextScope = contextScope
         self.isEnabled = isEnabled
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, script, runInTerminal, placement, contextScope, isEnabled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        name = try c.decode(String.self, forKey: .name)
+        script = try c.decode(String.self, forKey: .script)
+        runInTerminal = try c.decodeIfPresent(Bool.self, forKey: .runInTerminal) ?? false
+        placement = try c.decodeIfPresent(MenuPlacement.self, forKey: .placement) ?? .submenu
+        contextScope = try c.decodeIfPresent(RightClickContextScope.self, forKey: .contextScope) ?? .all
+        isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
     }
 }
 
@@ -448,11 +569,39 @@ public struct BuiltInActionConfig: Codable, Identifiable, Equatable, Sendable {
     public var kind: BuiltInActionKind
     public var isEnabled: Bool
     public var placement: MenuPlacement
+    public var customTitle: String?
 
-    public init(kind: BuiltInActionKind, isEnabled: Bool = true, placement: MenuPlacement = .topLevel) {
+    public init(
+        kind: BuiltInActionKind,
+        isEnabled: Bool = true,
+        placement: MenuPlacement = .topLevel,
+        customTitle: String? = nil
+    ) {
         self.kind = kind
         self.isEnabled = isEnabled
         self.placement = placement
+        let trimmed = customTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.customTitle = (trimmed?.isEmpty == false) ? trimmed : nil
+    }
+
+    public func resolvedDisplayTitle(language: AppLanguage, fallbackKey: String? = nil) -> String {
+        if let custom = customTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            return custom
+        }
+        return L10n.tr(fallbackKey ?? kind.localizationKey, language: language)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case kind, isEnabled, placement, customTitle
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try c.decode(BuiltInActionKind.self, forKey: .kind)
+        isEnabled = try c.decode(Bool.self, forKey: .isEnabled)
+        placement = try c.decode(MenuPlacement.self, forKey: .placement)
+        let rawTitle = try c.decodeIfPresent(String.self, forKey: .customTitle)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        customTitle = (rawTitle?.isEmpty == false) ? rawTitle : nil
     }
 }
 
@@ -462,7 +611,7 @@ private struct LossyBuiltInActionConfig: Decodable {
     let value: BuiltInActionConfig?
 
     private enum CodingKeys: String, CodingKey {
-        case kind, isEnabled, placement
+        case kind, isEnabled, placement, customTitle
     }
 
     init(from decoder: Decoder) throws {
@@ -470,19 +619,43 @@ private struct LossyBuiltInActionConfig: Decodable {
         let rawKind = try c.decode(String.self, forKey: .kind)
         let isEnabled = try c.decode(Bool.self, forKey: .isEnabled)
         let placement = try c.decode(MenuPlacement.self, forKey: .placement)
+        let customTitle = try c.decodeIfPresent(String.self, forKey: .customTitle)
         if let kind = BuiltInActionKind(rawValue: rawKind) {
-            self.value = BuiltInActionConfig(kind: kind, isEnabled: isEnabled, placement: placement)
+            self.value = BuiltInActionConfig(kind: kind, isEnabled: isEnabled, placement: placement, customTitle: customTitle)
         } else {
             self.value = nil
         }
     }
 }
 
+/// Lossy decoder for `[BuiltInActionKind]` that skips retired legacy keys.
+private struct LossyBuiltInActionKind: Decodable {
+    let value: BuiltInActionKind?
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self.value = BuiltInActionKind(rawValue: raw)
+    }
+}
+
+/// Lossy decoder for `[RightClickSectionKind]` that skips unknown section keys.
+private struct LossyRightClickSectionKind: Decodable {
+    let value: RightClickSectionKind?
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self.value = RightClickSectionKind(rawValue: raw)
+    }
+}
+
 public struct RightClickSettings: Codable, Equatable, Sendable {
     public var iconStyle: MenuIconStyle
     public var sectionOrder: [RightClickSectionKind]
+    /// Sections explicitly removed/hidden by the user (empty by default).
+    public var disabledSections: [RightClickSectionKind]
+    /// Built-in actions explicitly removed by the user (empty by default; can be re-added anytime).
+    public var removedBuiltInActions: [BuiltInActionKind]
     public var newFilePlacement: MenuPlacement
     public var quickFoldersPlacement: MenuPlacement
+    public var quickFoldersScope: RightClickContextScope
     public var customShellPlacement: MenuPlacement
     public var hasScannedInitialApps: Bool
     public var externalApps: [ExternalAppItem]
@@ -494,8 +667,11 @@ public struct RightClickSettings: Codable, Equatable, Sendable {
     public init(
         iconStyle: MenuIconStyle = .original,
         sectionOrder: [RightClickSectionKind] = RightClickSectionKind.defaultOrder,
+        disabledSections: [RightClickSectionKind] = [],
+        removedBuiltInActions: [BuiltInActionKind] = [],
         newFilePlacement: MenuPlacement = .topLevel,
         quickFoldersPlacement: MenuPlacement = .submenu,
+        quickFoldersScope: RightClickContextScope = .emptySpaceOnly,
         customShellPlacement: MenuPlacement = .submenu,
         hasScannedInitialApps: Bool = false,
         externalApps: [ExternalAppItem] = [],
@@ -506,19 +682,24 @@ public struct RightClickSettings: Codable, Equatable, Sendable {
     ) {
         self.iconStyle = iconStyle
         self.sectionOrder = RightClickSectionKind.normalize(sectionOrder)
+        self.disabledSections = Self.deduplicateSections(disabledSections)
+        let dedupRemoved = Self.deduplicateBuiltIns(removedBuiltInActions)
+        self.removedBuiltInActions = dedupRemoved
         self.newFilePlacement = newFilePlacement
         self.quickFoldersPlacement = quickFoldersPlacement
+        self.quickFoldersScope = quickFoldersScope
         self.customShellPlacement = customShellPlacement
         self.hasScannedInitialApps = hasScannedInitialApps
         self.externalApps = externalApps
         self.fileTemplates = fileTemplates
         self.quickFolders = quickFolders
         self.customShellActions = customShellActions
-        self.builtInActions = Self.ensureAllBuiltInActions(builtInActions)
+        self.builtInActions = Self.ensureAllBuiltInActions(builtInActions, excluding: dedupRemoved)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case iconStyle, sectionOrder, newFilePlacement, quickFoldersPlacement, customShellPlacement
+        case iconStyle, sectionOrder, disabledSections, removedBuiltInActions
+        case newFilePlacement, quickFoldersPlacement, quickFoldersScope, customShellPlacement
         case hasScannedInitialApps, externalApps, fileTemplates, quickFolders
         case customShellActions, builtInActions
     }
@@ -526,10 +707,16 @@ public struct RightClickSettings: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         iconStyle = try c.decodeIfPresent(MenuIconStyle.self, forKey: .iconStyle) ?? .original
-        let decodedOrder = try c.decodeIfPresent([RightClickSectionKind].self, forKey: .sectionOrder) ?? RightClickSectionKind.defaultOrder
+        let decodedOrder = try c.decodeIfPresent([LossyRightClickSectionKind].self, forKey: .sectionOrder)?.compactMap(\.value)
+            ?? RightClickSectionKind.defaultOrder
         sectionOrder = RightClickSectionKind.normalize(decodedOrder)
+        let decodedDisabled = try c.decodeIfPresent([LossyRightClickSectionKind].self, forKey: .disabledSections)?.compactMap(\.value) ?? []
+        disabledSections = Self.deduplicateSections(decodedDisabled)
+        let decodedRemoved = try c.decodeIfPresent([LossyBuiltInActionKind].self, forKey: .removedBuiltInActions)?.compactMap(\.value) ?? []
+        removedBuiltInActions = Self.deduplicateBuiltIns(decodedRemoved)
         newFilePlacement = try c.decodeIfPresent(MenuPlacement.self, forKey: .newFilePlacement) ?? .topLevel
         quickFoldersPlacement = try c.decodeIfPresent(MenuPlacement.self, forKey: .quickFoldersPlacement) ?? .submenu
+        quickFoldersScope = try c.decodeIfPresent(RightClickContextScope.self, forKey: .quickFoldersScope) ?? .emptySpaceOnly
         customShellPlacement = try c.decodeIfPresent(MenuPlacement.self, forKey: .customShellPlacement) ?? .submenu
         externalApps = try c.decodeIfPresent([ExternalAppItem].self, forKey: .externalApps) ?? []
         hasScannedInitialApps = try c.decodeIfPresent(Bool.self, forKey: .hasScannedInitialApps) ?? !externalApps.isEmpty
@@ -542,19 +729,81 @@ public struct RightClickSettings: Codable, Equatable, Sendable {
         } else {
             decodedBuiltIns = PresetCatalog.defaultBuiltInActions
         }
-        builtInActions = Self.ensureAllBuiltInActions(decodedBuiltIns)
+        builtInActions = Self.ensureAllBuiltInActions(decodedBuiltIns, excluding: removedBuiltInActions)
     }
 
-    public static func ensureAllBuiltInActions(_ existing: [BuiltInActionConfig]) -> [BuiltInActionConfig] {
+    public func isSectionEnabled(_ section: RightClickSectionKind) -> Bool {
+        !disabledSections.contains(section)
+    }
+
+    public var activeSectionsInOrder: [RightClickSectionKind] {
+        let hidden = Set(disabledSections)
+        return RightClickSectionKind.normalize(sectionOrder).filter { !hidden.contains($0) }
+    }
+
+    public var hiddenSections: [RightClickSectionKind] {
+        let hidden = Set(disabledSections)
+        return RightClickSectionKind.normalize(sectionOrder).filter { hidden.contains($0) }
+    }
+
+    public var missingBuiltInActionKinds: [BuiltInActionKind] {
+        let present = Set(builtInActions.map(\.kind))
+        return PresetCatalog.defaultBuiltInActions.map(\.kind).filter { !present.contains($0) }
+    }
+
+    public mutating func removeSection(_ section: RightClickSectionKind) {
+        if !disabledSections.contains(section) {
+            disabledSections.append(section)
+        }
+    }
+
+    public mutating func restoreSection(_ section: RightClickSectionKind) {
+        disabledSections.removeAll { $0 == section }
+        if !sectionOrder.contains(section) {
+            sectionOrder.append(section)
+        }
+        sectionOrder = RightClickSectionKind.normalize(sectionOrder)
+    }
+
+    public mutating func removeBuiltInAction(_ kind: BuiltInActionKind) {
+        builtInActions.removeAll { $0.kind == kind }
+        if !removedBuiltInActions.contains(kind) {
+            removedBuiltInActions.append(kind)
+        }
+    }
+
+    public mutating func restoreBuiltInAction(_ kind: BuiltInActionKind) {
+        removedBuiltInActions.removeAll { $0 == kind }
+        guard !builtInActions.contains(where: { $0.kind == kind }) else { return }
+        let def = PresetCatalog.defaultBuiltInActions.first(where: { $0.kind == kind })
+            ?? BuiltInActionConfig(kind: kind, isEnabled: true, placement: .submenu)
+        builtInActions.append(def)
+    }
+
+    public static func ensureAllBuiltInActions(
+        _ existing: [BuiltInActionConfig],
+        excluding removed: [BuiltInActionKind] = []
+    ) -> [BuiltInActionConfig] {
+        let removedSet = Set(removed)
         var result: [BuiltInActionConfig] = []
         var seen = Set<BuiltInActionKind>()
-        for item in existing where seen.insert(item.kind).inserted {
+        for item in existing where !removedSet.contains(item.kind) && seen.insert(item.kind).inserted {
             result.append(item)
         }
-        for def in PresetCatalog.defaultBuiltInActions where seen.insert(def.kind).inserted {
+        for def in PresetCatalog.defaultBuiltInActions where !removedSet.contains(def.kind) && seen.insert(def.kind).inserted {
             result.append(def)
         }
         return result
+    }
+
+    private static func deduplicateSections(_ raw: [RightClickSectionKind]) -> [RightClickSectionKind] {
+        var seen = Set<RightClickSectionKind>()
+        return raw.filter { seen.insert($0).inserted }
+    }
+
+    private static func deduplicateBuiltIns(_ raw: [BuiltInActionKind]) -> [BuiltInActionKind] {
+        var seen = Set<BuiltInActionKind>()
+        return raw.filter { seen.insert($0).inserted }
     }
 }
 
@@ -606,10 +855,23 @@ public struct FinderMenuAppDescriptor: Codable, Equatable, Sendable, Identifiabl
 public struct FinderMenuSimpleDescriptor: Codable, Equatable, Sendable, Identifiable {
     public var id: String
     public var title: String
+    public var contextScope: RightClickContextScope?
 
-    public init(id: String, title: String) {
+    public init(id: String, title: String, contextScope: RightClickContextScope? = nil) {
         self.id = id
         self.title = title
+        self.contextScope = contextScope
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, contextScope
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        contextScope = try c.decodeIfPresent(RightClickContextScope.self, forKey: .contextScope)
     }
 }
 
@@ -622,8 +884,10 @@ public struct FinderMenuSnapshot: Codable, Equatable, Sendable {
     public var language: AppLanguage
     public var iconStyle: MenuIconStyle
     public var sectionOrder: [RightClickSectionKind]
+    public var disabledSections: [RightClickSectionKind]
     public var newFilePlacement: MenuPlacement
     public var quickFoldersPlacement: MenuPlacement
+    public var quickFoldersScope: RightClickContextScope
     public var customShellPlacement: MenuPlacement
     public var externalApps: [FinderMenuAppDescriptor]
     public var fileTemplates: [FinderMenuSimpleDescriptor]
@@ -639,8 +903,10 @@ public struct FinderMenuSnapshot: Codable, Equatable, Sendable {
         language: AppLanguage,
         iconStyle: MenuIconStyle,
         sectionOrder: [RightClickSectionKind] = RightClickSectionKind.defaultOrder,
+        disabledSections: [RightClickSectionKind] = [],
         newFilePlacement: MenuPlacement,
         quickFoldersPlacement: MenuPlacement,
+        quickFoldersScope: RightClickContextScope = .emptySpaceOnly,
         customShellPlacement: MenuPlacement,
         externalApps: [FinderMenuAppDescriptor],
         fileTemplates: [FinderMenuSimpleDescriptor],
@@ -655,8 +921,10 @@ public struct FinderMenuSnapshot: Codable, Equatable, Sendable {
         self.language = language
         self.iconStyle = iconStyle
         self.sectionOrder = RightClickSectionKind.normalize(sectionOrder)
+        self.disabledSections = disabledSections
         self.newFilePlacement = newFilePlacement
         self.quickFoldersPlacement = quickFoldersPlacement
+        self.quickFoldersScope = quickFoldersScope
         self.customShellPlacement = customShellPlacement
         self.externalApps = externalApps
         self.fileTemplates = fileTemplates
@@ -667,8 +935,8 @@ public struct FinderMenuSnapshot: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case isEnabled, enableOCRBridge, enableTranslateBridge, language, iconStyle, sectionOrder
-        case newFilePlacement, quickFoldersPlacement, customShellPlacement
+        case isEnabled, enableOCRBridge, enableTranslateBridge, language, iconStyle, sectionOrder, disabledSections
+        case newFilePlacement, quickFoldersPlacement, quickFoldersScope, customShellPlacement
         case externalApps, fileTemplates, quickFolders, customShellActions, builtInActions, updatedAt
     }
 
@@ -679,10 +947,13 @@ public struct FinderMenuSnapshot: Codable, Equatable, Sendable {
         enableTranslateBridge = try c.decode(Bool.self, forKey: .enableTranslateBridge)
         language = try c.decode(AppLanguage.self, forKey: .language)
         iconStyle = try c.decode(MenuIconStyle.self, forKey: .iconStyle)
-        let rawOrder = try c.decodeIfPresent([RightClickSectionKind].self, forKey: .sectionOrder) ?? RightClickSectionKind.defaultOrder
+        let rawOrder = try c.decodeIfPresent([LossyRightClickSectionKind].self, forKey: .sectionOrder)?.compactMap(\.value)
+            ?? RightClickSectionKind.defaultOrder
         sectionOrder = RightClickSectionKind.normalize(rawOrder)
+        disabledSections = try c.decodeIfPresent([LossyRightClickSectionKind].self, forKey: .disabledSections)?.compactMap(\.value) ?? []
         newFilePlacement = try c.decode(MenuPlacement.self, forKey: .newFilePlacement)
         quickFoldersPlacement = try c.decode(MenuPlacement.self, forKey: .quickFoldersPlacement)
+        quickFoldersScope = try c.decodeIfPresent(RightClickContextScope.self, forKey: .quickFoldersScope) ?? .emptySpaceOnly
         customShellPlacement = try c.decode(MenuPlacement.self, forKey: .customShellPlacement)
         externalApps = try c.decode([FinderMenuAppDescriptor].self, forKey: .externalApps)
         fileTemplates = try c.decode([FinderMenuSimpleDescriptor].self, forKey: .fileTemplates)
@@ -702,8 +973,10 @@ public struct FinderMenuSnapshot: Codable, Equatable, Sendable {
             language: .system,
             iconStyle: .monochrome,
             sectionOrder: RightClickSectionKind.defaultOrder,
+            disabledSections: [],
             newFilePlacement: .submenu,
             quickFoldersPlacement: .submenu,
+            quickFoldersScope: .emptySpaceOnly,
             customShellPlacement: .submenu,
             externalApps: [],
             fileTemplates: [],

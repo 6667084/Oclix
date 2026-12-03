@@ -38,7 +38,8 @@ public final class FinderActionExecutor {
 
         switch request.command {
         case .openWithApp:
-            guard let appID = request.itemId,
+            guard settings.rightClick.isSectionEnabled(.externalApps),
+                  let appID = request.itemId,
                   let app = settings.rightClick.externalApps.first(where: { $0.id == appID && $0.isEnabled }) else {
                 return (false, "App action disabled or not found")
             }
@@ -46,7 +47,8 @@ public final class FinderActionExecutor {
             return (true, nil)
 
         case .createNewFile:
-            guard let tplID = request.itemId,
+            guard settings.rightClick.isSectionEnabled(.newFile),
+                  let tplID = request.itemId,
                   let template = settings.rightClick.fileTemplates.first(where: { $0.id == tplID && $0.isEnabled }),
                   let dir = directoryURL else {
                 return (false, "Template disabled or directory missing")
@@ -72,7 +74,7 @@ public final class FinderActionExecutor {
             return (true, nil)
 
         case .copyFileName:
-            guard isBuiltInEnabled(.copyFileName, in: settings), request.isFromItemSelection else {
+            guard isBuiltInEnabled(.copyFileName, in: settings), request.isFromItemSelection, !urls.isEmpty else {
                 return (false, "Action disabled or no items selected")
             }
             copyPaths(urls, fileNameOnly: true, language: settings.language)
@@ -105,6 +107,10 @@ public final class FinderActionExecutor {
             guard isBuiltInEnabled(.toggleHidden, in: settings), request.isFromItemSelection, !urls.isEmpty else {
                 return (false, "Toggle hidden disabled or missing explicit item selection")
             }
+            if let blocked = urls.first(where: { Self.isProtectedSystemPath($0) }) {
+                onToastMessage?(L10n.tr("rc.delete_protected", language: settings.language, blocked.path), true)
+                return (false, "Protected system or volume root path blocked")
+            }
             let parentDirs = uniqueParentDirectories(for: urls)
             if requiresFolderAuthorizationPrompt(for: parentDirs, settings: settings) {
                 let lang = settings.language
@@ -121,7 +127,8 @@ public final class FinderActionExecutor {
             return (true, nil)
 
         case .openQuickFolder:
-            guard let folderID = request.itemId,
+            guard settings.rightClick.isSectionEnabled(.quickFolders),
+                  let folderID = request.itemId,
                   let folder = settings.rightClick.quickFolders.first(where: { $0.id == folderID && $0.isEnabled }) else {
                 return (false, "Quick folder disabled or not found")
             }
@@ -137,6 +144,10 @@ public final class FinderActionExecutor {
             guard isBuiltInEnabled(.airDrop, in: settings), request.isFromItemSelection, !urls.isEmpty else {
                 return (false, "AirDrop disabled or no items selected")
             }
+            if let blocked = urls.first(where: { Self.isProtectedSystemPath($0) }) {
+                onToastMessage?(L10n.tr("rc.delete_protected", language: settings.language, blocked.path), true)
+                return (false, "Protected system or volume root path blocked")
+            }
             if let service = NSSharingService(named: .sendViaAirDrop), service.canPerform(withItems: urls) {
                 service.perform(withItems: urls)
                 return (true, nil)
@@ -146,11 +157,20 @@ public final class FinderActionExecutor {
             }
 
         case .runCustomShell:
-            guard let shellID = request.itemId,
+            guard settings.rightClick.isSectionEnabled(.customShell),
+                  let shellID = request.itemId,
                   let action = settings.rightClick.customShellActions.first(where: { $0.id == shellID && $0.isEnabled }) else {
                 return (false, "Shell action disabled or not found")
             }
-            let targetDir = directoryURL ?? FileManager.default.homeDirectoryForCurrentUser
+            let effectiveDir: URL?
+            if (action.contextScope == .foldersAndEmptySpace || action.contextScope == .foldersOnly),
+               urls.count == 1,
+               isDirectory(urls[0]) {
+                effectiveDir = urls[0]
+            } else {
+                effectiveDir = directoryURL
+            }
+            let targetDir = effectiveDir ?? FileManager.default.homeDirectoryForCurrentUser
             if requiresFolderAuthorizationPrompt(for: [targetDir], settings: settings) {
                 let lang = settings.language
                 Task { @MainActor [weak self] in
@@ -161,7 +181,7 @@ public final class FinderActionExecutor {
                 }
                 return (true, nil)
             }
-            runShellAction(action, targets: urls, directory: directoryURL)
+            runShellAction(action, targets: urls, directory: targetDir)
             return (true, nil)
 
         case .ocrFiles:
@@ -185,7 +205,9 @@ public final class FinderActionExecutor {
     }
 
     private func isBuiltInEnabled(_ kind: BuiltInActionKind, in settings: OclixSettings) -> Bool {
-        settings.rightClick.builtInActions.first(where: { $0.kind == kind })?.isEnabled ?? false
+        let requiredSection: RightClickSectionKind = (kind == .ocrImage || kind == .translateImage) ? .visualBridge : .builtInActions
+        guard settings.rightClick.isSectionEnabled(requiredSection) else { return false }
+        return settings.rightClick.builtInActions.first(where: { $0.kind == kind })?.isEnabled ?? false
     }
 
     // MARK: - Open With External App
@@ -473,29 +495,7 @@ public final class FinderActionExecutor {
     // MARK: - Protected Permanent Delete (Always Confirmed on Host)
 
     public nonisolated static func isProtectedSystemPath(_ url: URL) -> Bool {
-        let standardized = url.standardizedFileURL.path
-        let resolved = url.resolvingSymlinksInPath().standardizedFileURL.path
-        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
-
-        let forbidden: Set<String> = [
-            "/", "/System", "/Applications", "/Library", "/Users", "/Volumes",
-            "/bin", "/sbin", "/usr", "/etc", "/var", "/private", "/private/var", "/private/etc",
-            home,
-            "\(home)/Desktop", "\(home)/Documents", "\(home)/Downloads", "\(home)/Library"
-        ]
-        if forbidden.contains(standardized) || forbidden.contains(resolved) {
-            return true
-        }
-        // Protect mounted volume root directories (/Volumes/<Name>)
-        if let mounted = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: []) {
-            for vol in mounted {
-                let volPath = vol.standardizedFileURL.path
-                if standardized == volPath || resolved == volPath {
-                    return true
-                }
-            }
-        }
-        return false
+        ProtectedPathPolicy.isProtectedSystemPath(url)
     }
 
     private struct FileIdentitySnapshot: Sendable {

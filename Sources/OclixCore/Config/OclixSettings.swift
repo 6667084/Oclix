@@ -337,9 +337,10 @@ public struct OclixSettings: Codable, Equatable, Sendable {
     public var launchAtLogin: Bool
     public var hasCompletedOnboarding: Bool
 
-    // Auto-updates & External Automation Safety
+    // Auto-updates, Global Network Proxy & External Automation Safety
     public var autoCheckUpdates: Bool
     public var updateMirrorPrefix: String
+    public var networkProxy: NetworkProxyConfig
     public var allowExternalSensitiveURLActions: Bool
 
     // Disk Access Policy (Full Disk Access vs Specific Authorized Folders)
@@ -372,6 +373,7 @@ public struct OclixSettings: Codable, Equatable, Sendable {
         hasCompletedOnboarding: Bool = false,
         autoCheckUpdates: Bool = true,
         updateMirrorPrefix: String = "https://gh-proxy.com/",
+        networkProxy: NetworkProxyConfig? = nil,
         allowExternalSensitiveURLActions: Bool = false,
         diskAccessMode: DiskAccessMode = .fullDiskAccess,
         authorizedFolders: [AuthorizedFolderEntry] = [],
@@ -393,6 +395,11 @@ public struct OclixSettings: Codable, Equatable, Sendable {
         self.hasCompletedOnboarding = hasCompletedOnboarding
         self.autoCheckUpdates = autoCheckUpdates
         self.updateMirrorPrefix = updateMirrorPrefix
+        let resolvedProxy = networkProxy ?? NetworkProxyConfig(
+            mode: translation.onlineConfig.proxyMode,
+            customProxyURL: translation.onlineConfig.customProxyURL
+        )
+        self.networkProxy = resolvedProxy
         self.allowExternalSensitiveURLActions = allowExternalSensitiveURLActions
         self.diskAccessMode = diskAccessMode
         self.authorizedFolders = authorizedFolders
@@ -404,12 +411,15 @@ public struct OclixSettings: Codable, Equatable, Sendable {
         self.shortcuts = shortcuts
         self.rightClick = rightClick
         self.ocr = ocr
-        self.translation = translation
+        var syncedTranslation = translation
+        syncedTranslation.onlineConfig.proxyMode = resolvedProxy.mode
+        syncedTranslation.onlineConfig.customProxyURL = resolvedProxy.customProxyURL
+        self.translation = syncedTranslation
     }
 
     private enum CodingKeys: String, CodingKey {
         case version, language, appearance, showDockIcon, launchAtLogin, hasCompletedOnboarding
-        case autoCheckUpdates, updateMirrorPrefix, allowExternalSensitiveURLActions
+        case autoCheckUpdates, updateMirrorPrefix, networkProxy, allowExternalSensitiveURLActions
         case diskAccessMode, authorizedFolders
         case enableRightClickModule, enableOCRModule, enableTranslationModule
         case saveHistory, historyRetentionDays, shortcuts, rightClick, ocr, translation
@@ -433,10 +443,27 @@ public struct OclixSettings: Codable, Equatable, Sendable {
         enableTranslationModule = try c.decodeIfPresent(Bool.self, forKey: .enableTranslationModule) ?? true
         saveHistory = try c.decodeIfPresent(Bool.self, forKey: .saveHistory) ?? true
         historyRetentionDays = try c.decodeIfPresent(Int.self, forKey: .historyRetentionDays) ?? 30
-        shortcuts = try c.decodeIfPresent([ShortcutAction: KeyCombo].self, forKey: .shortcuts) ?? OclixSettings.defaultShortcuts
+        shortcuts = try c.decodeIfPresent(LossyShortcutMap.self, forKey: .shortcuts)?.value ?? OclixSettings.defaultShortcuts
         rightClick = try c.decodeIfPresent(RightClickSettings.self, forKey: .rightClick) ?? RightClickSettings()
         ocr = try c.decodeIfPresent(OCRSettings.self, forKey: .ocr) ?? OCRSettings()
-        translation = try c.decodeIfPresent(TranslationSettings.self, forKey: .translation) ?? TranslationSettings()
+        var decodedTranslation = try c.decodeIfPresent(TranslationSettings.self, forKey: .translation) ?? TranslationSettings()
+        if let topProxy = try c.decodeIfPresent(NetworkProxyConfig.self, forKey: .networkProxy) {
+            networkProxy = topProxy
+            decodedTranslation.onlineConfig.proxyMode = topProxy.mode
+            decodedTranslation.onlineConfig.customProxyURL = topProxy.customProxyURL
+        } else {
+            // Seamless migration from v1.3–v1.4.3 settings where proxy lived inside translation.onlineConfig
+            networkProxy = NetworkProxyConfig(
+                mode: decodedTranslation.onlineConfig.proxyMode,
+                customProxyURL: decodedTranslation.onlineConfig.customProxyURL
+            )
+        }
+        translation = decodedTranslation
+    }
+
+    public mutating func syncNetworkProxyToTranslation() {
+        translation.onlineConfig.proxyMode = networkProxy.mode
+        translation.onlineConfig.customProxyURL = networkProxy.customProxyURL
     }
 
     public static var defaultShortcuts: [ShortcutAction: KeyCombo] {
@@ -457,8 +484,10 @@ public struct OclixSettings: Codable, Equatable, Sendable {
             language: language,
             iconStyle: rightClick.iconStyle,
             sectionOrder: RightClickSectionKind.normalize(rightClick.sectionOrder),
+            disabledSections: rightClick.disabledSections,
             newFilePlacement: rightClick.newFilePlacement,
             quickFoldersPlacement: rightClick.quickFoldersPlacement,
+            quickFoldersScope: rightClick.quickFoldersScope,
             customShellPlacement: rightClick.customShellPlacement,
             externalApps: rightClick.externalApps
                 .filter(\.isEnabled)
@@ -487,7 +516,7 @@ public struct OclixSettings: Codable, Equatable, Sendable {
             customShellActions: rightClick.customShellActions
                 .filter(\.isEnabled)
                 .map {
-                    FinderMenuSimpleDescriptor(id: $0.id, title: $0.name)
+                    FinderMenuSimpleDescriptor(id: $0.id, title: $0.name, contextScope: $0.contextScope)
                 },
             builtInActions: rightClick.builtInActions
         )

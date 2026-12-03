@@ -20,7 +20,8 @@ let package = Package(
                 .swiftLanguageMode(.v6)
             ],
             linkerSettings: [
-                .linkedFramework("Security")
+                .linkedFramework("Security"),
+                .linkedFramework("CFNetwork")
             ]
         ),
         .executableTarget(

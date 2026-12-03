@@ -361,13 +361,17 @@ public final class SharedConfigStore: @unchecked Sendable {
         if KeychainSecretStore.validatedOrigin(forEndpoint: copy.translation.onlineConfig.openAIEndpoint) == nil {
             copy.translation.onlineConfig.openAIEndpoint = "https://api.openai.com/v1/chat/completions"
         }
-        // Never allow embedded credentials (`user:pass@`) inside custom proxy strings on disk
-        let rawProxy = copy.translation.onlineConfig.customProxyURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Keep top-level networkProxy as single source of truth (legacy migration already happens in
+        // `OclixSettings.init(from:)`), strip credential-bearing strings, and sync legacy translation fields.
+        var sanitizedProxy = copy.networkProxy
+        let rawProxy = sanitizedProxy.customProxyURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if !rawProxy.isEmpty && TranslationProxyEndpoint.parse(rawProxy) == nil {
             if rawProxy.contains("@") || rawProxy.contains("?") || rawProxy.contains("#") {
-                copy.translation.onlineConfig.customProxyURL = ""
+                sanitizedProxy.customProxyURL = ""
             }
         }
+        copy.networkProxy = sanitizedProxy
+        copy.syncNetworkProxyToTranslation()
         return copy
     }
 
@@ -534,12 +538,15 @@ public final class SharedConfigStore: @unchecked Sendable {
                 importedSettings.translation.enabledEngines = [.appleOffline]
                 resetOnlineEngine = true
             }
-            if importedSettings.translation.onlineConfig.proxyMode == .custom {
+            if importedSettings.networkProxy.mode == .custom || importedSettings.translation.onlineConfig.proxyMode == .custom {
+                importedSettings.networkProxy.mode = .system
                 importedSettings.translation.onlineConfig.proxyMode = .system
                 resetOnlineEngine = true
             }
-            // Always strip any imported customProxyURL even if proxyMode was .system/.direct
+            // Always strip any imported customProxyURL even if proxyMode was .system/.direct, and reset custom mirror prefix
+            importedSettings.networkProxy.customProxyURL = ""
             importedSettings.translation.onlineConfig.customProxyURL = ""
+            importedSettings.updateMirrorPrefix = ""
             for idx in importedSettings.rightClick.customShellActions.indices {
                 importedSettings.rightClick.customShellActions[idx].isEnabled = false
             }

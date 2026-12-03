@@ -13,16 +13,16 @@ public final class CaptureToolbarState: ObservableObject {
 
     // Shared annotation styling
     @Published public var strokeHex: String = "#FF3B30"
-    @Published public var lineWidth: CGFloat = 3.0
+    @Published public var lineWidth: CGFloat = 3.5
 
-    // Text tool styling (calls curated installed macOS system font families — zero 300-item Picker lag)
-    @Published public var fontFamily: String = "" // "" = System Default
-    @Published public var fontSize: CGFloat = 20.0
+    // Text tool styling (clean WeChat-style size + color, no bloated font/format clutter)
+    @Published public var fontFamily: String = "" // System font
+    @Published public var fontSize: CGFloat = 22.0
     @Published public var isUnderlined: Bool = false
 
     // Emoji sticker styling
     @Published public var selectedEmoji: String = "👍"
-    @Published public var emojiSize: CGFloat = 36.0
+    @Published public var emojiSize: CGFloat = 42.0
 
     // Mosaic styling
     @Published public var mosaicStyle: MosaicStyle = .pixelate
@@ -31,44 +31,9 @@ public final class CaptureToolbarState: ObservableObject {
     // Sequence number counter
     @Published public var nextSequenceNumber: Int = 1
 
-    public let systemFontFamilies: [String]
-
-    /// Cached once per process so starting screenshot capture or toggling the Text tool never enumerates
-    /// 300+ system fonts synchronously on the main thread.
-    private static let cachedCuratedFontFamilies: [String] = {
-        let installed = Set(NSFontManager.shared.availableFontFamilies)
-        let preferredOrder = [
-            "PingFang SC",
-            "Hiragino Sans GB",
-            "Songti SC",
-            "Kaiti SC",
-            "Heiti SC",
-            "Helvetica Neue",
-            "Avenir Next",
-            "Arial",
-            "Georgia",
-            "Times New Roman",
-            "Menlo",
-            "Monaco",
-            "Courier New",
-            "Optima",
-            "Futura",
-            "Verdana",
-            "Trebuchet MS",
-            "Marker Felt",
-            "Chalkboard SE"
-        ]
-        var result = preferredOrder.filter { installed.contains($0) }
-        if result.isEmpty {
-            result = installed.sorted().prefix(20).map { $0 }
-        }
-        return result
-    }()
-
     public init(activeTool: AnnotationTool = .none, canUndo: Bool = false) {
         self.activeTool = activeTool
         self.canUndo = canUndo
-        self.systemFontFamilies = Self.cachedCuratedFontFamilies
     }
 }
 
@@ -89,6 +54,13 @@ public struct CaptureToolbarView: View {
     public let onCopy: () -> Void
     public let onSave: () -> Void
     public let onCancel: () -> Void
+
+    private static let textSizePresets: [(key: String, size: CGFloat)] = [
+        ("capture.text.size.small", 16.0),
+        ("capture.text.size.medium", 22.0),
+        ("capture.text.size.large", 30.0),
+        ("capture.text.size.xlarge", 42.0)
+    ]
 
     public init(
         language: AppLanguage,
@@ -127,7 +99,7 @@ public struct CaptureToolbarView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .center, spacing: 6) {
+        VStack(alignment: .center, spacing: 8) {
             if state.secondaryBarAbovePrimary && state.activeTool != .none {
                 secondaryOptionsCard
             }
@@ -142,20 +114,21 @@ public struct CaptureToolbarView: View {
         .padding(14)
     }
 
+    // WeChat-inspired spacious, high-clarity screenshot toolbar (36x34pt touch/click targets, 17pt symbols)
     private var primaryToolbarRow: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 5) {
             toolButton(tool: .rectangle, symbol: "rectangle", help: L10n.tr("capture.rect", language: language))
             toolButton(tool: .ellipse, symbol: "circle", help: L10n.tr("capture.ellipse", language: language))
             toolButton(tool: .arrow, symbol: "arrow.up.right", help: L10n.tr("capture.arrow", language: language))
             toolButton(tool: .line, symbol: "line.diagonal", help: L10n.tr("capture.line", language: language))
             toolButton(tool: .pen, symbol: "pencil.tip", help: L10n.tr("capture.pen", language: language))
-            toolButton(tool: .highlighter, symbol: "highlighter", help: L10n.tr("capture.highlighter", language: language))
-            toolButton(tool: .number, symbol: "1.circle", help: L10n.tr("capture.number", language: language))
-            toolButton(tool: .text, symbol: "textformat", help: L10n.tr("capture.text", language: language))
-            toolButton(tool: .emoji, symbol: "face.smiling", help: L10n.tr("capture.emoji", language: language))
             toolButton(tool: .mosaic, symbol: "checkerboard.rectangle", help: L10n.tr("capture.mosaic", language: language))
+            textToolButton
+            toolButton(tool: .emoji, symbol: "face.smiling", help: L10n.tr("capture.emoji", language: language))
+            toolButton(tool: .number, symbol: "1.circle", help: L10n.tr("capture.number", language: language))
+            toolButton(tool: .highlighter, symbol: "highlighter", help: L10n.tr("capture.highlighter", language: language))
 
-            Divider().frame(height: 20).padding(.horizontal, 2)
+            Divider().frame(height: 24).padding(.horizontal, 3)
 
             if enableScrollCapture {
                 iconButton(
@@ -178,9 +151,9 @@ public struct CaptureToolbarView: View {
                 action: onRedo
             )
 
-            Divider().frame(height: 20).padding(.horizontal, 2)
+            Divider().frame(height: 24).padding(.horizontal, 3)
 
-            // Compact icon-only OCR & Translate triggers (dedicated shortcuts already exist for both)
+            // Compact enlarged icon-only OCR & Translate triggers
             if enableOCR {
                 tintedIconActionButton(
                     symbol: "text.viewfinder",
@@ -199,30 +172,41 @@ public struct CaptureToolbarView: View {
             }
 
             iconButton(symbol: "pin", help: L10n.tr("capture.pin", language: language), action: onPin)
-            iconButton(symbol: "doc.on.doc", help: L10n.tr("capture.copy", language: language), action: onCopy)
             iconButton(symbol: "square.and.arrow.down", help: L10n.tr("capture.save", language: language), action: onSave)
             iconButton(symbol: "xmark", help: L10n.tr("capture.cancel", language: language), tint: .secondary, action: onCancel)
+
+            // WeChat-style prominent green Done / Copy checkmark button
+            Button(action: onCopy) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 40, height: 34)
+                    .background(Color(red: 0.03, green: 0.76, blue: 0.38), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .help(L10n.tr("capture.done_copy", language: language))
+            .accessibilityLabel(L10n.tr("capture.done_copy", language: language))
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 6)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.15), lineWidth: 1)
         )
-        .shadow(color: .black.opacity(0.22), radius: 8, y: 3)
+        .shadow(color: .black.opacity(0.24), radius: 10, y: 4)
     }
 
     private var secondaryOptionsCard: some View {
         secondaryOptionsBar
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.15), lineWidth: 1)
             )
-            .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+            .shadow(color: .black.opacity(0.20), radius: 8, y: 3)
     }
 
     @ViewBuilder
@@ -231,86 +215,75 @@ public struct CaptureToolbarView: View {
         case .none:
             EmptyView()
 
-        case .rectangle, .ellipse, .arrow, .line, .pen, .highlighter, .number:
-            HStack(spacing: 10) {
+        case .rectangle, .ellipse, .arrow, .line, .pen, .highlighter:
+            HStack(spacing: 12) {
                 lineWidthPicker
-                Divider().frame(height: 16)
+                Divider().frame(height: 22)
                 colorSwatches
             }
 
+        case .number:
+            colorSwatches
+
         case .text:
-            HStack(spacing: 8) {
-                // System font family selector
-                Picker("", selection: Binding(
-                    get: { state.fontFamily },
-                    set: { val in
-                        state.fontFamily = val
-                        onStyleChanged()
-                    }
-                )) {
-                    Text(L10n.tr("capture.font.system", language: language)).tag("")
-                    ForEach(state.systemFontFamilies, id: \.self) { fam in
-                        Text(fam).tag(fam)
+            // Clean WeChat-style text annotation bar: size presets + fine +/- stepper + large color swatches
+            HStack(spacing: 10) {
+                HStack(spacing: 4) {
+                    ForEach(Self.textSizePresets, id: \.size) { preset in
+                        let selected = abs(state.fontSize - preset.size) < 2.0
+                        Button {
+                            state.fontSize = preset.size
+                            onStyleChanged()
+                        } label: {
+                            Text(L10n.tr(preset.key, language: language))
+                                .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                                .padding(.horizontal, 9)
+                                .frame(height: 28)
+                                .background(
+                                    selected ? Color.accentColor.opacity(0.22) : Color.primary.opacity(0.06),
+                                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                )
+                                .foregroundStyle(selected ? Color.accentColor : Color.primary)
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
-                .labelsHidden()
-                .frame(width: 150)
-                .controlSize(.small)
-                .help(L10n.tr("capture.font.family", language: language))
 
-                // Font size stepper
-                HStack(spacing: 3) {
+                HStack(spacing: 4) {
                     Button {
                         state.fontSize = max(10, state.fontSize - 2)
                         onStyleChanged()
                     } label: {
                         Image(systemName: "minus")
-                            .font(.system(size: 10, weight: .bold))
-                            .frame(width: 20, height: 20)
+                            .font(.system(size: 12, weight: .bold))
+                            .frame(width: 24, height: 24)
                     }
                     .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    .controlSize(.small)
 
                     Text("\(Int(state.fontSize))")
-                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                        .frame(minWidth: 24)
+                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                        .frame(minWidth: 28)
 
                     Button {
-                        state.fontSize = min(96, state.fontSize + 2)
+                        state.fontSize = min(128, state.fontSize + 2)
                         onStyleChanged()
                     } label: {
                         Image(systemName: "plus")
-                            .font(.system(size: 10, weight: .bold))
-                            .frame(width: 20, height: 20)
+                            .font(.system(size: 12, weight: .bold))
+                            .frame(width: 24, height: 24)
                     }
                     .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    .controlSize(.small)
                 }
                 .help(L10n.tr("capture.font.size", language: language))
 
-                // Underline toggle
-                Button {
-                    state.isUnderlined.toggle()
-                    onStyleChanged()
-                } label: {
-                    Image(systemName: "underline")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .frame(width: 24, height: 22)
-                        .background(
-                            state.isUnderlined ? Color.accentColor.opacity(0.24) : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 5)
-                        )
-                        .foregroundStyle(state.isUnderlined ? Color.accentColor : Color.primary)
-                }
-                .buttonStyle(.plain)
-                .help(L10n.tr("capture.font.underline", language: language))
-
-                Divider().frame(height: 16)
+                Divider().frame(height: 22)
                 colorSwatches
             }
 
         case .emoji:
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 4) {
                         ForEach(AnnotationRenderer.emojiPresets, id: \.self) { emoji in
@@ -320,48 +293,48 @@ public struct CaptureToolbarView: View {
                                 onStyleChanged()
                             } label: {
                                 Text(emoji)
-                                    .font(.system(size: 16))
-                                    .frame(width: 26, height: 24)
+                                    .font(.system(size: 22))
+                                    .frame(width: 34, height: 32)
                                     .background(
                                         selected ? Color.accentColor.opacity(0.24) : Color.clear,
-                                        in: RoundedRectangle(cornerRadius: 6)
+                                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                                     )
                             }
                             .buttonStyle(.plain)
                         }
                     }
                 }
-                .frame(maxWidth: 340)
+                .frame(maxWidth: 440)
 
-                Divider().frame(height: 16)
+                Divider().frame(height: 22)
 
-                HStack(spacing: 3) {
+                HStack(spacing: 4) {
                     Button {
                         state.emojiSize = max(18, state.emojiSize - 6)
                         onStyleChanged()
                     } label: {
-                        Image(systemName: "minus").font(.system(size: 10, weight: .bold)).frame(width: 18, height: 18)
+                        Image(systemName: "minus").font(.system(size: 12, weight: .bold)).frame(width: 24, height: 24)
                     }
                     .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    .controlSize(.small)
 
                     Text("\(Int(state.emojiSize))")
-                        .font(.system(size: 11, design: .monospaced))
-                        .frame(minWidth: 22)
+                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                        .frame(minWidth: 28)
 
                     Button {
-                        state.emojiSize = min(96, state.emojiSize + 6)
+                        state.emojiSize = min(180, state.emojiSize + 6)
                         onStyleChanged()
                     } label: {
-                        Image(systemName: "plus").font(.system(size: 10, weight: .bold)).frame(width: 18, height: 18)
+                        Image(systemName: "plus").font(.system(size: 12, weight: .bold)).frame(width: 24, height: 24)
                     }
                     .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    .controlSize(.small)
                 }
             }
 
         case .mosaic:
-            HStack(spacing: 10) {
+            HStack(spacing: 12) {
                 Picker("", selection: Binding(
                     get: { state.mosaicStyle },
                     set: { val in
@@ -375,22 +348,26 @@ public struct CaptureToolbarView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .controlSize(.small)
-                .frame(width: 220)
+                .controlSize(.regular)
+                .frame(width: 260)
 
                 if state.mosaicStyle != .solidPrivacy {
-                    Divider().frame(height: 16)
+                    Divider().frame(height: 22)
                     HStack(spacing: 6) {
-                        ForEach([(8.0, 6.0), (14.0, 9.0), (22.0, 12.0)], id: \.0) { sizeVal, dotDim in
+                        ForEach([(8.0, 8.0), (14.0, 12.0), (22.0, 16.0)], id: \.0) { sizeVal, dotDim in
                             let selected = abs(state.mosaicBlockSize - sizeVal) < 0.5
                             Button {
                                 state.mosaicBlockSize = sizeVal
                                 onStyleChanged()
                             } label: {
                                 Circle()
-                                    .fill(selected ? Color.accentColor : Color.secondary.opacity(0.6))
+                                    .fill(selected ? Color.accentColor : Color.secondary.opacity(0.65))
                                     .frame(width: dotDim, height: dotDim)
-                                    .frame(width: 20, height: 20)
+                                    .frame(width: 28, height: 28)
+                                    .background(
+                                        selected ? Color.accentColor.opacity(0.18) : Color.clear,
+                                        in: Circle()
+                                    )
                             }
                             .buttonStyle(.plain)
                         }
@@ -400,20 +377,47 @@ public struct CaptureToolbarView: View {
         }
     }
 
+    private var textToolButton: some View {
+        let isSelected = state.activeTool == .text
+        let help = L10n.tr("capture.text", language: language)
+        return Button {
+            let next: AnnotationTool = isSelected ? .none : .text
+            state.activeTool = next
+            onToolSelected(next)
+        } label: {
+            Text("T")
+                .font(.system(size: 18, weight: .bold, design: .serif))
+                .frame(width: 34, height: 34)
+                .background(
+                    isSelected ? Color.accentColor.opacity(0.22) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .strokeBorder(isSelected ? Color.accentColor : Color.primary.opacity(0.45), lineWidth: 1.3)
+                        .padding(6)
+                )
+                .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+        }
+        .buttonStyle(.plain)
+        .help(help)
+        .accessibilityLabel(help)
+    }
+
     private var lineWidthPicker: some View {
-        HStack(spacing: 4) {
-            ForEach([(2.0, 5.0), (3.5, 8.0), (6.0, 11.0)], id: \.0) { widthVal, dotDim in
+        HStack(spacing: 6) {
+            ForEach([(2.0, 7.0), (3.5, 11.0), (6.0, 15.0)], id: \.0) { widthVal, dotDim in
                 let selected = abs(state.lineWidth - widthVal) < 0.6
                 Button {
                     state.lineWidth = widthVal
                     onStyleChanged()
                 } label: {
                     Circle()
-                        .fill(selected ? Color.accentColor : Color.secondary.opacity(0.65))
+                        .fill(selected ? Color.accentColor : Color.secondary.opacity(0.68))
                         .frame(width: dotDim, height: dotDim)
-                        .frame(width: 20, height: 20)
+                        .frame(width: 28, height: 28)
                         .background(
-                            selected ? Color.accentColor.opacity(0.16) : Color.clear,
+                            selected ? Color.accentColor.opacity(0.18) : Color.clear,
                             in: Circle()
                         )
                 }
@@ -423,7 +427,7 @@ public struct CaptureToolbarView: View {
     }
 
     private var colorSwatches: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 6) {
             ForEach(AnnotationRenderer.colorPresets, id: \.self) { hex in
                 let selected = state.strokeHex.uppercased() == hex.uppercased()
                 Button {
@@ -432,15 +436,19 @@ public struct CaptureToolbarView: View {
                 } label: {
                     Circle()
                         .fill(Color(nsColor: AnnotationRenderer.color(fromHex: hex)))
-                        .frame(width: 14, height: 14)
+                        .frame(width: 20, height: 20)
                         .overlay(
                             Circle()
                                 .strokeBorder(
-                                    selected ? Color.accentColor : Color.primary.opacity(0.28),
-                                    lineWidth: selected ? 2.2 : 1.0
+                                    selected ? Color.accentColor : Color.primary.opacity(0.32),
+                                    lineWidth: selected ? 2.6 : 1.0
                                 )
                         )
-                        .frame(width: 20, height: 20)
+                        .frame(width: 28, height: 28)
+                        .background(
+                            selected ? Color.accentColor.opacity(0.14) : Color.clear,
+                            in: Circle()
+                        )
                 }
                 .buttonStyle(.plain)
             }
@@ -450,10 +458,10 @@ public struct CaptureToolbarView: View {
     private func tintedIconActionButton(symbol: String, help: String, tint: Color, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(tint)
-                .frame(width: 26, height: 26)
-                .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .frame(width: 34, height: 34)
+                .background(tint.opacity(0.16), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(.plain)
         .help(help)
@@ -468,11 +476,11 @@ public struct CaptureToolbarView: View {
             onToolSelected(next)
         } label: {
             Image(systemName: symbol)
-                .font(.system(size: 13, weight: .medium))
-                .frame(width: 26, height: 26)
+                .font(.system(size: 17, weight: .medium))
+                .frame(width: 34, height: 34)
                 .background(
                     isSelected ? Color.accentColor.opacity(0.22) : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                 )
                 .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
         }
@@ -490,9 +498,9 @@ public struct CaptureToolbarView: View {
     ) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 13, weight: .medium))
-                .frame(width: 26, height: 26)
-                .foregroundStyle(disabled ? Color.secondary.opacity(0.4) : tint)
+                .font(.system(size: 17, weight: .medium))
+                .frame(width: 34, height: 34)
+                .foregroundStyle(disabled ? Color.secondary.opacity(0.38) : tint)
         }
         .buttonStyle(.plain)
         .disabled(disabled)

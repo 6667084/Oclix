@@ -11,17 +11,12 @@ public struct TranslationSettingsView: View {
     @State private var systemPromptDraft: String = ""
     @State private var openAIKeyDraft: String = ""
     @State private var deepLKeyDraft: String = ""
-    @State private var proxyURLDraft: String = ""
     @State private var openAIKeyLoadError: OSStatus?
     @State private var deepLKeyLoadError: OSStatus?
     @State private var openAIKeychainNotice: String?
     @State private var openAIKeychainNoticeIsError: Bool = false
     @State private var deepLKeychainNotice: String?
     @State private var deepLKeychainNoticeIsError: Bool = false
-    @State private var proxyTestTask: Task<Void, Never>? = nil
-    @State private var isTestingProxy: Bool = false
-    @State private var proxyTestNotice: String? = nil
-    @State private var proxyTestIsError: Bool = false
     @State private var keyLoadDebounceTask: Task<Void, Never>? = nil
     @State private var openAIKeyLoadTask: Task<Void, Never>? = nil
     @State private var deepLKeyLoadTask: Task<Void, Never>? = nil
@@ -88,11 +83,6 @@ public struct TranslationSettingsView: View {
                     ))
                     .disabled(isLastActive)
                 }
-            }
-
-            // Network Proxy (applies to Google, DeepL, and remote OpenAI endpoints; localhost auto-bypasses)
-            Section(L10n.tr("trans.proxy_section", language: lang)) {
-                proxyConfigRows
             }
 
             if coordinator.settings.translation.isEngineEnabled(.openAICompatible) {
@@ -239,16 +229,14 @@ public struct TranslationSettingsView: View {
             keyLoadDebounceTask?.cancel()
             openAIKeyLoadTask?.cancel()
             deepLKeyLoadTask?.cancel()
-            proxyTestTask?.cancel()
             router.unregisterCloseHandler(closeHandlerToken)
             closeHandlerToken = nil
             let ep = endpointDraft
             let mdl = modelDraft
             let prompt = systemPromptDraft
-            let proxy = proxyURLDraft
             let coord = coordinator
             Task { @MainActor in
-                Self.commitValues(coordinator: coord, endpoint: ep, model: mdl, systemPrompt: prompt, customProxy: proxy)
+                Self.commitValues(coordinator: coord, endpoint: ep, model: mdl, systemPrompt: prompt)
             }
         }
         .confirmationDialog(
@@ -282,128 +270,6 @@ public struct TranslationSettingsView: View {
         case .googleWeb: return L10n.tr("trans.engine.google", language: lang)
         case .deepL: return L10n.tr("trans.engine.deepl", language: lang)
         case .openAICompatible: return L10n.tr("trans.engine.openai", language: lang)
-        }
-    }
-
-    // MARK: - Network Proxy Rows
-
-    @ViewBuilder
-    private var proxyConfigRows: some View {
-        Picker(L10n.tr("trans.proxy.mode", language: lang), selection: Binding(
-            get: { coordinator.settings.translation.onlineConfig.proxyMode },
-            set: { mode in
-                proxyTestTask?.cancel()
-                isTestingProxy = false
-                proxyTestNotice = nil
-                coordinator.updateSettings { $0.translation.onlineConfig.proxyMode = mode }
-            }
-        )) {
-            Text(L10n.tr("trans.proxy.system", language: lang)).tag(TranslationProxyMode.system)
-            Text(L10n.tr("trans.proxy.direct", language: lang)).tag(TranslationProxyMode.direct)
-            Text(L10n.tr("trans.proxy.custom", language: lang)).tag(TranslationProxyMode.custom)
-        }
-
-        if coordinator.settings.translation.onlineConfig.proxyMode == .custom {
-            let trimmedProxy = proxyURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-            let isProxyValid = TranslationProxyEndpoint.parse(trimmedProxy) != nil
-
-            TextField(
-                L10n.tr("trans.proxy.address", language: lang),
-                text: $proxyURLDraft,
-                prompt: Text("http://127.0.0.1:7890")
-            )
-            .onSubmit {
-                commitDrafts()
-                proxyTestIsError = false
-                proxyTestNotice = isProxyValid ? L10n.tr("common.saved", language: lang) : nil
-            }
-            .onChange(of: proxyURLDraft) { _, newValue in
-                let trimmedNew = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmedNew != coordinator.settings.translation.onlineConfig.customProxyURL {
-                    proxyTestNotice = nil
-                }
-            }
-
-            if !trimmedProxy.isEmpty && !isProxyValid {
-                Label(L10n.tr("trans.proxy.invalid", language: lang), systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            }
-
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    proxyNoticeLabel
-                    Spacer()
-                    proxyActionButtons(isProxyValid: isProxyValid)
-                }
-                VStack(alignment: .trailing, spacing: 6) {
-                    proxyNoticeLabel
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    HStack(spacing: 8) {
-                        Spacer()
-                        proxyActionButtons(isProxyValid: isProxyValid)
-                    }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var proxyNoticeLabel: some View {
-        if isTestingProxy {
-            HStack(spacing: 6) {
-                ProgressView().controlSize(.mini)
-                Text(L10n.tr("trans.proxy.testing", language: lang))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        } else if let notice = proxyTestNotice {
-            Text(notice)
-                .font(.caption)
-                .foregroundStyle(proxyTestIsError ? .orange : .green)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    @ViewBuilder
-    private func proxyActionButtons(isProxyValid: Bool) -> some View {
-        Button(L10n.tr("trans.openai.save_config", language: lang)) {
-            commitDrafts()
-            proxyTestIsError = false
-            proxyTestNotice = L10n.tr("common.saved", language: lang)
-        }
-        .controlSize(.small)
-        .fixedSize()
-        .disabled(!isProxyValid)
-
-        Button(L10n.tr("trans.proxy.test", language: lang)) {
-            commitDrafts()
-            runProxyTest()
-        }
-        .buttonStyle(.borderedProminent)
-        .controlSize(.small)
-        .fixedSize()
-        .disabled(!isProxyValid || isTestingProxy)
-    }
-
-    private func runProxyTest() {
-        proxyTestTask?.cancel()
-        isTestingProxy = true
-        proxyTestNotice = nil
-        let testConfig = coordinator.settings.translation.onlineConfig
-        let currentLang = lang
-        proxyTestTask = Task { @MainActor in
-            let outcome = await OnlineTranslationProvider.testProxyConnection(config: testConfig)
-            guard !Task.isCancelled else { return }
-            isTestingProxy = false
-            switch outcome {
-            case .success(let ms):
-                proxyTestIsError = false
-                proxyTestNotice = L10n.tr("trans.proxy.test_ok", language: currentLang, ms)
-            case .failure(let error):
-                proxyTestIsError = true
-                proxyTestNotice = L10n.tr("trans.proxy.test_failed", language: currentLang, error.localizedDescription)
-            }
         }
     }
 
@@ -612,10 +478,8 @@ public struct TranslationSettingsView: View {
         endpointDraft = coordinator.settings.translation.onlineConfig.openAIEndpoint
         modelDraft = coordinator.settings.translation.onlineConfig.openAIModel
         systemPromptDraft = coordinator.settings.translation.onlineConfig.openAISystemPrompt
-        proxyURLDraft = coordinator.settings.translation.onlineConfig.customProxyURL
         openAIKeychainNotice = nil
         deepLKeychainNotice = nil
-        proxyTestNotice = nil
         openAIKeyDirty = false
         lastLoadedOpenAIKeyValue = ""
         if coordinator.settings.translation.isEngineEnabled(.openAICompatible) {
@@ -632,14 +496,12 @@ public struct TranslationSettingsView: View {
             coordinator: coordinator,
             endpoint: endpointDraft,
             model: modelDraft,
-            systemPrompt: systemPromptDraft,
-            customProxy: proxyURLDraft
+            systemPrompt: systemPromptDraft
         )
         // Resync blank/normalized fields so UI matches persisted values
         isSyncingDrafts = true
         modelDraft = coordinator.settings.translation.onlineConfig.openAIModel
         systemPromptDraft = coordinator.settings.translation.onlineConfig.openAISystemPrompt
-        proxyURLDraft = coordinator.settings.translation.onlineConfig.customProxyURL
         isSyncingDrafts = false
     }
 
@@ -648,23 +510,16 @@ public struct TranslationSettingsView: View {
         coordinator: AppCoordinator,
         endpoint: String,
         model: String,
-        systemPrompt: String,
-        customProxy: String
+        systemPrompt: String
     ) {
         let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         let validEndpoint = KeychainSecretStore.validatedOrigin(forEndpoint: trimmedEndpoint) != nil ? trimmedEndpoint : nil
         let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedPrompt = systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedProxy = customProxy.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedProxy: String? = {
-            if trimmedProxy.isEmpty { return "" }
-            return TranslationProxyEndpoint.parse(trimmedProxy)?.normalizedURLString
-        }()
 
         let changed = (validEndpoint != nil && validEndpoint != coordinator.settings.translation.onlineConfig.openAIEndpoint)
             || (!trimmedModel.isEmpty && trimmedModel != coordinator.settings.translation.onlineConfig.openAIModel)
             || (!trimmedPrompt.isEmpty && trimmedPrompt != coordinator.settings.translation.onlineConfig.openAISystemPrompt)
-            || (normalizedProxy != nil && normalizedProxy != coordinator.settings.translation.onlineConfig.customProxyURL)
 
         guard changed else { return }
         coordinator.updateSettings { s in
@@ -676,9 +531,6 @@ public struct TranslationSettingsView: View {
             }
             if !trimmedPrompt.isEmpty && trimmedPrompt != s.translation.onlineConfig.openAISystemPrompt {
                 s.translation.onlineConfig.openAISystemPrompt = trimmedPrompt
-            }
-            if let proxy = normalizedProxy, proxy != s.translation.onlineConfig.customProxyURL {
-                s.translation.onlineConfig.customProxyURL = proxy
             }
         }
     }

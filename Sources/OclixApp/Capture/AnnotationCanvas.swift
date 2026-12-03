@@ -2,28 +2,7 @@ import AppKit
 import CoreImage
 import CoreText
 import Foundation
-
-public enum AnnotationTool: String, CaseIterable, Sendable {
-    case none
-    case rectangle
-    case ellipse
-    case arrow
-    case line
-    case pen
-    case highlighter
-    case number
-    case text
-    case emoji
-    case mosaic
-}
-
-public enum MosaicStyle: String, CaseIterable, Codable, Sendable, Identifiable {
-    case pixelate
-    case blur
-    case solidPrivacy
-
-    public var id: String { rawValue }
-}
+import OclixCore
 
 public enum AnnotationRenderError: LocalizedError, Sendable {
     case contextCreationFailed
@@ -39,63 +18,6 @@ public enum AnnotationRenderError: LocalizedError, Sendable {
         case .imageExportFailed:
             return "Failed to produce composited screenshot image."
         }
-    }
-}
-
-public struct AnnotationElement: Identifiable, Sendable, Equatable {
-    public let id: UUID
-    public let tool: AnnotationTool
-    /// Coordinates normalized in [0, 1] relative to the selected screenshot region (AppKit bottom-left origin).
-    public var startNormalized: CGPoint
-    public var endNormalized: CGPoint
-    /// Normalized path points for freehand `.pen` and `.highlighter`.
-    public var pointsNormalized: [CGPoint]
-    public var strokeHex: String
-    public var lineWidth: CGFloat
-    /// Text content for `.text` or Emoji string for `.emoji`.
-    public var text: String
-    /// System font family name for `.text` (empty string means macOS system default font).
-    public var fontFamily: String
-    /// Logical point size for `.text` or `.emoji`.
-    public var fontSize: CGFloat
-    /// Underline styling for `.text`.
-    public var isUnderlined: Bool
-    /// Ordinal label for `.number`.
-    public var sequenceNumber: Int
-    /// Mosaic mode & block size for `.mosaic`.
-    public var mosaicStyle: MosaicStyle
-    public var mosaicBlockSize: CGFloat
-
-    public init(
-        id: UUID = UUID(),
-        tool: AnnotationTool,
-        startNormalized: CGPoint,
-        endNormalized: CGPoint,
-        pointsNormalized: [CGPoint] = [],
-        strokeHex: String = "#FF3B30",
-        lineWidth: CGFloat = 3.0,
-        text: String = "",
-        fontFamily: String = "",
-        fontSize: CGFloat = 20.0,
-        isUnderlined: Bool = false,
-        sequenceNumber: Int = 1,
-        mosaicStyle: MosaicStyle = .pixelate,
-        mosaicBlockSize: CGFloat = 14.0
-    ) {
-        self.id = id
-        self.tool = tool
-        self.startNormalized = startNormalized
-        self.endNormalized = endNormalized
-        self.pointsNormalized = pointsNormalized
-        self.strokeHex = strokeHex
-        self.lineWidth = lineWidth
-        self.text = text
-        self.fontFamily = fontFamily
-        self.fontSize = fontSize
-        self.isUnderlined = isUnderlined
-        self.sequenceNumber = sequenceNumber
-        self.mosaicStyle = mosaicStyle
-        self.mosaicBlockSize = mosaicBlockSize
     }
 }
 
@@ -197,13 +119,49 @@ public enum AnnotationRenderer {
         return attrs
     }
 
+    /// Computes the exact single-line CoreText line height used by `drawCoreText` and `measureTextSize`.
+    public static func singleLineHeight(family: String, size: CGFloat, pixelScale: CGFloat = 1.0) -> CGFloat {
+        let font = resolveCTFont(family: family, size: size * pixelScale, bold: true)
+        let ascent = CTFontGetAscent(font)
+        let descent = CTFontGetDescent(font)
+        let leading = CTFontGetLeading(font)
+        return max(CTFontGetSize(font) * 1.15, ascent + descent + leading)
+    }
+
+    /// Measures the exact typographic bounding size for a `.text` annotation using CoreText,
+    /// matching `drawCoreText` line-height and glyph advance metrics.
+    public static func measureTextSize(for item: AnnotationElement, pixelScale: CGFloat = 1.0) -> CGSize {
+        guard item.tool == .text, !item.text.isEmpty else { return .zero }
+        let font = resolveCTFont(family: item.fontFamily, size: item.fontSize * pixelScale, bold: true)
+        let lines = item.text.components(separatedBy: .newlines)
+        let attrs: [CFString: Any] = [kCTFontAttributeName: font]
+        var maxWidth: CGFloat = 0
+        var totalHeight: CGFloat = 0
+        for lineText in lines {
+            let cfAttr = CFAttributedStringCreate(nil, lineText as CFString, attrs as CFDictionary)
+            guard let cfAttr else { continue }
+            let ctLine = CTLineCreateWithAttributedString(cfAttr)
+            var ascent: CGFloat = 0
+            var descent: CGFloat = 0
+            var leading: CGFloat = 0
+            let w = CGFloat(CTLineGetTypographicBounds(ctLine, &ascent, &descent, &leading))
+            let lh = max(CTFontGetSize(font) * 1.15, ascent + descent + leading)
+            maxWidth = max(maxWidth, w)
+            totalHeight += lh
+        }
+        return CGSize(width: max(12.0, maxWidth), height: max(14.0, totalHeight))
+    }
+
     /// Renders ONLY privacy redactions (`.mosaic`) as 100% opaque solid blocks (zero derived pixels)
     /// so redacted content can NEVER leak into Vision OCR or online translation engines.
     public static func renderPrivacyRedactedOnly(
         baseImage: CGImage,
         annotations: [AnnotationElement]
     ) throws -> CGImage {
-        let redactions = annotations.filter { $0.tool == .mosaic }
+        let imageSize = CGSize(width: baseImage.width, height: baseImage.height)
+        let redactions = annotations.filter {
+            $0.tool == .mosaic && AnnotationGeometry.intersectsSelection($0, selectionSize: imageSize)
+        }
         guard !redactions.isEmpty else { return baseImage }
 
         let (ctx, width, height) = try makeSafeRGBContext(width: baseImage.width, height: baseImage.height)
@@ -228,13 +186,15 @@ public enum AnnotationRenderer {
         annotations: [AnnotationElement],
         logicalSelectionSize: CGSize? = nil
     ) throws -> CGImage {
-        guard !annotations.isEmpty else { return baseImage }
+        let imageSize = CGSize(width: baseImage.width, height: baseImage.height)
+        let visibleAnnotations = annotations.filter { AnnotationGeometry.intersectsSelection($0, selectionSize: imageSize) }
+        guard !visibleAnnotations.isEmpty else { return baseImage }
 
         let (ctx, width, height) = try makeSafeRGBContext(width: baseImage.width, height: baseImage.height)
         let fullRect = CGRect(x: 0, y: 0, width: width, height: height)
         ctx.draw(baseImage, in: fullRect)
 
-        let hasPrivacyRedaction = annotations.contains(where: { $0.tool == .mosaic && $0.mosaicStyle == .solidPrivacy })
+        let hasPrivacyRedaction = visibleAnnotations.contains(where: { $0.tool == .mosaic && $0.mosaicStyle == .solidPrivacy })
         let pixelScale: CGFloat
         if let logical = logicalSelectionSize, logical.width > 1 {
             pixelScale = max(1.0, CGFloat(width) / logical.width)
@@ -242,7 +202,7 @@ public enum AnnotationRenderer {
             pixelScale = max(1.0, CGFloat(width) / 600.0)
         }
 
-        for item in annotations {
+        for item in visibleAnnotations {
             try drawElement(
                 item,
                 in: ctx,
@@ -310,44 +270,72 @@ public enum AnnotationRenderer {
                 }
 
             case .pixelate:
-                guard rect.width >= 2, rect.height >= 2 else {
+                let clippedNorm = normalizedRect(for: item).intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+                guard !clippedNorm.isNull, !clippedNorm.isEmpty else { return }
+                let visibleRect = CGRect(
+                    x: canvasRect.minX + clippedNorm.minX * canvasRect.width,
+                    y: canvasRect.minY + clippedNorm.minY * canvasRect.height,
+                    width: clippedNorm.width * canvasRect.width,
+                    height: clippedNorm.height * canvasRect.height
+                )
+                guard visibleRect.width >= 2, visibleRect.height >= 2 else {
                     if strictPrivacyRedaction { throw AnnotationRenderError.redactionFailed }
                     return
                 }
                 if let base = baseImage,
-                   let pixelated = makeFilteredRegion(
+                   let filtered = makeFilteredRegion(
                     baseImage: base,
-                    normalizedRect: normalizedRect(for: item),
+                    normalizedRect: clippedNorm,
                     style: .pixelate,
                     intensity: max(6.0, item.mosaicBlockSize * pixelScale)
                    ) {
+                    let drawRect = CGRect(
+                        x: canvasRect.minX + filtered.normalizedRect.minX * canvasRect.width,
+                        y: canvasRect.minY + filtered.normalizedRect.minY * canvasRect.height,
+                        width: filtered.normalizedRect.width * canvasRect.width,
+                        height: filtered.normalizedRect.height * canvasRect.height
+                    )
                     ctx.saveGState()
                     ctx.interpolationQuality = .none
-                    ctx.draw(pixelated, in: rect)
+                    ctx.draw(filtered.image, in: drawRect)
                     ctx.restoreGState()
                 } else {
-                    drawCheckerboardFallback(in: ctx, rect: rect, cellSize: max(6, item.mosaicBlockSize * pixelScale * 0.6))
+                    drawCheckerboardFallback(in: ctx, rect: visibleRect, cellSize: max(6, item.mosaicBlockSize * pixelScale * 0.6))
                 }
 
             case .blur:
-                guard rect.width >= 2, rect.height >= 2 else {
+                let clippedNorm = normalizedRect(for: item).intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+                guard !clippedNorm.isNull, !clippedNorm.isEmpty else { return }
+                let visibleRect = CGRect(
+                    x: canvasRect.minX + clippedNorm.minX * canvasRect.width,
+                    y: canvasRect.minY + clippedNorm.minY * canvasRect.height,
+                    width: clippedNorm.width * canvasRect.width,
+                    height: clippedNorm.height * canvasRect.height
+                )
+                guard visibleRect.width >= 2, visibleRect.height >= 2 else {
                     if strictPrivacyRedaction { throw AnnotationRenderError.redactionFailed }
                     return
                 }
                 if let base = baseImage,
-                   let blurred = makeFilteredRegion(
+                   let filtered = makeFilteredRegion(
                     baseImage: base,
-                    normalizedRect: normalizedRect(for: item),
+                    normalizedRect: clippedNorm,
                     style: .blur,
                     intensity: max(6.0, item.mosaicBlockSize * pixelScale * 0.9)
                    ) {
+                    let drawRect = CGRect(
+                        x: canvasRect.minX + filtered.normalizedRect.minX * canvasRect.width,
+                        y: canvasRect.minY + filtered.normalizedRect.minY * canvasRect.height,
+                        width: filtered.normalizedRect.width * canvasRect.width,
+                        height: filtered.normalizedRect.height * canvasRect.height
+                    )
                     ctx.saveGState()
-                    ctx.draw(blurred, in: rect)
+                    ctx.draw(filtered.image, in: drawRect)
                     ctx.restoreGState()
                 } else {
                     ctx.saveGState()
                     ctx.setFillColor(CGColor(srgbRed: 0.5, green: 0.5, blue: 0.5, alpha: 0.65))
-                    ctx.fill(rect)
+                    ctx.fill(visibleRect)
                     ctx.restoreGState()
                 }
             }
@@ -401,7 +389,7 @@ public enum AnnotationRenderer {
             drawSmoothStroke(in: ctx, points: pts, color: hiColor, lineWidth: max(12.0 * pixelScale, lw * 4.2))
 
         case .number:
-            let radius = max(12.0 * pixelScale, (11.0 + item.lineWidth * 1.4) * pixelScale)
+            let radius = AnnotationGeometry.numberBadgeRadius(for: item) * pixelScale
             let circleRect = CGRect(x: p1.x - radius, y: p1.y - radius, width: radius * 2, height: radius * 2)
             ctx.saveGState()
             ctx.setFillColor(strokeColor)
@@ -575,9 +563,10 @@ public enum AnnotationRenderer {
         normalizedRect: CGRect,
         style: MosaicStyle,
         intensity: CGFloat
-    ) -> CGImage? {
+    ) -> (image: CGImage, normalizedRect: CGRect)? {
         let imgW = CGFloat(baseImage.width)
         let imgH = CGFloat(baseImage.height)
+        guard imgW >= 2, imgH >= 2 else { return nil }
         // CGImage.cropping uses TOP-LEFT origin; normalizedRect uses AppKit BOTTOM-LEFT origin
         let topLeftCrop = CGRect(
             x: floor(normalizedRect.minX * imgW),
@@ -590,6 +579,13 @@ public enum AnnotationRenderer {
               let cropped = baseImage.cropping(to: topLeftCrop) else {
             return nil
         }
+
+        let exactNormalized = CGRect(
+            x: topLeftCrop.minX / imgW,
+            y: (imgH - topLeftCrop.maxY) / imgH,
+            width: topLeftCrop.width / imgW,
+            height: topLeftCrop.height / imgH
+        )
 
         let ciInput = CIImage(cgImage: cropped)
         let extent = ciInput.extent
@@ -611,8 +607,10 @@ public enum AnnotationRenderer {
             return nil
         }
 
-        guard let finalCI = output else { return nil }
-        return ciContext.createCGImage(finalCI, from: extent)
+        guard let finalCI = output, let rendered = ciContext.createCGImage(finalCI, from: extent) else {
+            return nil
+        }
+        return (rendered, exactNormalized)
     }
 
     private static func drawCheckerboardFallback(in ctx: CGContext, rect: CGRect, cellSize: CGFloat) {

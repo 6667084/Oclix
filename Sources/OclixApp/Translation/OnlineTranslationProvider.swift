@@ -517,45 +517,11 @@ private final class SameOriginSession: NSObject, URLSessionTaskDelegate, @unchec
         func buildProxyDictionary() -> [AnyHashable: Any]? {
             switch self {
             case .system:
-                return nil
+                return try? NetworkProxyConfig(mode: .system).buildCFNetworkProxyDictionary()
             case .direct:
-                return [
-                    kCFNetworkProxiesHTTPEnable as String: 0,
-                    kCFNetworkProxiesHTTPSEnable as String: 0,
-                    kCFNetworkProxiesSOCKSEnable as String: 0,
-                    kCFNetworkProxiesProxyAutoConfigEnable as String: 0,
-                    kCFNetworkProxiesProxyAutoDiscoveryEnable as String: 0
-                ]
+                return try? NetworkProxyConfig(mode: .direct).buildCFNetworkProxyDictionary()
             case .custom(let ep):
-                let exceptions = ["localhost", "127.0.0.1", "::1", "*.local"]
-                switch ep.scheme {
-                case .http:
-                    return [
-                        kCFNetworkProxiesHTTPEnable as String: 1,
-                        kCFNetworkProxiesHTTPProxy as String: ep.host,
-                        kCFNetworkProxiesHTTPPort as String: ep.port,
-                        kCFNetworkProxiesHTTPSEnable as String: 1,
-                        kCFNetworkProxiesHTTPSProxy as String: ep.host,
-                        kCFNetworkProxiesHTTPSPort as String: ep.port,
-                        kCFNetworkProxiesSOCKSEnable as String: 0,
-                        kCFNetworkProxiesProxyAutoConfigEnable as String: 0,
-                        kCFNetworkProxiesProxyAutoDiscoveryEnable as String: 0,
-                        kCFNetworkProxiesExcludeSimpleHostnames as String: 1,
-                        kCFNetworkProxiesExceptionsList as String: exceptions
-                    ]
-                case .socks5:
-                    return [
-                        kCFNetworkProxiesHTTPEnable as String: 0,
-                        kCFNetworkProxiesHTTPSEnable as String: 0,
-                        kCFNetworkProxiesSOCKSEnable as String: 1,
-                        kCFNetworkProxiesSOCKSProxy as String: ep.host,
-                        kCFNetworkProxiesSOCKSPort as String: ep.port,
-                        kCFNetworkProxiesProxyAutoConfigEnable as String: 0,
-                        kCFNetworkProxiesProxyAutoDiscoveryEnable as String: 0,
-                        kCFNetworkProxiesExcludeSimpleHostnames as String: 1,
-                        kCFNetworkProxiesExceptionsList as String: exceptions
-                    ]
-                }
+                return try? NetworkProxyConfig(mode: .custom, customProxyURL: ep.normalizedURLString).buildCFNetworkProxyDictionary()
             }
         }
     }

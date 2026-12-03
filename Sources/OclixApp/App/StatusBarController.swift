@@ -96,12 +96,6 @@ public final class StatusBarController: NSObject {
                 shortcutHint: captureTranslateHint.isEmpty ? nil : captureTranslateHint,
                 action: #selector(handleCaptureTranslate)
             ))
-            menu.addItem(makeItem(
-                title: L10n.tr("menu.selection_translate", language: lang),
-                symbol: "character.cursor.ibeam",
-                shortcutHint: coordinator.settings.shortcuts[.selectionTranslate]?.displayString,
-                action: #selector(handleSelectionTranslate)
-            ))
 
             let hoverItem = makeItem(
                 title: L10n.tr("menu.hover_translate", language: lang),
@@ -213,7 +207,6 @@ public final class StatusBarController: NSObject {
     @objc private func handleCaptureOCR() { coordinator.triggerCapture(mode: .directOCR) }
     @objc private func handleCaptureTranslate() { coordinator.triggerCapture(mode: .directTranslate) }
     @objc private func handleClipboardOCR() { coordinator.triggerClipboardOCR() }
-    @objc private func handleSelectionTranslate() { coordinator.triggerSelectionTranslate() }
     @objc private func handleToggleHover() {
         coordinator.toggleHoverWithFeedback()
     }

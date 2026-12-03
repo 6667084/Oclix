@@ -200,6 +200,9 @@ public final class AppCoordinator: ObservableObject {
             )
         }
 
+        UpdateManager.shared.networkProxyProvider = { [weak self] in
+            self?.settings.networkProxy ?? NetworkProxyConfig()
+        }
         UpdateManager.shared.onUpdateAvailabilityChanged = { [weak self] in
             self?.onMenuRefreshNeeded?()
         }
@@ -213,6 +216,9 @@ public final class AppCoordinator: ObservableObject {
                 await self?.performInitialAppScanAsync()
             }
         }
+
+        // Pre-warm ScreenCaptureKit shareable content cache so the very first capture hotkey opens instantly
+        ScreenCaptureEngine.shared.warmUpIfPermitted()
 
         let pair = preferredTranslationCheckPair
         Task { @MainActor in
@@ -376,6 +382,15 @@ public final class AppCoordinator: ObservableObject {
     public func updateSettings(_ mutate: (inout OclixSettings) -> Void) {
         let previous = settings
         mutate(&settings)
+        if previous.networkProxy != settings.networkProxy {
+            settings.syncNetworkProxyToTranslation()
+        } else if previous.translation.onlineConfig.proxyMode != settings.translation.onlineConfig.proxyMode
+            || previous.translation.onlineConfig.customProxyURL != settings.translation.onlineConfig.customProxyURL {
+            settings.networkProxy = NetworkProxyConfig(
+                mode: settings.translation.onlineConfig.proxyMode,
+                customProxyURL: settings.translation.onlineConfig.customProxyURL
+            )
+        }
         let current = settings
 
         if previous.showDockIcon != current.showDockIcon || previous.appearance != current.appearance {
@@ -406,7 +421,8 @@ public final class AppCoordinator: ObservableObject {
             cancelActiveOCR()
         }
 
-        let proxyChanged = previous.translation.onlineConfig.proxyCacheSignature != current.translation.onlineConfig.proxyCacheSignature
+        let proxyChanged = previous.networkProxy.cacheSignature != current.networkProxy.cacheSignature
+            || previous.translation.onlineConfig.proxyCacheSignature != current.translation.onlineConfig.proxyCacheSignature
         if proxyChanged {
             OnlineTranslationProvider.invalidateProxySessions()
         }
@@ -623,7 +639,7 @@ public final class AppCoordinator: ObservableObject {
             switch action {
             case .captureOCR, .clipboardOCR:
                 if settings.enableOCRModule { active[action] = combo }
-            case .captureTranslate, .selectionTranslate, .toggleHoverTranslate:
+            case .captureTranslate:
                 if settings.enableTranslationModule { active[action] = combo }
             case .unifiedCapture:
                 active[action] = combo
@@ -1289,6 +1305,7 @@ public final class AppCoordinator: ObservableObject {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.pruneAndPersistHistoryNow()
+                    ScreenCaptureEngine.shared.warmUpIfPermitted()
                     let pair = self.preferredTranslationCheckPair
                     await PermissionManager.shared.refreshAll(
                         force: false,
@@ -1571,7 +1588,7 @@ public final class AppCoordinator: ObservableObject {
 
             let detailsText = """
             Engines after safe import: \(result.settings.translation.effectiveEngines.map(\.rawValue).joined(separator: ", "))
-            Proxy after safe import: \(result.settings.translation.onlineConfig.proxyMode.rawValue)
+            Proxy after safe import: \(result.settings.networkProxy.mode.rawValue)
             History retention days: \(result.settings.historyRetentionDays) (will prune \(willPruneCount) existing record(s))
             OpenAI Endpoint: \(result.settings.translation.onlineConfig.openAIEndpoint)
             External Apps (\(result.settings.rightClick.externalApps.count), disabled pending review):
@@ -1750,13 +1767,6 @@ public final class AppCoordinator: ObservableObject {
                     self.captureController.dismiss(restorePreviousApp: false)
                 }
                 self.triggerClipboardOCR()
-            case .selectionTranslate:
-                if self.captureController.isCapturing {
-                    self.captureController.dismiss(restorePreviousApp: false)
-                }
-                self.triggerSelectionTranslate()
-            case .toggleHoverTranslate:
-                self.toggleHoverWithFeedback()
             }
         }
 

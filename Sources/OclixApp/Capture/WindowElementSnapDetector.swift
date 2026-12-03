@@ -19,7 +19,13 @@ public struct SnapTargetRect: Sendable, Equatable {
 /// Detects software windows and Accessibility UI element bounds under the cursor so screenshot mode
 /// can automatically snap to UI borders after hovering for a configured duration.
 public final class WindowElementSnapDetector: @unchecked Sendable {
-    private let cachedWindows: [SnapTargetRect]
+    private struct CachedWindowEntry: Sendable {
+        let rectInAppKit: CGRect
+        let title: String
+        let ownerPID: pid_t
+    }
+
+    private let cachedWindows: [CachedWindowEntry]
     private let primaryDisplayHeight: CGFloat
     private let selfPID: pid_t
     private let axQueue = DispatchQueue(label: "io.github.6667084.oclix.capture.snap.ax", qos: .userInteractive)
@@ -34,13 +40,15 @@ public final class WindowElementSnapDetector: @unchecked Sendable {
     }
 
     /// Asynchronously probes the most specific UI element (if Accessibility is granted) or window
-    /// containing `appKitPoint`. Runs AX IPC off the main thread with strict 120ms timeout.
+    /// containing `appKitPoint`. Targets the topmost underlying window's `ownerPID` directly so our
+    /// full-screen `.screenSaver` overlay panel never blocks AX hit-testing.
     public func detectTarget(at appKitPoint: CGPoint, onScreenFrame: CGRect) async -> SnapTargetRect? {
         let primaryH = primaryDisplayHeight
         let ownPID = selfPID
-        let fallbackWindow = bestWindowMatch(at: appKitPoint, onScreenFrame: onScreenFrame)
+        let matchedEntry = bestWindowEntry(at: appKitPoint, onScreenFrame: onScreenFrame)
+        let fallbackWindow = matchedEntry.map { SnapTargetRect(rectInAppKit: $0.rectInAppKit, title: $0.title, isUIElement: false) }
 
-        guard AXIsProcessTrusted() else {
+        guard AXIsProcessTrusted(), let targetPID = matchedEntry?.ownerPID, targetPID != ownPID else {
             return fallbackWindow
         }
 
@@ -48,6 +56,7 @@ public final class WindowElementSnapDetector: @unchecked Sendable {
         let axCandidate: SnapTargetRect? = await withCheckedContinuation { cont in
             axQueue.async {
                 let target = Self.probeAXElement(
+                    forApplicationPID: targetPID,
                     atQuartzPoint: quartzPoint,
                     primaryHeight: primaryH,
                     onScreenFrame: onScreenFrame,
@@ -65,24 +74,31 @@ public final class WindowElementSnapDetector: @unchecked Sendable {
 
     /// Synchronous window-only lookup for instant feedback when needed.
     public func bestWindowMatch(at appKitPoint: CGPoint, onScreenFrame: CGRect) -> SnapTargetRect? {
+        guard let entry = bestWindowEntry(at: appKitPoint, onScreenFrame: onScreenFrame) else {
+            return nil
+        }
+        return SnapTargetRect(rectInAppKit: entry.rectInAppKit, title: entry.title, isUIElement: false)
+    }
+
+    private func bestWindowEntry(at appKitPoint: CGPoint, onScreenFrame: CGRect) -> CachedWindowEntry? {
         for win in cachedWindows {
             if win.rectInAppKit.contains(appKitPoint) {
                 let clipped = win.rectInAppKit.intersection(onScreenFrame)
                 if !clipped.isNull, clipped.width >= 24, clipped.height >= 24 {
-                    return SnapTargetRect(rectInAppKit: clipped, title: win.title, isUIElement: false)
+                    return CachedWindowEntry(rectInAppKit: clipped, title: win.title, ownerPID: win.ownerPID)
                 }
             }
         }
         return nil
     }
 
-    private static func snapshotVisibleWindows(excludingPID: pid_t, primaryHeight: CGFloat) -> [SnapTargetRect] {
+    private static func snapshotVisibleWindows(excludingPID: pid_t, primaryHeight: CGFloat) -> [CachedWindowEntry] {
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         guard let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
             return []
         }
 
-        var result: [SnapTargetRect] = []
+        var result: [CachedWindowEntry] = []
         for info in list {
             guard let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t,
                   ownerPID != excludingPID else {
@@ -112,27 +128,30 @@ public final class WindowElementSnapDetector: @unchecked Sendable {
 
             let winName = (info[kCGWindowName as String] as? String) ?? ""
             let label = ownerName.isEmpty ? winName : ownerName
-            result.append(SnapTargetRect(rectInAppKit: appKitRect, title: label, isUIElement: false))
+            result.append(CachedWindowEntry(rectInAppKit: appKitRect, title: label, ownerPID: ownerPID))
         }
         return result
     }
 
     private static func probeAXElement(
+        forApplicationPID targetPID: pid_t,
         atQuartzPoint pt: CGPoint,
         primaryHeight: CGFloat,
         onScreenFrame: CGRect,
         excludingPID: pid_t
     ) -> SnapTargetRect? {
-        let systemWide = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(systemWide, 0.12)
+        // Hit-test directly against the target underlying application rather than `AXUIElementCreateSystemWide()`
+        // so Oclix's own full-screen `.screenSaver` overlay panel cannot occlude the AX lookup.
+        let appElement = AXUIElementCreateApplication(targetPID)
+        AXUIElementSetMessagingTimeout(appElement, 0.12)
 
         var elementRef: AXUIElement?
-        let rc = AXUIElementCopyElementAtPosition(systemWide, Float(pt.x), Float(pt.y), &elementRef)
+        let rc = AXUIElementCopyElementAtPosition(appElement, Float(pt.x), Float(pt.y), &elementRef)
         guard rc == .success, let rawElement = elementRef else {
             return nil
         }
 
-        var pid: pid_t = 0
+        var pid: pid_t = targetPID
         if AXUIElementGetPid(rawElement, &pid) == .success, pid == excludingPID {
             return nil
         }

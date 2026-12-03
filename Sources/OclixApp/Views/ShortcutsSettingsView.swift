@@ -213,7 +213,7 @@ public struct ShortcutsSettingsView: View {
             switch action {
             case .captureOCR, .clipboardOCR:
                 if coordinator.settings.enableOCRModule { active[action] = combo }
-            case .captureTranslate, .selectionTranslate, .toggleHoverTranslate:
+            case .captureTranslate:
                 if coordinator.settings.enableTranslationModule { active[action] = combo }
             case .unifiedCapture:
                 active[action] = combo

@@ -1,23 +1,19 @@
 import Foundation
 
 public enum ShortcutAction: String, Codable, CaseIterable, Sendable, Identifiable {
+    case unifiedCapture
     case captureOCR
     case captureTranslate
-    case unifiedCapture
     case clipboardOCR
-    case selectionTranslate
-    case toggleHoverTranslate
 
     public var id: String { rawValue }
 
     public var localizationKey: String {
         switch self {
+        case .unifiedCapture: return "shortcut.unified_capture"
         case .captureOCR: return "shortcut.capture_ocr"
         case .captureTranslate: return "shortcut.capture_translate"
-        case .unifiedCapture: return "shortcut.unified_capture"
         case .clipboardOCR: return "shortcut.clipboard_ocr"
-        case .selectionTranslate: return "shortcut.selection_translate"
-        case .toggleHoverTranslate: return "shortcut.toggle_hover"
         }
     }
 
@@ -25,19 +21,56 @@ public enum ShortcutAction: String, Codable, CaseIterable, Sendable, Identifiabl
         // Conservative defaults avoiding WeChat (Ctrl+Cmd+A), macOS screenshot (Cmd+Shift+3/4/5),
         // Spotlight (Cmd+Space), and Snipaste (F1).
         switch self {
+        case .unifiedCapture:
+            return KeyCombo(keyCode: 0, modifiers: KeyModifiers.optionShift.rawValue)  // ⌥⇧A
         case .captureOCR:
             return KeyCombo(keyCode: 31, modifiers: KeyModifiers.optionShift.rawValue) // ⌥⇧O
         case .captureTranslate:
             return KeyCombo(keyCode: 17, modifiers: KeyModifiers.optionShift.rawValue) // ⌥⇧T
-        case .unifiedCapture:
-            return KeyCombo(keyCode: 0, modifiers: KeyModifiers.optionShift.rawValue)  // ⌥⇧A
         case .clipboardOCR:
             return KeyCombo(keyCode: 8, modifiers: KeyModifiers.optionShift.rawValue)  // ⌥⇧C
-        case .selectionTranslate:
-            return KeyCombo(keyCode: 2, modifiers: KeyModifiers.optionShift.rawValue)  // ⌥⇧D
-        case .toggleHoverTranslate:
-            return KeyCombo(keyCode: 4, modifiers: KeyModifiers.optionShift.rawValue)  // ⌥⇧H
         }
+    }
+}
+
+/// Lossy decoder for `[ShortcutAction: KeyCombo]` that silently drops retired legacy action keys
+/// (such as `"selectionTranslate"` and `"toggleHoverTranslate"`) while supporting both Swift's
+/// alternating-array JSON dictionary format and standard JSON object-key format.
+public struct LossyShortcutMap: Decodable, Sendable {
+    public let value: [ShortcutAction: KeyCombo]
+
+    private struct DynamicKey: CodingKey {
+        var stringValue: String
+        var intValue: Int? { nil }
+        init?(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { nil }
+    }
+
+    public init(from decoder: Decoder) throws {
+        // 1. Swift's default Codable encoding for Dictionary<Enum, Value> is an alternating array [k1, v1, k2, v2, ...]
+        if var unkeyed = try? decoder.unkeyedContainer() {
+            var map: [ShortcutAction: KeyCombo] = [:]
+            while !unkeyed.isAtEnd {
+                let rawKey = try unkeyed.decode(String.self)
+                let combo = try unkeyed.decode(KeyCombo.self)
+                if let action = ShortcutAction(rawValue: rawKey) {
+                    map[action] = combo
+                }
+            }
+            self.value = map
+            return
+        }
+
+        // 2. Fallback for hand-authored or object-encoded JSON dictionaries {"captureOCR": {...}}
+        let keyed = try decoder.container(keyedBy: DynamicKey.self)
+        var map: [ShortcutAction: KeyCombo] = [:]
+        for key in keyed.allKeys {
+            let combo = try keyed.decode(KeyCombo.self, forKey: key)
+            if let action = ShortcutAction(rawValue: key.stringValue) {
+                map[action] = combo
+            }
+        }
+        self.value = map
     }
 }
 

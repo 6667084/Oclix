@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (SemVer, e.g. 1.4.3)"
+        description: "Release version (SemVer, e.g. 1.5.0)"
         required: true
-        default: "1.4.3"
+        default: "1.5.0"
 
 # Normalize concurrency group to canonical version tag so tag push and workflow_dispatch
 # targeting the same version can NEVER race each other!

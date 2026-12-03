@@ -41,7 +41,7 @@ private actor ShareableContentCache {
     private var cachedAt: Date = .distantPast
     private var generation: UInt64 = 0
     private var inFlightFetch: (generation: UInt64, task: Task<SCShareableContent, Error>)?
-    private let ttl: TimeInterval = 1.5
+    private let ttl: TimeInterval = 6.0
 
     func get(forceRefresh: Bool = false) async throws -> SCShareableContent {
         if !forceRefresh, let existing = cached, Date().timeIntervalSince(cachedAt) < ttl {
@@ -103,6 +103,16 @@ public final class ScreenCaptureEngine {
         Task { await contentCache.invalidate() }
     }
 
+    /// Asynchronously pre-warms `SCShareableContent` cache at launch/wake so the very first screenshot
+    /// hotkey press responds instantaneously without waiting for a cold WindowServer/replayd XPC scan.
+    public func warmUpIfPermitted() {
+        guard hasPermission() else { return }
+        let cache = contentCache
+        Task.detached(priority: .utility) {
+            _ = try? await cache.get(forceRefresh: false)
+        }
+    }
+
     public func hasPermission() -> Bool {
         CGPreflightScreenCaptureAccess()
     }
@@ -161,11 +171,13 @@ public final class ScreenCaptureEngine {
             displayFrameInAppKit: Rect2D(x: screen.frame.origin.x, y: screen.frame.origin.y, width: screen.frame.width, height: screen.frame.height),
             backingScaleFactor: 1.0
         )
+        let w = min(screen.frame.width, max(4, localTopLeft.width))
+        let h = min(screen.frame.height, max(4, localTopLeft.height))
         let sourceRect = CGRect(
-            x: max(0, localTopLeft.x),
-            y: max(0, localTopLeft.y),
-            width: max(4, localTopLeft.width),
-            height: max(4, localTopLeft.height)
+            x: min(max(0, localTopLeft.x), max(0, screen.frame.width - w)),
+            y: min(max(0, localTopLeft.y), max(0, screen.frame.height - h)),
+            width: w,
+            height: h
         )
         let selfPID = ProcessInfo.processInfo.processIdentifier
         return try await Self.captureRegionOffMain(
@@ -227,11 +239,13 @@ public final class ScreenCaptureEngine {
             backingScaleFactor: 1.0
         )
 
+        let w = min(screen.frame.width, max(4, localTopLeft.width))
+        let h = min(screen.frame.height, max(4, localTopLeft.height))
         let sourceRect = CGRect(
-            x: max(0, localTopLeft.x),
-            y: max(0, localTopLeft.y),
-            width: max(4, localTopLeft.width),
-            height: max(4, localTopLeft.height)
+            x: min(max(0, localTopLeft.x), max(0, screen.frame.width - w)),
+            y: min(max(0, localTopLeft.y), max(0, screen.frame.height - h)),
+            width: w,
+            height: h
         )
         let selfPID = ProcessInfo.processInfo.processIdentifier
 
@@ -296,7 +310,46 @@ public final class ScreenCaptureEngine {
         excludePID: pid_t,
         cache: ShareableContentCache
     ) async throws -> [CGDirectDisplayID: CapturedDisplayFrame] {
-        let shareable = try await cache.get(forceRefresh: true)
+        // Reuse warm SCShareableContent cache for instant (<60ms) screenshot popup; fall back to
+        // forced refresh only if any active display is missing or capture returns empty.
+        var shareable = try await cache.get(forceRefresh: false)
+        let missingAnyDisplay = descriptors.contains { desc in
+            !shareable.displays.contains(where: { $0.displayID == desc.displayID })
+        }
+        if missingAnyDisplay {
+            shareable = try await cache.get(forceRefresh: true)
+        }
+
+        var captured = try await performMultiDisplayCapture(
+            shareable: shareable,
+            descriptors: descriptors,
+            excludePID: excludePID
+        )
+        let missingCaptured = descriptors.filter { captured[$0.displayID] == nil }
+        if !missingCaptured.isEmpty {
+            // One-shot refresh retry for any displays that failed against a cached SCShareableContent
+            let refreshed = try await cache.get(forceRefresh: true)
+            let retried = try await performMultiDisplayCapture(
+                shareable: refreshed,
+                descriptors: missingCaptured,
+                excludePID: excludePID
+            )
+            for (id, frame) in retried {
+                captured[id] = frame
+            }
+        }
+        if captured.isEmpty {
+            throw ScreenCaptureError.captureFailed("Unable to capture any active display (check Screen Recording permission).")
+        }
+        return captured
+    }
+
+    nonisolated private static func performMultiDisplayCapture(
+        shareable: SCShareableContent,
+        descriptors: [DisplayDescriptor],
+        excludePID: pid_t
+    ) async throws -> [CGDirectDisplayID: CapturedDisplayFrame] {
+        let ownApps = shareable.applications.filter { $0.processID == excludePID }
         let ownWindows = shareable.windows.filter { $0.owningApplication?.processID == excludePID }
 
         final class SendableCaptureWork: @unchecked Sendable {
@@ -304,9 +357,13 @@ public final class ScreenCaptureEngine {
             let filter: SCContentFilter
             let config: SCStreamConfiguration
 
-            init(desc: DisplayDescriptor, display: SCDisplay, excludingWindows: [SCWindow]) {
+            init(desc: DisplayDescriptor, display: SCDisplay, excludingApps: [SCRunningApplication], excludingWindows: [SCWindow]) {
                 self.desc = desc
-                self.filter = SCContentFilter(display: display, excludingWindows: excludingWindows)
+                if !excludingApps.isEmpty {
+                    self.filter = SCContentFilter(display: display, excludingApplications: excludingApps, exceptingWindows: [])
+                } else {
+                    self.filter = SCContentFilter(display: display, excludingWindows: excludingWindows)
+                }
                 let cfg = SCStreamConfiguration()
                 cfg.width = max(1, Int((desc.screenFrame.width * desc.scaleFactor).rounded()))
                 cfg.height = max(1, Int((desc.screenFrame.height * desc.scaleFactor).rounded()))
@@ -320,10 +377,10 @@ public final class ScreenCaptureEngine {
             guard let scDisplay = shareable.displays.first(where: { $0.displayID == desc.displayID }) else {
                 return nil
             }
-            return SendableCaptureWork(desc: desc, display: scDisplay, excludingWindows: ownWindows)
+            return SendableCaptureWork(desc: desc, display: scDisplay, excludingApps: ownApps, excludingWindows: ownWindows)
         }
 
-        let result: [CGDirectDisplayID: CapturedDisplayFrame] = try await withThrowingTaskGroup(
+        return try await withThrowingTaskGroup(
             of: (CGDirectDisplayID, CapturedDisplayFrame)?.self
         ) { group in
             for work in workItems {
@@ -358,11 +415,6 @@ public final class ScreenCaptureEngine {
             }
             return map
         }
-
-        if result.isEmpty {
-            throw ScreenCaptureError.captureFailed("Unable to capture any active display (check Screen Recording permission).")
-        }
-        return result
     }
 
     nonisolated private static func captureRegionOffMain(
@@ -374,23 +426,32 @@ public final class ScreenCaptureEngine {
         forceRefreshContent: Bool
     ) async throws -> CGImage {
         let shareable = try await cache.get(forceRefresh: forceRefreshContent)
-        guard let scDisplay = shareable.displays.first(where: { $0.displayID == displayID }) else {
-            // Retry once with fresh display list on hot-plug
-            let refreshed = try await cache.get(forceRefresh: true)
-            guard let retriedDisplay = refreshed.displays.first(where: { $0.displayID == displayID }) else {
-                throw ScreenCaptureError.displayNotFound
+        if let scDisplay = shareable.displays.first(where: { $0.displayID == displayID }) {
+            do {
+                return try await performSingleRegionCapture(
+                    scDisplay: scDisplay,
+                    shareable: shareable,
+                    sourceRect: sourceRect,
+                    scale: scale,
+                    excludePID: excludePID
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if forceRefreshContent {
+                    throw error
+                }
+                // Fall through to one forced refresh retry in case display/window topology went stale
             }
-            return try await performSingleRegionCapture(
-                scDisplay: retriedDisplay,
-                allWindows: refreshed.windows,
-                sourceRect: sourceRect,
-                scale: scale,
-                excludePID: excludePID
-            )
+        }
+
+        let refreshed = try await cache.get(forceRefresh: true)
+        guard let retriedDisplay = refreshed.displays.first(where: { $0.displayID == displayID }) else {
+            throw ScreenCaptureError.displayNotFound
         }
         return try await performSingleRegionCapture(
-            scDisplay: scDisplay,
-            allWindows: shareable.windows,
+            scDisplay: retriedDisplay,
+            shareable: refreshed,
             sourceRect: sourceRect,
             scale: scale,
             excludePID: excludePID
@@ -399,13 +460,19 @@ public final class ScreenCaptureEngine {
 
     nonisolated private static func performSingleRegionCapture(
         scDisplay: SCDisplay,
-        allWindows: [SCWindow],
+        shareable: SCShareableContent,
         sourceRect: CGRect,
         scale: CGFloat,
         excludePID: pid_t
     ) async throws -> CGImage {
-        let ownWindows = allWindows.filter { $0.owningApplication?.processID == excludePID }
-        let filter = SCContentFilter(display: scDisplay, excludingWindows: ownWindows)
+        let ownApps = shareable.applications.filter { $0.processID == excludePID }
+        let ownWindows = shareable.windows.filter { $0.owningApplication?.processID == excludePID }
+        let filter: SCContentFilter
+        if !ownApps.isEmpty {
+            filter = SCContentFilter(display: scDisplay, excludingApplications: ownApps, exceptingWindows: [])
+        } else {
+            filter = SCContentFilter(display: scDisplay, excludingWindows: ownWindows)
+        }
 
         let config = SCStreamConfiguration()
         config.sourceRect = sourceRect

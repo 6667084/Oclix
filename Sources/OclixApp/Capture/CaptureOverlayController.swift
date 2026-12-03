@@ -234,7 +234,7 @@ public final class CaptureOverlayController {
 
             let panel = OverlayPanel(
                 contentRect: screen.frame,
-                styleMask: [.borderless, .nonactivatingPanel],
+                styleMask: [.borderless],
                 backing: .buffered,
                 defer: false
             )
@@ -259,6 +259,7 @@ public final class CaptureOverlayController {
                 hintText: hint,
                 modeBadgeText: modeBadge,
                 snapPromptText: snapPrompt,
+                textPlaceholder: L10n.tr("capture.text.placeholder", language: currentLanguage),
                 toolbarState: toolbarState,
                 snapDetector: snapDetector,
                 autoSnapEnabled: autoSnapEnabled,
@@ -305,15 +306,28 @@ public final class CaptureOverlayController {
                 self.repositionToolbarPanel()
             }
 
-            canvas.onAnnotationsChanged = { [weak self] updated, canRedo in
+            canvas.onAnnotationsChanged = { [weak self] updated, canUndo, canRedo in
                 guard let self, self.activeSessionID == sessionID else { return }
                 self.annotations = updated
-                self.toolbarState.canUndo = !updated.isEmpty
+                self.toolbarState.canUndo = canUndo
                 self.toolbarState.canRedo = canRedo
             }
 
             canvas.onCancelRequested = { [weak self] in
                 self?.finish(with: .cancelled, expectedSessionID: sessionID)
+            }
+
+            canvas.onQuickCopyRequested = { [weak self] in
+                guard let self, self.activeSessionID == sessionID, self.activeSelectionGlobalRect.width >= 6 else { return }
+                self.dispatchFinalCapture(sessionID: sessionID, kind: .copy(self.activeSelectionGlobalRect.size))
+            }
+
+            canvas.onToolAutoCleared = { [weak self] in
+                guard let self, self.activeSessionID == sessionID else { return }
+                if self.toolbarState.activeTool != .none {
+                    self.toolbarState.activeTool = .none
+                    self.repositionToolbarPanel()
+                }
             }
 
             panel.contentView = canvas
@@ -333,9 +347,12 @@ public final class CaptureOverlayController {
             guard let self, self.activeSessionID == sessionID else { return event }
             let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
 
-            // When user is actively typing inside an inline text annotation field, let standard text editing keys pass through!
+            // When user is actively typing inside an inline text annotation field, let standard text editing keys & IME pass through!
             if let canvas = self.activeCanvasView, canvas.isEditingText {
-                if event.keyCode == 53 { // ESC cancels inline text edit
+                if event.keyCode == 53 { // ESC: let active IME composition dismiss first before cancelling the text box
+                    if canvas.hasActiveMarkedText {
+                        return event
+                    }
                     canvas.cancelInlineTextEditor()
                     return nil
                 }
@@ -347,7 +364,9 @@ public final class CaptureOverlayController {
             }
 
             if event.keyCode == 53 { // ESC
-                if !self.isFinalizingCapture && self.toolbarState.activeTool != .none {
+                if !self.isFinalizingCapture, let canvas = self.activeCanvasView, canvas.hasSelectedAnnotation {
+                    canvas.clearSelectedAnnotation()
+                } else if !self.isFinalizingCapture && self.toolbarState.activeTool != .none {
                     self.toolbarState.activeTool = .none
                     self.activeCanvasView?.activeAnnotationTool = .none
                     self.repositionToolbarPanel()
@@ -359,11 +378,29 @@ public final class CaptureOverlayController {
             if self.isFinalizingCapture {
                 return nil
             }
+            if (event.keyCode == 51 || event.keyCode == 117), mods.isEmpty,
+               let canvas = self.activeCanvasView { // Delete / Forward Delete
+                canvas.cancelActiveInteractionsIfNeeded()
+                if canvas.deleteSelectedAnnotation() {
+                    return nil
+                }
+            }
+            if [123, 124, 125, 126].contains(event.keyCode), (mods.isEmpty || mods == [.shift]),
+               let canvas = self.activeCanvasView, canvas.hasSelectedAnnotation { // Arrow keys nudge selected annotation
+                canvas.cancelActiveInteractionsIfNeeded()
+                let step: CGFloat = mods.contains(.shift) ? 8.0 : 1.0
+                let dx: CGFloat = (event.keyCode == 123) ? -step : (event.keyCode == 124 ? step : 0)
+                let dy: CGFloat = (event.keyCode == 125) ? -step : (event.keyCode == 126 ? step : 0)
+                canvas.nudgeSelectedAnnotation(dx: dx, dy: dy)
+                return nil
+            }
             if mods == [.command] && event.keyCode == 6 { // ⌘Z -> undo annotation
+                self.activeCanvasView?.cancelActiveInteractionsIfNeeded()
                 self.activeCanvasView?.undoAnnotation()
                 return nil
             }
             if mods == [.command, .shift] && event.keyCode == 6 { // ⇧⌘Z -> redo annotation
+                self.activeCanvasView?.cancelActiveInteractionsIfNeeded()
                 self.activeCanvasView?.redoAnnotation()
                 return nil
             }
@@ -567,7 +604,7 @@ public final class CaptureOverlayController {
         // Anchor secondary tool attribute bar away from the selection edge so opening/switching tools
         // NEVER shifts the primary toolbar row out from under the user's cursor!
         let spaceBelowSelection = globalRect.minY - screen.visibleFrame.minY
-        toolbarState.secondaryBarAbovePrimary = (spaceBelowSelection < 118)
+        toolbarState.secondaryBarAbovePrimary = (spaceBelowSelection < 142)
 
         let view = CaptureToolbarView(
             language: currentLanguage,
@@ -579,11 +616,14 @@ public final class CaptureOverlayController {
                 guard let self, self.activeSessionID == sessionID else { return }
                 self.activeCanvasView?.commitInlineTextEditorIfNeeded()
                 self.activeCanvasView?.activeAnnotationTool = newTool
+                // Ensure the overlay panel stays key window so clicks & text input respond on the very first tap
+                self.activeCanvasView?.window?.makeKeyAndOrderFront(nil)
                 self.repositionToolbarPanel()
             },
             onStyleChanged: { [weak self] in
                 guard let self, self.activeSessionID == sessionID else { return }
                 self.activeCanvasView?.syncActiveTextEditorStyle()
+                self.activeCanvasView?.applyToolbarStyleToSelectedAnnotation()
             },
             onScrollCapture: { [weak self] in
                 self?.beginScrollCapture(sessionID: sessionID)
@@ -664,7 +704,7 @@ public final class CaptureOverlayController {
         }
         // Keep primary toolbar row anchored at its current screen edge without a 1-frame jump
         let spaceBelowSelection = activeSelectionGlobalRect.minY - screen.visibleFrame.minY
-        let shouldPlaceSecondaryAbove = (spaceBelowSelection < 118)
+        let shouldPlaceSecondaryAbove = (spaceBelowSelection < 142)
         if toolbarState.secondaryBarAbovePrimary != shouldPlaceSecondaryAbove {
             toolbarState.secondaryBarAbovePrimary = shouldPlaceSecondaryAbove
         }
@@ -696,10 +736,10 @@ public final class CaptureOverlayController {
     ) -> NSRect {
         hosting.layoutSubtreeIfNeeded()
         let fitted = hosting.fittingSize
-        let safeW = (fitted.width.isFinite && fitted.width > 0) ? fitted.width : 460
-        let safeH = (fitted.height.isFinite && fitted.height > 0) ? fitted.height : 64
-        let toolbarWidth = max(300, ceil(safeW))
-        let toolbarHeight = max(60, ceil(safeH))
+        let safeW = (fitted.width.isFinite && fitted.width > 0) ? fitted.width : 640
+        let safeH = (fitted.height.isFinite && fitted.height > 0) ? fitted.height : 84
+        let toolbarWidth = max(360, ceil(safeW))
+        let toolbarHeight = max(72, ceil(safeH))
 
         let visible = screen.visibleFrame
         let margin: CGFloat = 4
@@ -810,10 +850,16 @@ private enum SelectionResizeHandle {
     case bottomLeft, bottom, bottomRight
 }
 
+private enum ActiveAnnotationDrag {
+    case move(id: UUID, initialElement: AnnotationElement, initialCanvasPoint: CGPoint, initialAnnotations: [AnnotationElement], didMoveBeyondThreshold: Bool)
+    case resize(id: UUID, handle: AnnotationHandle, initialElement: AnnotationElement, initialTextSize: CGSize?, initialAnnotations: [AnnotationElement])
+}
+
 private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
     private let screen: NSScreen
     private let frozenImage: CGImage?
     private let hintText: String
+    private let textPlaceholder: String
     private let toolbarState: CaptureToolbarState
     private let snapDetector: WindowElementSnapDetector?
     private let autoSnapEnabled: Bool
@@ -828,6 +874,7 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
     private var pendingSnapOnMouseDown: CGRect?
     private var activeResizeHandle: SelectionResizeHandle?
     private var resizeInitialRect: CGRect?
+    private var resizeInitialAnnotations: [AnnotationElement] = []
 
     private var snapHoverTask: Task<Void, Never>?
     private var lastSnapAnchorPoint: CGPoint = .zero
@@ -842,8 +889,21 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
         didSet {
             updateDimMask()
             overlayDrawingView.selectionRect = selectionRect
-            overlayDrawingView.selectionCroppedImage = croppedSelectionPreviewImage()
+            refreshMosaicPreviewImageIfNeeded()
             overlayDrawingView.needsDisplay = true
+        }
+    }
+
+    /// Computes cropped frozen image ONLY when a pixelate/blur mosaic annotation actually needs it,
+    /// eliminating expensive per-frame CGImage crops during selection dragging for 120Hz responsiveness.
+    private func refreshMosaicPreviewImageIfNeeded() {
+        let needsMosaicBackdrop = annotations.contains(where: { $0.tool == .mosaic && $0.mosaicStyle != .solidPrivacy })
+            || (inProgressAnnotation?.tool == .mosaic && inProgressAnnotation?.mosaicStyle != .solidPrivacy)
+            || activeAnnotationTool == .mosaic
+        if needsMosaicBackdrop {
+            overlayDrawingView.selectionCroppedImage = croppedSelectionPreviewImage()
+        } else {
+            overlayDrawingView.selectionCroppedImage = nil
         }
     }
     private var trackingAreaRef: NSTrackingArea?
@@ -854,25 +914,53 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
             if activeAnnotationTool != .text {
                 commitInlineTextEditorIfNeeded()
             }
+            if activeAnnotationTool == .mosaic {
+                refreshMosaicPreviewImageIfNeeded()
+                overlayDrawingView.needsDisplay = true
+            }
+            if activeAnnotationTool != .none,
+               let selID = selectedAnnotationID,
+               let elem = annotations.first(where: { $0.id == selID }),
+               elem.tool != activeAnnotationTool {
+                // Switching to a different drawing tool clears the previous incompatible selection
+                selectedAnnotationID = nil
+            }
             updateCursorForTool()
         }
     }
     private var annotations: [AnnotationElement] = []
-    private var redoStack: [AnnotationElement] = []
+    private var undoHistory: [[AnnotationElement]] = []
+    private var redoHistory: [[AnnotationElement]] = []
+    private let maxHistoryDepth = 80
     private var inProgressAnnotation: AnnotationElement?
+    private var selectedAnnotationID: UUID? {
+        didSet {
+            overlayDrawingView.selectedAnnotationID = selectedAnnotationID
+            overlayDrawingView.needsDisplay = true
+        }
+    }
+    private var activeAnnotationDrag: ActiveAnnotationDrag?
+    private var isSyncingToolbarFromSelection = false
 
-    // Inline text annotation editor
+    // Inline text annotation editor (supports both new text and double-click re-editing existing text)
     private var activeTextField: NSTextField?
     private var activeTextNormalizedOrigin: CGPoint = .zero
+    private var editingExistingTextID: UUID?
     private var isTornDown = false
     var isEditingText: Bool { activeTextField != nil }
+    var hasSelectedAnnotation: Bool {
+        guard let id = selectedAnnotationID else { return false }
+        return annotations.contains(where: { $0.id == id })
+    }
 
     var onCursorMovedOnScreen: (() -> Void)?
     var onNewSelectionStarted: (() -> Void)?
     var onSelectionFinished: ((CGRect) -> Void)?
     var onSelectionAdjusted: ((CGRect) -> Void)?
-    var onAnnotationsChanged: (([AnnotationElement], Bool) -> Void)?
+    var onAnnotationsChanged: (([AnnotationElement], Bool, Bool) -> Void)?
     var onCancelRequested: (() -> Void)?
+    var onQuickCopyRequested: (() -> Void)?
+    var onToolAutoCleared: (() -> Void)?
 
     init(
         frame: NSRect,
@@ -881,6 +969,7 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
         hintText: String,
         modeBadgeText: String,
         snapPromptText: String,
+        textPlaceholder: String,
         toolbarState: CaptureToolbarState,
         snapDetector: WindowElementSnapDetector?,
         autoSnapEnabled: Bool,
@@ -890,6 +979,7 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
         self.screen = screen
         self.frozenImage = frozenImage
         self.hintText = hintText
+        self.textPlaceholder = textPlaceholder
         self.toolbarState = toolbarState
         self.snapDetector = snapDetector
         self.autoSnapEnabled = autoSnapEnabled
@@ -934,8 +1024,15 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
         }
 
         if let initPt = initialCursorPoint, autoSnapEnabled {
+            applyInstantWindowSnap(atLocalPoint: initPt)
             scheduleSnapProbe(atLocalPoint: initPt)
         }
+    }
+
+    /// Critical for instant responsiveness: ensures the very first click after clicking any toolbar button
+    /// is delivered straight to `mouseDown` instead of being swallowed to activate the overlay window.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
     }
 
     @available(*, unavailable)
@@ -1005,6 +1102,8 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
         onSelectionAdjusted = nil
         onAnnotationsChanged = nil
         onCancelRequested = nil
+        onQuickCopyRequested = nil
+        onToolAutoCleared = nil
     }
 
     func clearCursorIndicator() {
@@ -1025,12 +1124,17 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
         pendingSnapOnMouseDown = nil
         activeResizeHandle = nil
         resizeInitialRect = nil
+        resizeInitialAnnotations.removeAll()
+        activeAnnotationDrag = nil
+        selectedAnnotationID = nil
         inProgressAnnotation = nil
         annotations.removeAll()
-        redoStack.removeAll()
+        undoHistory.removeAll()
+        redoHistory.removeAll()
         activeAnnotationTool = .none
         overlayDrawingView.annotations = []
         overlayDrawingView.inProgressAnnotation = nil
+        overlayDrawingView.selectedAnnotationID = nil
         overlayDrawingView.cursorPoint = nil
         snappedLocalRect = nil
         overlayDrawingView.snappedTitle = ""
@@ -1041,11 +1145,15 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
         cancelSnapHoverTimer()
         cancelInlineTextEditor()
         annotations.removeAll()
-        redoStack.removeAll()
+        undoHistory.removeAll()
+        redoHistory.removeAll()
+        activeAnnotationDrag = nil
+        selectedAnnotationID = nil
         inProgressAnnotation = nil
         activeAnnotationTool = .none
         overlayDrawingView.annotations = []
         overlayDrawingView.inProgressAnnotation = nil
+        overlayDrawingView.selectedAnnotationID = nil
         overlayDrawingView.cursorPoint = nil
         snappedLocalRect = nil
         overlayDrawingView.snappedTitle = ""
@@ -1053,26 +1161,178 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
         selectionRect = rect
     }
 
+    func clearSelectedAnnotation() {
+        selectedAnnotationID = nil
+    }
+
+    @discardableResult
+    func deleteSelectedAnnotation() -> Bool {
+        guard let selID = selectedAnnotationID,
+              let idx = annotations.firstIndex(where: { $0.id == selID }) else {
+            return false
+        }
+        pushUndoSnapshot(annotations)
+        annotations.remove(at: idx)
+        selectedAnnotationID = nil
+        notifyAnnotationsMutated()
+        return true
+    }
+
+    func nudgeSelectedAnnotation(dx: CGFloat, dy: CGFloat) {
+        guard let sel = selectionRect,
+              let selID = selectedAnnotationID,
+              let idx = annotations.firstIndex(where: { $0.id == selID }) else {
+            return
+        }
+        let moved = AnnotationGeometry.translated(annotations[idx], delta: CGPoint(x: dx, y: dy), in: sel)
+        guard moved != annotations[idx] else { return }
+        pushUndoSnapshot(annotations)
+        annotations[idx] = moved
+        notifyAnnotationsMutated()
+    }
+
+    var hasActiveMarkedText: Bool {
+        guard let editor = activeTextField?.currentEditor() as? NSTextView else { return false }
+        return editor.hasMarkedText()
+    }
+
+    func cancelActiveInteractionsIfNeeded() {
+        if let drag = activeAnnotationDrag {
+            switch drag {
+            case .move(_, _, _, let initialAnnotations, _),
+                 .resize(_, _, _, _, let initialAnnotations):
+                annotations = initialAnnotations
+                overlayDrawingView.annotations = annotations
+                overlayDrawingView.needsDisplay = true
+            }
+            activeAnnotationDrag = nil
+        }
+        if inProgressAnnotation != nil {
+            inProgressAnnotation = nil
+            overlayDrawingView.inProgressAnnotation = nil
+            overlayDrawingView.needsDisplay = true
+        }
+        if activeResizeHandle != nil {
+            if let initial = resizeInitialRect {
+                selectionRect = initial
+                if !resizeInitialAnnotations.isEmpty {
+                    annotations = resizeInitialAnnotations
+                    overlayDrawingView.annotations = annotations
+                }
+            }
+            activeResizeHandle = nil
+            resizeInitialRect = nil
+            resizeInitialAnnotations.removeAll()
+            dragStart = nil
+        }
+    }
+
+    func applyToolbarStyleToSelectedAnnotation() {
+        guard !isSyncingToolbarFromSelection,
+              !isEditingText,
+              let selID = selectedAnnotationID,
+              let idx = annotations.firstIndex(where: { $0.id == selID }) else {
+            return
+        }
+        var updated = annotations[idx]
+        switch updated.tool {
+        case .none:
+            return
+        case .rectangle, .ellipse, .arrow, .line, .pen, .highlighter:
+            updated.strokeHex = toolbarState.strokeHex
+            updated.lineWidth = toolbarState.lineWidth
+        case .number:
+            updated.strokeHex = toolbarState.strokeHex
+        case .text:
+            updated.strokeHex = toolbarState.strokeHex
+            updated.fontFamily = toolbarState.fontFamily
+            updated.fontSize = toolbarState.fontSize
+            updated.isUnderlined = toolbarState.isUnderlined
+        case .emoji:
+            updated.text = toolbarState.selectedEmoji
+            updated.fontSize = toolbarState.emojiSize
+        case .mosaic:
+            updated.mosaicStyle = toolbarState.mosaicStyle
+            updated.mosaicBlockSize = toolbarState.mosaicBlockSize
+        }
+        guard updated != annotations[idx] else { return }
+        pushUndoSnapshot(annotations)
+        annotations[idx] = updated
+        notifyAnnotationsMutated()
+    }
+
+    private func syncToolbarState(from element: AnnotationElement) {
+        isSyncingToolbarFromSelection = true
+        defer { isSyncingToolbarFromSelection = false }
+        switch element.tool {
+        case .none:
+            break
+        case .rectangle, .ellipse, .arrow, .line, .pen, .highlighter:
+            toolbarState.strokeHex = element.strokeHex
+            toolbarState.lineWidth = element.lineWidth
+        case .number:
+            toolbarState.strokeHex = element.strokeHex
+        case .text:
+            toolbarState.strokeHex = element.strokeHex
+            toolbarState.fontFamily = element.fontFamily
+            toolbarState.fontSize = element.fontSize
+            toolbarState.isUnderlined = element.isUnderlined
+        case .emoji:
+            toolbarState.selectedEmoji = element.text
+            toolbarState.emojiSize = element.fontSize
+        case .mosaic:
+            toolbarState.mosaicStyle = element.mosaicStyle
+            toolbarState.mosaicBlockSize = element.mosaicBlockSize
+        }
+    }
+
     func undoAnnotation() {
         if isEditingText {
             cancelInlineTextEditor()
             return
         }
-        guard let last = annotations.popLast() else { return }
-        redoStack.append(last)
-        recomputeSequenceCounter()
-        overlayDrawingView.annotations = annotations
-        overlayDrawingView.needsDisplay = true
-        onAnnotationsChanged?(annotations, !redoStack.isEmpty)
+        guard let prev = undoHistory.popLast() else { return }
+        redoHistory.append(annotations)
+        annotations = prev
+        if let selID = selectedAnnotationID, let elem = annotations.first(where: { $0.id == selID }) {
+            syncToolbarState(from: elem)
+        } else {
+            selectedAnnotationID = nil
+        }
+        notifyAnnotationsMutated()
     }
 
     func redoAnnotation() {
-        guard let restored = redoStack.popLast() else { return }
-        annotations.append(restored)
+        if isEditingText {
+            cancelInlineTextEditor()
+            return
+        }
+        guard let restored = redoHistory.popLast() else { return }
+        undoHistory.append(annotations)
+        annotations = restored
+        if let selID = selectedAnnotationID, let elem = annotations.first(where: { $0.id == selID }) {
+            syncToolbarState(from: elem)
+        } else {
+            selectedAnnotationID = nil
+        }
+        notifyAnnotationsMutated()
+    }
+
+    private func pushUndoSnapshot(_ snapshot: [AnnotationElement]) {
+        undoHistory.append(snapshot)
+        if undoHistory.count > maxHistoryDepth {
+            undoHistory.removeFirst(undoHistory.count - maxHistoryDepth)
+        }
+        redoHistory.removeAll()
+    }
+
+    private func notifyAnnotationsMutated() {
         recomputeSequenceCounter()
+        refreshMosaicPreviewImageIfNeeded()
         overlayDrawingView.annotations = annotations
+        overlayDrawingView.selectedAnnotationID = selectedAnnotationID
         overlayDrawingView.needsDisplay = true
-        onAnnotationsChanged?(annotations, !redoStack.isEmpty)
+        onAnnotationsChanged?(annotations, !undoHistory.isEmpty, !redoHistory.isEmpty)
     }
 
     private func recomputeSequenceCounter() {
@@ -1093,18 +1353,41 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
         }
     }
 
-    // MARK: - Auto-Snap Hover Probing (Option A: Highlight after dwell, click to confirm, drag to manual-select)
+    // MARK: - Auto-Snap Hover Probing (0ms instant window highlight like WeChat + optional fine AX dwell)
+
+    private func applyInstantWindowSnap(atLocalPoint localPt: CGPoint) {
+        guard autoSnapEnabled, selectionRect == nil, dragStart == nil, let detector = snapDetector else {
+            return
+        }
+        let screenFrame = screen.frame
+        let globalPt = CGPoint(x: screenFrame.origin.x + localPt.x, y: screenFrame.origin.y + localPt.y)
+        if let winTarget = detector.bestWindowMatch(at: globalPt, onScreenFrame: screenFrame) {
+            let localSnap = CGRect(
+                x: winTarget.rectInAppKit.origin.x - screenFrame.origin.x,
+                y: winTarget.rectInAppKit.origin.y - screenFrame.origin.y,
+                width: winTarget.rectInAppKit.width,
+                height: winTarget.rectInAppKit.height
+            ).intersection(self.bounds)
+            if !localSnap.isNull, localSnap.width >= 20, localSnap.height >= 20 {
+                if snappedLocalRect != localSnap || overlayDrawingView.snappedTitle != winTarget.title {
+                    overlayDrawingView.snappedTitle = winTarget.title
+                    snappedLocalRect = localSnap
+                }
+                return
+            }
+        }
+        if snappedLocalRect != nil {
+            overlayDrawingView.snappedTitle = ""
+            snappedLocalRect = nil
+        }
+    }
 
     private func scheduleSnapProbe(atLocalPoint localPt: CGPoint) {
         guard autoSnapEnabled, selectionRect == nil, dragStart == nil, let detector = snapDetector else {
             return
         }
         let movedFromAnchor = hypot(localPt.x - lastSnapAnchorPoint.x, localPt.y - lastSnapAnchorPoint.y)
-        if let existing = snappedLocalRect, !existing.contains(localPt) {
-            snappedLocalRect = nil
-            overlayDrawingView.snappedTitle = ""
-        }
-        if movedFromAnchor < 5, snapHoverTask != nil {
+        if movedFromAnchor < 6, snapHoverTask != nil {
             return
         }
         lastSnapAnchorPoint = localPt
@@ -1132,84 +1415,229 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
                     self.overlayDrawingView.snappedTitle = target.title
                     self.snappedLocalRect = localSnap
                 }
-            } else {
-                self.overlayDrawingView.snappedTitle = ""
-                self.snappedLocalRect = nil
             }
         }
     }
 
-    // MARK: - Inline Text Editor (System Font, Size, Underline, Color)
+    // MARK: - WeChat-Style Live Inline Text Annotation Editor (Multi-line, Auto-sizing, Full IME Support)
 
-    private func beginInlineTextEditor(at localPoint: CGPoint, inside selection: CGRect) {
+    private func beginInlineTextEditor(at localPoint: CGPoint, inside selection: CGRect, editingExisting existing: AnnotationElement? = nil) {
         commitInlineTextEditorIfNeeded()
 
-        let norm = normalizedPoint(localPoint, inside: selection)
+        if let existing {
+            editingExistingTextID = existing.id
+            syncToolbarState(from: existing)
+            overlayDrawingView.hiddenAnnotationID = existing.id
+            overlayDrawingView.needsDisplay = true
+        } else {
+            editingExistingTextID = nil
+            selectedAnnotationID = nil
+        }
+
+        let norm = existing?.startNormalized ?? normalizedPoint(localPoint, inside: selection)
         activeTextNormalizedOrigin = norm
+        let anchorPt = AnnotationGeometry.canvasPoint(fromNormalized: norm, in: selection)
 
-        let fontSize = toolbarState.fontSize
-        let fieldHeight = max(32, fontSize + 14)
-        let maxW = max(120, selection.maxX - localPoint.x - 4)
-        let fieldWidth = min(max(180, maxW), selection.width - 8)
-        let clampedX = min(max(selection.minX + 4, localPoint.x), max(selection.minX + 4, selection.maxX - fieldWidth - 4))
-        let clampedY = min(max(selection.minY + 4, localPoint.y - fieldHeight * 0.5), max(selection.minY + 4, selection.maxY - fieldHeight - 4))
+        let fontFamily = existing?.fontFamily ?? toolbarState.fontFamily
+        let fontSize = existing?.fontSize ?? toolbarState.fontSize
+        let lineH = AnnotationRenderer.singleLineHeight(family: fontFamily, size: fontSize)
+        let fieldHeight = max(32, ceil(lineH) + 12)
+        let maxAvailW = max(120, selection.maxX - anchorPt.x - 6)
+        let initialWidth = min(max(160, min(260, maxAvailW)), max(120, selection.width - 12))
+        let desiredX = (existing != nil) ? (anchorPt.x - 4.0) : anchorPt.x
+        let desiredTopY = (existing != nil) ? (anchorPt.y + lineH + 4.0) : (anchorPt.y + lineH * 0.65 + 4.0)
+        let clampedX = min(max(selection.minX + 4, desiredX), max(selection.minX + 4, selection.maxX - initialWidth - 4))
+        let clampedY = min(max(selection.minY + 4, desiredTopY - fieldHeight), max(selection.minY + 4, selection.maxY - fieldHeight - 4))
 
-        let tf = NSTextField(frame: NSRect(x: clampedX, y: clampedY, width: fieldWidth, height: fieldHeight))
+        let tf = NSTextField(frame: NSRect(x: clampedX, y: clampedY, width: initialWidth, height: fieldHeight))
+        tf.isEditable = true
+        tf.isSelectable = true
         tf.isBordered = false
         tf.drawsBackground = true
-        tf.backgroundColor = NSColor.black.withAlphaComponent(0.32)
         tf.focusRingType = .none
+        tf.usesSingleLineMode = false
+        tf.lineBreakMode = .byWordWrapping
+        tf.cell?.wraps = true
+        tf.cell?.isScrollable = false
         tf.wantsLayer = true
-        tf.layer?.cornerRadius = 5
-        tf.layer?.borderWidth = 1.2
+        tf.layer?.cornerRadius = 6
+        tf.layer?.borderWidth = 1.6
         tf.layer?.borderColor = NSColor.controlAccentColor.cgColor
         tf.delegate = self
-        tf.placeholderString = "..."
+        tf.placeholderString = textPlaceholder
+        if let existing {
+            tf.stringValue = existing.text
+        }
         addSubview(tf)
         activeTextField = tf
         syncActiveTextEditorStyle()
+        resizeActiveTextFieldToFitContent()
 
+        // Activate app & make overlay panel key window so Chinese/English IME and live caret work immediately!
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
         window?.makeFirstResponder(tf)
+        if let editor = tf.currentEditor() as? NSTextView {
+            editor.insertionPointColor = AnnotationRenderer.color(fromHex: toolbarState.strokeHex)
+            let endPos = (tf.stringValue as NSString).length
+            editor.selectedRange = NSRange(location: endPos, length: 0)
+        }
     }
 
     func syncActiveTextEditorStyle() {
         guard let tf = activeTextField else { return }
         let font = AnnotationRenderer.resolveFont(family: toolbarState.fontFamily, size: toolbarState.fontSize, weight: .semibold)
         let color = AnnotationRenderer.color(fromHex: toolbarState.strokeHex)
+        let isLightInk = (toolbarState.strokeHex.uppercased() == "#FFFFFF" || toolbarState.strokeHex.uppercased() == "#FFCC00")
+        tf.backgroundColor = isLightInk
+            ? NSColor.black.withAlphaComponent(0.58)
+            : NSColor.white.withAlphaComponent(0.86)
         tf.font = font
         tf.textColor = color
-
-        let text = tf.stringValue
-        var attrs: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: color
-        ]
-        if toolbarState.isUnderlined {
-            attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
-            attrs[.underlineColor] = color
-        }
-        tf.attributedStringValue = NSAttributedString(string: text, attributes: attrs)
+        tf.placeholderAttributedString = NSAttributedString(
+            string: textPlaceholder,
+            attributes: [
+                .font: font,
+                .foregroundColor: isLightInk
+                    ? NSColor.white.withAlphaComponent(0.55)
+                    : NSColor.black.withAlphaComponent(0.38)
+            ]
+        )
         if let editor = tf.currentEditor() as? NSTextView {
-            editor.typingAttributes = attrs
+            editor.insertionPointColor = color
+            editor.typingAttributes = [
+                .font: font,
+                .foregroundColor: color
+            ]
         }
-        let targetH = max(32, toolbarState.fontSize + 14)
+        resizeActiveTextFieldToFitContent()
+    }
+
+    private func resizeActiveTextFieldToFitContent() {
+        guard let tf = activeTextField, let sel = selectionRect else { return }
+        let font = AnnotationRenderer.resolveFont(family: toolbarState.fontFamily, size: toolbarState.fontSize, weight: .semibold)
+        let measureStr = tf.stringValue.isEmpty ? textPlaceholder : tf.stringValue
+        let maxAllowedW = max(140, sel.maxX - tf.frame.minX - 6)
+        let lines = measureStr.components(separatedBy: .newlines)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font]
+        var widestLine: CGFloat = 140
+        for line in lines {
+            let w = (line as NSString).size(withAttributes: attrs).width + 24
+            widestLine = max(widestLine, w)
+        }
+        let targetW = min(maxAllowedW, max(150, ceil(widestLine)))
+        let bounding = (measureStr as NSString).boundingRect(
+            with: NSSize(width: targetW - 10, height: max(200, sel.height)),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: attrs
+        )
+        let singleLineH = max(36, toolbarState.fontSize * 1.45 + 10)
+        let maxAllowedH = max(singleLineH, sel.height - 12)
+        let targetH = min(maxAllowedH, max(singleLineH, ceil(bounding.height) + 14))
+
         var f = tf.frame
-        if abs(f.height - targetH) > 1 {
-            f.size.height = targetH
-            tf.frame = f
+        let topY = f.maxY
+        f.size.width = targetW
+        f.size.height = targetH
+        // Grow downward as additional lines are typed, clamping inside selection bounds
+        f.origin.y = max(sel.minY + 4, min(sel.maxY - targetH - 4, topY - targetH))
+        f.origin.x = min(max(sel.minX + 4, f.origin.x), max(sel.minX + 4, sel.maxX - targetW - 4))
+        tf.frame = f
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        resizeActiveTextFieldToFitContent()
+    }
+
+    private func extractVisuallyWrappedText(from tf: NSTextField, fallback: String) -> String {
+        guard let editor = tf.currentEditor() as? NSTextView,
+              let layoutManager = editor.layoutManager,
+              let textContainer = editor.textContainer else {
+            return fallback
         }
+        let fullStr = editor.string as NSString
+        guard fullStr.length > 0 else { return fallback }
+        layoutManager.ensureLayout(for: textContainer)
+        let glyphRange = layoutManager.glyphRange(for: textContainer)
+        guard glyphRange.length > 0 else { return fallback }
+
+        var visualLines: [String] = []
+        layoutManager.enumerateLineFragments(forGlyphRange: glyphRange) { _, _, _, lineGlyphRange, _ in
+            let charRange = layoutManager.characterRange(forGlyphRange: lineGlyphRange, actualGlyphRange: nil)
+            guard charRange.location != NSNotFound, charRange.location + charRange.length <= fullStr.length else { return }
+            var piece = fullStr.substring(with: charRange)
+            if piece.hasSuffix("\r\n") {
+                piece.removeLast(2)
+            } else if piece.hasSuffix("\n") || piece.hasSuffix("\r") {
+                piece.removeLast()
+            }
+            visualLines.append(piece)
+        }
+        let joined = visualLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return joined.isEmpty ? fallback : joined
     }
 
     func commitInlineTextEditorIfNeeded() {
         guard let tf = activeTextField else { return }
-        let raw = tf.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawTrimmed = tf.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = rawTrimmed.isEmpty ? "" : extractVisuallyWrappedText(from: tf, fallback: rawTrimmed)
         let fieldFrame = tf.frame
+        let existingID = editingExistingTextID
+        editingExistingTextID = nil
+        overlayDrawingView.hiddenAnnotationID = nil
         tf.delegate = nil
+        tf.abortEditing()
+        if tf.window?.firstResponder === tf.currentEditor() || tf.window?.firstResponder === tf {
+            tf.window?.makeFirstResponder(nil)
+        }
         tf.removeFromSuperview()
         activeTextField = nil
 
-        guard !raw.isEmpty, let sel = selectionRect else { return }
-        let originPt = CGPoint(x: fieldFrame.minX + 3, y: fieldFrame.minY + 4)
+        guard let sel = selectionRect else {
+            overlayDrawingView.needsDisplay = true
+            return
+        }
+
+        if let existingID, let idx = annotations.firstIndex(where: { $0.id == existingID }) {
+            if raw.isEmpty {
+                pushUndoSnapshot(annotations)
+                annotations.remove(at: idx)
+                selectedAnnotationID = nil
+                notifyAnnotationsMutated()
+            } else {
+                var updated = annotations[idx]
+                updated.text = raw
+                updated.strokeHex = toolbarState.strokeHex
+                updated.fontFamily = toolbarState.fontFamily
+                updated.fontSize = toolbarState.fontSize
+                updated.isUnderlined = toolbarState.isUnderlined
+                if updated.fontSize != annotations[idx].fontSize {
+                    let oldLH = AnnotationRenderer.singleLineHeight(family: annotations[idx].fontFamily, size: annotations[idx].fontSize)
+                    let newLH = AnnotationRenderer.singleLineHeight(family: updated.fontFamily, size: updated.fontSize)
+                    let oldPt = AnnotationGeometry.canvasPoint(fromNormalized: annotations[idx].startNormalized, in: sel)
+                    let shifted = normalizedPoint(CGPoint(x: oldPt.x, y: oldPt.y + oldLH - newLH), inside: sel)
+                    updated.startNormalized = shifted
+                    updated.endNormalized = shifted
+                }
+                if updated != annotations[idx] {
+                    pushUndoSnapshot(annotations)
+                    annotations[idx] = updated
+                    selectedAnnotationID = updated.id
+                    notifyAnnotationsMutated()
+                } else {
+                    overlayDrawingView.needsDisplay = true
+                }
+            }
+            return
+        }
+
+        guard !raw.isEmpty else {
+            overlayDrawingView.needsDisplay = true
+            return
+        }
+        // Derive line-0 bottom uniformly from the field's top edge so single-line & multi-line never jump on commit
+        let lineH = AnnotationRenderer.singleLineHeight(family: toolbarState.fontFamily, size: toolbarState.fontSize)
+        let originPt = CGPoint(x: fieldFrame.minX + 4.0, y: fieldFrame.maxY - 4.0 - lineH)
         let normOrigin = normalizedPoint(originPt, inside: sel)
         let element = AnnotationElement(
             tool: .text,
@@ -1222,18 +1650,31 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
             fontSize: toolbarState.fontSize,
             isUnderlined: toolbarState.isUnderlined
         )
-        appendCommittedAnnotation(element)
+        appendCommittedAnnotation(element, selectAfterCommit: true)
     }
 
     func cancelInlineTextEditor() {
         guard let tf = activeTextField else { return }
+        editingExistingTextID = nil
+        overlayDrawingView.hiddenAnnotationID = nil
         tf.delegate = nil
+        tf.abortEditing()
+        if tf.window?.firstResponder === tf.currentEditor() || tf.window?.firstResponder === tf {
+            tf.window?.makeFirstResponder(nil)
+        }
         tf.removeFromSuperview()
         activeTextField = nil
+        overlayDrawingView.needsDisplay = true
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            let mods = NSApp.currentEvent?.modifierFlags.intersection([.shift, .option, .command]) ?? []
+            if mods.contains(.shift) || mods.contains(.option) {
+                textView.insertNewlineIgnoringFieldEditor(nil)
+                resizeActiveTextFieldToFitContent()
+                return true
+            }
             commitInlineTextEditorIfNeeded()
             return true
         }
@@ -1244,13 +1685,78 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
         return false
     }
 
-    private func appendCommittedAnnotation(_ element: AnnotationElement) {
+    private func appendCommittedAnnotation(_ element: AnnotationElement, selectAfterCommit: Bool = true) {
+        pushUndoSnapshot(annotations)
         annotations.append(element)
-        redoStack.removeAll()
-        recomputeSequenceCounter()
-        overlayDrawingView.annotations = annotations
-        overlayDrawingView.needsDisplay = true
-        onAnnotationsChanged?(annotations, false)
+        if selectAfterCommit {
+            selectedAnnotationID = element.id
+        }
+        notifyAnnotationsMutated()
+    }
+
+    // MARK: - Interactive Annotation Hit-Testing Helpers
+
+    private func measuredTextBounds(for item: AnnotationElement) -> CGSize? {
+        guard item.tool == .text else { return nil }
+        return AnnotationRenderer.measureTextSize(for: item, pixelScale: 1.0)
+    }
+
+    private func selectedAnnotationElement() -> AnnotationElement? {
+        guard let id = selectedAnnotationID else { return nil }
+        return annotations.first(where: { $0.id == id })
+    }
+
+    /// Finds the topmost annotation whose body contains `pt`, optionally restricted to a filter predicate.
+    private func hitTestAnnotationBody(
+        at pt: CGPoint,
+        in selection: CGRect,
+        where predicate: (AnnotationElement) -> Bool = { _ in true }
+    ) -> AnnotationElement? {
+        for item in annotations.reversed() where predicate(item) {
+            if AnnotationGeometry.hitTestBody(
+                at: pt,
+                for: item,
+                in: selection,
+                measuredTextBounds: measuredTextBounds(for: item)
+            ) {
+                return item
+            }
+        }
+        return nil
+    }
+
+    /// Determines whether an annotation is eligible for direct click-to-move/select under the current tool.
+    private func interactiveAnnotationHit(at pt: CGPoint, in selection: CGRect) -> AnnotationElement? {
+        if activeAnnotationTool == .none {
+            return hitTestAnnotationBody(at: pt, in: selection)
+        }
+        // In pen / highlighter drawing mode, avoid intercepting strokes on body clicks (handles still resize selected stroke)
+        if activeAnnotationTool == .pen || activeAnnotationTool == .highlighter {
+            return nil
+        }
+        // For stamp/text tools, clicking any existing item of the same kind (or the currently selected item) selects & moves it
+        if activeAnnotationTool == .emoji || activeAnnotationTool == .number || activeAnnotationTool == .text {
+            return hitTestAnnotationBody(at: pt, in: selection) { item in
+                item.tool == activeAnnotationTool || item.id == selectedAnnotationID
+            }
+        }
+        // For shape/arrow/line/mosaic tools, clicking the currently selected element lets user immediately reposition it;
+        // clicking elsewhere draws a fresh annotation without interruption
+        if let selID = selectedAnnotationID {
+            return hitTestAnnotationBody(at: pt, in: selection) { $0.id == selID }
+        }
+        return nil
+    }
+
+    private func updateCursorForAnnotationHandle(_ handle: AnnotationHandle) {
+        switch handle {
+        case .left, .right:
+            NSCursor.resizeLeftRight.set()
+        case .top, .bottom:
+            NSCursor.resizeUpDown.set()
+        case .startPoint, .endPoint, .topLeft, .topRight, .bottomLeft, .bottomRight:
+            NSCursor.crosshair.set()
+        }
     }
 
     // MARK: - Mouse Handling
@@ -1276,13 +1782,50 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
         onCursorMovedOnScreen?()
         overlayDrawingView.cursorPoint = pt
 
-        if selectionRect == nil {
+        guard let sel = selectionRect else {
             NSCursor.crosshair.set()
             overlayDrawingView.needsDisplay = true
             updateLoupe(at: pt)
+            applyInstantWindowSnap(atLocalPoint: pt)
             scheduleSnapProbe(atLocalPoint: pt)
-        } else if activeAnnotationTool == .none, annotations.isEmpty, let sel = selectionRect {
-            updateResizeCursor(for: hitTestHandle(at: pt, in: sel))
+            return
+        }
+
+        // 1. Selected annotation handle takes highest priority across all tools
+        if let selectedElem = selectedAnnotationElement(),
+           let annHandle = AnnotationGeometry.hitTestHandle(
+            at: pt,
+            for: selectedElem,
+            in: sel,
+            measuredTextBounds: measuredTextBounds(for: selectedElem)
+           ) {
+            updateCursorForAnnotationHandle(annHandle)
+            return
+        }
+
+        // 2. Outer selection border resize takes priority when cursor is strictly outside the selection frame
+        let allowSelectionMove = (activeAnnotationTool == .none && annotations.isEmpty)
+        if !sel.contains(pt),
+           let outerSelHandle = hitTestHandle(at: pt, in: sel, includeInteriorMove: false, outerBorderOnly: true) {
+            updateResizeCursor(for: outerSelHandle)
+            return
+        }
+
+        // 3. Interactive annotation body hover -> openHand (ready to drag-move)
+        if interactiveAnnotationHit(at: pt, in: sel) != nil {
+            NSCursor.openHand.set()
+            return
+        }
+
+        // 4. Selection frame border/corner handles (always resizable even after adding annotations!)
+        let selHandle = hitTestHandle(at: pt, in: sel, includeInteriorMove: allowSelectionMove, outerBorderOnly: activeAnnotationTool != .none)
+        if let selHandle {
+            updateResizeCursor(for: selHandle)
+            return
+        }
+
+        if activeAnnotationTool == .none {
+            NSCursor.arrow.set()
         } else {
             updateCursorForTool()
         }
@@ -1290,6 +1833,19 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
 
     override func rightMouseDown(with event: NSEvent) {
         guard !isTornDown else { return }
+        if isEditingText {
+            cancelInlineTextEditor()
+            return
+        }
+        if selectedAnnotationID != nil {
+            selectedAnnotationID = nil
+            return
+        }
+        if activeAnnotationTool != .none {
+            activeAnnotationTool = .none
+            onToolAutoCleared?()
+            return
+        }
         onCancelRequested?()
     }
 
@@ -1298,14 +1854,93 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
         let pt = clampedToBounds(convert(event.locationInWindow, from: nil))
         cancelSnapHoverTimer()
 
-        if isEditingText {
+        let wasEditingText = isEditingText
+        if wasEditingText {
             commitInlineTextEditorIfNeeded()
         }
 
-        // 1. Active annotation tool
+        if let sel = selectionRect {
+            // 1. Selected annotation resize / endpoint handle (highest priority across all modes)
+            if let selectedElem = selectedAnnotationElement(),
+               let annHandle = AnnotationGeometry.hitTestHandle(
+                at: pt,
+                for: selectedElem,
+                in: sel,
+                measuredTextBounds: measuredTextBounds(for: selectedElem)
+               ) {
+                activeAnnotationDrag = .resize(
+                    id: selectedElem.id,
+                    handle: annHandle,
+                    initialElement: selectedElem,
+                    initialTextSize: measuredTextBounds(for: selectedElem),
+                    initialAnnotations: annotations
+                )
+                updateCursorForAnnotationHandle(annHandle)
+                return
+            }
+
+            // 2. Outer selection border handle (outside selection rect) so edge-hugging annotations never block crop resize
+            if !sel.contains(pt),
+               let outerHandle = hitTestHandle(at: pt, in: sel, includeInteriorMove: false, outerBorderOnly: true) {
+                activeResizeHandle = outerHandle
+                resizeInitialRect = sel
+                resizeInitialAnnotations = annotations
+                dragStart = pt
+                updateResizeCursor(for: outerHandle)
+                return
+            }
+
+            // 3. Interactive annotation body click -> select & drag-move (or double-click text to edit in place)
+            if let hitElem = interactiveAnnotationHit(at: pt, in: sel) {
+                selectedAnnotationID = hitElem.id
+                syncToolbarState(from: hitElem)
+                if hitElem.tool == .text && event.clickCount >= 2 {
+                    beginInlineTextEditor(at: pt, inside: sel, editingExisting: hitElem)
+                    return
+                }
+                activeAnnotationDrag = .move(
+                    id: hitElem.id,
+                    initialElement: hitElem,
+                    initialCanvasPoint: pt,
+                    initialAnnotations: annotations,
+                    didMoveBeyondThreshold: false
+                )
+                NSCursor.closedHand.set()
+                return
+            }
+
+            // 4. Selection frame border/corner handles (enlarge/shrink screenshot even with annotations!)
+            let allowSelectionMove = (activeAnnotationTool == .none && annotations.isEmpty)
+            if let handle = hitTestHandle(at: pt, in: sel, includeInteriorMove: allowSelectionMove, outerBorderOnly: activeAnnotationTool != .none) {
+                if handle == .move && event.clickCount >= 2 {
+                    onQuickCopyRequested?()
+                    return
+                }
+                activeResizeHandle = handle
+                resizeInitialRect = sel
+                resizeInitialAnnotations = annotations
+                dragStart = pt
+                updateResizeCursor(for: handle)
+                return
+            }
+
+            // Double-click empty interior of finalized selection in pointer mode copies screenshot immediately (WeChat gesture)
+            if activeAnnotationTool == .none && event.clickCount >= 2 && sel.contains(pt) {
+                selectedAnnotationID = nil
+                onQuickCopyRequested?()
+                return
+            }
+        }
+
+        // 4. Active annotation drawing tool
         if activeAnnotationTool != .none {
+            // Clicking empty space while editing text commits that text cleanly without spawning a second empty box
+            if wasEditingText && activeAnnotationTool == .text {
+                return
+            }
             guard let sel = selectionRect, sel.contains(pt) else {
-                // Clicking outside selection while annotating never destroys existing work
+                // Clicking outside selection while annotating clears selection highlight without destroying work
+                selectedAnnotationID = nil
                 return
             }
             let norm = normalizedPoint(pt, inside: sel)
@@ -1320,7 +1955,15 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
                     text: toolbarState.selectedEmoji,
                     fontSize: toolbarState.emojiSize
                 )
-                appendCommittedAnnotation(elem)
+                appendCommittedAnnotation(elem, selectAfterCommit: true)
+                // Allow immediate hold-and-drag repositioning right as the emoji is placed!
+                activeAnnotationDrag = .move(
+                    id: elem.id,
+                    initialElement: elem,
+                    initialCanvasPoint: pt,
+                    initialAnnotations: annotations,
+                    didMoveBeyondThreshold: false
+                )
             case .number:
                 let num = toolbarState.nextSequenceNumber
                 let elem = AnnotationElement(
@@ -1331,8 +1974,16 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
                     lineWidth: toolbarState.lineWidth,
                     sequenceNumber: num
                 )
-                appendCommittedAnnotation(elem)
+                appendCommittedAnnotation(elem, selectAfterCommit: true)
+                activeAnnotationDrag = .move(
+                    id: elem.id,
+                    initialElement: elem,
+                    initialCanvasPoint: pt,
+                    initialAnnotations: annotations,
+                    didMoveBeyondThreshold: false
+                )
             case .pen, .highlighter:
+                selectedAnnotationID = nil
                 inProgressAnnotation = AnnotationElement(
                     tool: activeAnnotationTool,
                     startNormalized: norm,
@@ -1344,6 +1995,7 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
                 overlayDrawingView.inProgressAnnotation = inProgressAnnotation
                 overlayDrawingView.needsDisplay = true
             default:
+                selectedAnnotationID = nil
                 inProgressAnnotation = AnnotationElement(
                     tool: activeAnnotationTool,
                     startNormalized: norm,
@@ -1359,22 +2011,13 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
             return
         }
 
-        // 2. If selection exists and no annotations yet, allow resizing/moving the selection box
-        if let sel = selectionRect, annotations.isEmpty {
-            if let handle = hitTestHandle(at: pt, in: sel) {
-                activeResizeHandle = handle
-                resizeInitialRect = sel
-                dragStart = pt
-                return
-            }
-        }
-
-        // Protect existing annotations from accidental outside click
+        // 5. Clicking blank area while annotations exist only clears current annotation selection (never destroys work)
         if !annotations.isEmpty {
+            selectedAnnotationID = nil
             return
         }
 
-        // 3. Start either a snap-confirm click OR a fresh manual selection drag
+        // 6. Start either a snap-confirm click OR a fresh manual selection drag
         if let snap = snappedLocalRect, snap.contains(pt) {
             pendingSnapOnMouseDown = snap
         } else {
@@ -1382,11 +2025,14 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
         }
 
         activeAnnotationTool = .none
+        selectedAnnotationID = nil
         annotations.removeAll()
-        redoStack.removeAll()
+        undoHistory.removeAll()
+        redoHistory.removeAll()
         inProgressAnnotation = nil
         overlayDrawingView.annotations = []
         overlayDrawingView.inProgressAnnotation = nil
+        overlayDrawingView.selectedAnnotationID = nil
         onNewSelectionStarted?()
         dragStart = pt
         if pendingSnapOnMouseDown == nil {
@@ -1401,7 +2047,51 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
         guard !isTornDown else { return }
         let pt = clampedToBounds(convert(event.locationInWindow, from: nil))
 
-        // 1. Drawing an annotation
+        // 1. Moving or resizing an existing annotation
+        if let drag = activeAnnotationDrag, let sel = selectionRect {
+            switch drag {
+            case .move(let id, let initialElement, let initialPt, let initialAnnotations, let movedAlready):
+                let dx = pt.x - initialPt.x
+                let dy = pt.y - initialPt.y
+                let passedThreshold = movedAlready || hypot(dx, dy) >= 2.5
+                guard passedThreshold else { return }
+                if !movedAlready {
+                    activeAnnotationDrag = .move(
+                        id: id,
+                        initialElement: initialElement,
+                        initialCanvasPoint: initialPt,
+                        initialAnnotations: initialAnnotations,
+                        didMoveBeyondThreshold: true
+                    )
+                }
+                if let idx = annotations.firstIndex(where: { $0.id == id }) {
+                    annotations[idx] = AnnotationGeometry.translated(initialElement, delta: CGPoint(x: dx, y: dy), in: sel)
+                    overlayDrawingView.annotations = annotations
+                    overlayDrawingView.needsDisplay = true
+                }
+                return
+
+            case .resize(let id, let handle, let initialElement, let initialTextSize, _):
+                if let idx = annotations.firstIndex(where: { $0.id == id }) {
+                    let snapAngle = event.modifierFlags.contains(.shift)
+                    let updated = AnnotationGeometry.resized(
+                        initialElement,
+                        handle: handle,
+                        to: pt,
+                        in: sel,
+                        initialMeasuredTextBounds: initialTextSize,
+                        snapAngle: snapAngle
+                    )
+                    annotations[idx] = updated
+                    syncToolbarState(from: updated)
+                    overlayDrawingView.annotations = annotations
+                    overlayDrawingView.needsDisplay = true
+                }
+                return
+            }
+        }
+
+        // 2. Drawing a new annotation
         if var draft = inProgressAnnotation, let sel = selectionRect {
             let norm = normalizedPoint(pt, inside: sel)
             if draft.tool == .pen || draft.tool == .highlighter {
@@ -1422,15 +2112,20 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
             return
         }
 
-        // 2. Resizing or moving existing selection
+        // 3. Resizing or moving screenshot selection box (remaps existing annotations live so they stay anchored on screen!)
         if let handle = activeResizeHandle, let initial = resizeInitialRect, let start = dragStart {
             let dx = pt.x - start.x
             let dy = pt.y - start.y
-            selectionRect = applyResize(handle: handle, initial: initial, dx: dx, dy: dy)
+            let nextRect = applyResize(handle: handle, initial: initial, dx: dx, dy: dy)
+            if !resizeInitialAnnotations.isEmpty {
+                annotations = AnnotationGeometry.remappedAnnotations(resizeInitialAnnotations, from: initial, to: nextRect)
+                overlayDrawingView.annotations = annotations
+            }
+            selectionRect = nextRect
             return
         }
 
-        // 3. Manual drag selection (cancels any pending snap once drag exceeds 5pt)
+        // 4. Manual drag selection (cancels any pending snap once drag exceeds 5pt)
         if let start = dragStart {
             if pendingSnapOnMouseDown != nil {
                 if hypot(pt.x - start.x, pt.y - start.y) < 5.0 {
@@ -1453,6 +2148,20 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
     override func mouseUp(with event: NSEvent) {
         guard !isTornDown else { return }
         let pt = clampedToBounds(convert(event.locationInWindow, from: nil))
+
+        if let drag = activeAnnotationDrag {
+            activeAnnotationDrag = nil
+            switch drag {
+            case .move(_, _, _, let initialAnnotations, _),
+                 .resize(_, _, _, _, let initialAnnotations):
+                if annotations != initialAnnotations {
+                    pushUndoSnapshot(initialAnnotations)
+                    notifyAnnotationsMutated()
+                }
+            }
+            updateCursorForTool()
+            return
+        }
 
         if var draft = inProgressAnnotation, let sel = selectionRect {
             let norm = normalizedPoint(pt, inside: sel)
@@ -1477,7 +2186,8 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
                 isValid = (wPts >= 3 && hPts >= 3)
             }
             if isValid {
-                appendCommittedAnnotation(draft)
+                let selectAfter = (draft.tool != .pen && draft.tool != .highlighter)
+                appendCommittedAnnotation(draft, selectAfterCommit: selectAfter)
             } else {
                 overlayDrawingView.needsDisplay = true
             }
@@ -1485,10 +2195,20 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
         }
 
         if activeResizeHandle != nil {
+            let hadAnnotations = !resizeInitialAnnotations.isEmpty
+            let initialRect = resizeInitialRect
             activeResizeHandle = nil
             resizeInitialRect = nil
+            resizeInitialAnnotations.removeAll()
             dragStart = nil
             if let rect = selectionRect, rect.width >= 6, rect.height >= 6 {
+                if let initialRect, initialRect != rect {
+                    undoHistory = undoHistory.map { AnnotationGeometry.remappedAnnotations($0, from: initialRect, to: rect) }
+                    redoHistory = redoHistory.map { AnnotationGeometry.remappedAnnotations($0, from: initialRect, to: rect) }
+                }
+                if hadAnnotations {
+                    onAnnotationsChanged?(annotations, !undoHistory.isEmpty, !redoHistory.isEmpty)
+                }
                 onSelectionAdjusted?(rect)
             }
             return
@@ -1506,6 +2226,9 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
             return
         }
 
+        // Only commit a brand-new selection drag if `mouseDown` actually started one (`dragStart != nil`).
+        // Otherwise clicks that placed/edited text or deselected annotations would falsely reset the toolbar!
+        guard dragStart != nil else { return }
         dragStart = nil
         if let rect = selectionRect, rect.width >= 6, rect.height >= 6 {
             loupeView?.isHidden = true
@@ -1518,14 +2241,20 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
 
     // MARK: - Selection Resize Handle Helpers
 
-    private func hitTestHandle(at pt: CGPoint, in rect: CGRect) -> SelectionResizeHandle? {
-        let margin: CGFloat = 8.0
-        let nearLeft = abs(pt.x - rect.minX) <= margin
-        let nearRight = abs(pt.x - rect.maxX) <= margin
-        let nearBottom = abs(pt.y - rect.minY) <= margin
-        let nearTop = abs(pt.y - rect.maxY) <= margin
-        let withinX = pt.x >= rect.minX - margin && pt.x <= rect.maxX + margin
-        let withinY = pt.y >= rect.minY - margin && pt.y <= rect.maxY + margin
+    private func hitTestHandle(
+        at pt: CGPoint,
+        in rect: CGRect,
+        includeInteriorMove: Bool = true,
+        outerBorderOnly: Bool = false
+    ) -> SelectionResizeHandle? {
+        let outerMargin: CGFloat = 9.0
+        let innerMargin: CGFloat = outerBorderOnly ? 3.5 : 8.0
+        let nearLeft = (pt.x >= rect.minX - outerMargin) && (pt.x <= rect.minX + innerMargin)
+        let nearRight = (pt.x >= rect.maxX - innerMargin) && (pt.x <= rect.maxX + outerMargin)
+        let nearBottom = (pt.y >= rect.minY - outerMargin) && (pt.y <= rect.minY + innerMargin)
+        let nearTop = (pt.y >= rect.maxY - innerMargin) && (pt.y <= rect.maxY + outerMargin)
+        let withinX = pt.x >= rect.minX - outerMargin && pt.x <= rect.maxX + outerMargin
+        let withinY = pt.y >= rect.minY - outerMargin && pt.y <= rect.maxY + outerMargin
 
         if nearLeft && nearTop { return .topLeft }
         if nearRight && nearTop { return .topRight }
@@ -1535,7 +2264,7 @@ private final class CaptureSelectionCanvasView: NSView, NSTextFieldDelegate {
         if nearRight && withinY { return .right }
         if nearTop && withinX { return .top }
         if nearBottom && withinX { return .bottom }
-        if rect.contains(pt) { return .move }
+        if includeInteriorMove && rect.contains(pt) { return .move }
         return nil
     }
 
@@ -1627,6 +2356,8 @@ private final class SelectionAndAnnotationLayerView: NSView {
     var cursorPoint: CGPoint?
     var annotations: [AnnotationElement] = []
     var inProgressAnnotation: AnnotationElement?
+    var selectedAnnotationID: UUID?
+    var hiddenAnnotationID: UUID?
 
     init(frame: NSRect, hintText: String, modeBadgeText: String, snapPromptText: String, hasLoupe: Bool) {
         self.hintText = hintText
@@ -1653,7 +2384,14 @@ private final class SelectionAndAnnotationLayerView: NSView {
             ctx.setLineWidth(1.5)
             ctx.stroke(sel.insetBy(dx: -0.75, dy: -0.75))
             drawCornerBrackets(in: ctx, rect: sel)
+            drawEdgeMidpointHandles(in: ctx, rect: sel)
             ctx.restoreGState()
+
+            if let selID = selectedAnnotationID,
+               selID != hiddenAnnotationID,
+               let selectedItem = annotations.first(where: { $0.id == selID }) {
+                drawSelectedAnnotationHandles(in: ctx, item: selectedItem, selection: sel)
+            }
 
             let dimLabel = "\(modeBadgeText) · \(Int(sel.width)) × \(Int(sel.height))"
             drawBadge(dimLabel, at: CGPoint(x: sel.minX, y: min(bounds.maxY - 26, sel.maxY + 6)))
@@ -1753,8 +2491,75 @@ private final class SelectionAndAnnotationLayerView: NSView {
         )
     }
 
+    private func drawEdgeMidpointHandles(in ctx: CGContext, rect: CGRect) {
+        guard rect.width >= 48 && rect.height >= 48 else { return }
+        let points = [
+            CGPoint(x: rect.midX, y: rect.maxY),
+            CGPoint(x: rect.midX, y: rect.minY),
+            CGPoint(x: rect.minX, y: rect.midY),
+            CGPoint(x: rect.maxX, y: rect.midY)
+        ]
+        let r: CGFloat = 3.5
+        ctx.saveGState()
+        for pt in points {
+            let dot = CGRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)
+            ctx.setFillColor(NSColor.white.cgColor)
+            ctx.fillEllipse(in: dot)
+            ctx.setStrokeColor(NSColor.controlAccentColor.cgColor)
+            ctx.setLineWidth(1.2)
+            ctx.strokeEllipse(in: dot)
+        }
+        ctx.restoreGState()
+    }
+
+    private func drawSelectedAnnotationHandles(in ctx: CGContext, item: AnnotationElement, selection: CGRect) {
+        let textBounds = (item.tool == .text) ? AnnotationRenderer.measureTextSize(for: item, pixelScale: 1.0) : nil
+        let handles = AnnotationGeometry.handles(for: item, in: selection, measuredTextBounds: textBounds)
+        guard !handles.isEmpty else { return }
+
+        ctx.saveGState()
+        if item.tool != .arrow && item.tool != .line {
+            let rawBox = AnnotationGeometry.boundingBox(of: item, in: selection, measuredTextBounds: textBounds)
+            let box = (item.tool == .pen || item.tool == .highlighter) ? rawBox.insetBy(dx: -4, dy: -4) : rawBox
+            ctx.setStrokeColor(NSColor.controlAccentColor.withAlphaComponent(0.9).cgColor)
+            ctx.setLineWidth(1.25)
+            ctx.setLineDash(phase: 0, lengths: [4, 3])
+            ctx.stroke(box)
+            ctx.setLineDash(phase: 0, lengths: [])
+        } else {
+            let p1 = AnnotationGeometry.canvasPoint(fromNormalized: item.startNormalized, in: selection)
+            let p2 = AnnotationGeometry.canvasPoint(fromNormalized: item.endNormalized, in: selection)
+            ctx.setStrokeColor(NSColor.controlAccentColor.withAlphaComponent(0.55).cgColor)
+            ctx.setLineWidth(1.0)
+            ctx.setLineDash(phase: 0, lengths: [3, 3])
+            ctx.beginPath()
+            ctx.move(to: p1)
+            ctx.addLine(to: p2)
+            ctx.strokePath()
+            ctx.setLineDash(phase: 0, lengths: [])
+        }
+
+        let handleRadius: CGFloat = 4.5
+        ctx.setShadow(offset: CGSize(width: 0, height: -1), blur: 2.0, color: NSColor.black.withAlphaComponent(0.35).cgColor)
+        for entry in handles {
+            let dot = CGRect(
+                x: entry.point.x - handleRadius,
+                y: entry.point.y - handleRadius,
+                width: handleRadius * 2,
+                height: handleRadius * 2
+            )
+            ctx.setFillColor(NSColor.white.cgColor)
+            ctx.fillEllipse(in: dot)
+            ctx.setStrokeColor(NSColor.controlAccentColor.cgColor)
+            ctx.setLineWidth(1.6)
+            ctx.strokeEllipse(in: dot)
+        }
+        ctx.restoreGState()
+    }
+
     private func drawAnnotationsPreview(in ctx: CGContext, selection: CGRect) {
-        let all = annotations + (inProgressAnnotation.map { [$0] } ?? [])
+        let visibleCommitted = annotations.filter { $0.id != hiddenAnnotationID }
+        let all = visibleCommitted + (inProgressAnnotation.map { [$0] } ?? [])
         guard !all.isEmpty else { return }
 
         ctx.saveGState()
@@ -1794,19 +2599,19 @@ private final class SelectionAndAnnotationLayerView: NSView {
 
     private func drawBadge(_ text: String, at origin: CGPoint) {
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold),
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold),
             .foregroundColor: NSColor.white
         ]
         let size = (text as NSString).size(withAttributes: attrs)
-        let badgeW = size.width + 12
-        let badgeH = size.height + 6
+        let badgeW = size.width + 16
+        let badgeH = size.height + 8
         let clampedX = min(max(bounds.minX + 6, origin.x), max(bounds.minX + 6, bounds.maxX - badgeW - 6))
         let clampedY = min(max(bounds.minY + 6, origin.y), max(bounds.minY + 6, bounds.maxY - badgeH - 6))
         let rect = CGRect(x: clampedX, y: clampedY, width: badgeW, height: badgeH)
-        let path = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
-        NSColor.black.withAlphaComponent(0.78).setFill()
+        let path = NSBezierPath(roundedRect: rect, xRadius: 7, yRadius: 7)
+        NSColor.black.withAlphaComponent(0.80).setFill()
         path.fill()
-        (text as NSString).draw(at: CGPoint(x: rect.minX + 6, y: rect.minY + 3), withAttributes: attrs)
+        (text as NSString).draw(at: CGPoint(x: rect.minX + 8, y: rect.minY + 4), withAttributes: attrs)
     }
 }
 

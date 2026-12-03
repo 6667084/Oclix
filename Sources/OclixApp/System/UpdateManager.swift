@@ -48,6 +48,7 @@ public enum UpdateState: Equatable, Sendable {
 
 public enum UpdateError: LocalizedError, Sendable {
     case invalidResponse
+    case invalidProxy(String)
     case responseTooLarge
     case httpStatus(Int)
     case checksumMissingOrMalformed
@@ -72,6 +73,8 @@ public enum UpdateError: LocalizedError, Sendable {
         switch self {
         case .invalidResponse:
             return "Invalid or untrusted response from GitHub Releases."
+        case .invalidProxy(let detail):
+            return detail
         case .responseTooLarge:
             return "GitHub metadata/signature response exceeded maximum allowed size."
         case .httpStatus(let code):
@@ -133,6 +136,12 @@ public final class UpdateManager: ObservableObject {
     @Published public private(set) var lastCheckedAt: Date?
 
     public var onUpdateAvailabilityChanged: (() -> Void)?
+    /// Supplies the active global network proxy configuration (configured in Settings → General).
+    public var networkProxyProvider: (@MainActor () -> NetworkProxyConfig)?
+
+    private var activeNetworkProxy: NetworkProxyConfig {
+        networkProxyProvider?() ?? NetworkProxyConfig()
+    }
 
     private var activeOperationID = UUID()
     private var activeTask: Task<Void, Never>?
@@ -510,6 +519,28 @@ public final class UpdateManager: ObservableObject {
 
     // MARK: - Per-Hop Trusted HTTPS Networking (Size-Capped)
 
+    /// Probes live reachability of the GitHub Releases API through the given proxy configuration
+    /// and returns round-trip latency in milliseconds.
+    public func testGitHubConnectivity(proxy: NetworkProxyConfig) async -> Result<Int, Error> {
+        let start = CFAbsoluteTimeGetCurrent()
+        var req = URLRequest(url: UpdateTrustPolicy.latestReleaseAPIURL)
+        req.timeoutInterval = 10
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue("Oclix/\(OclixVersion.current)", forHTTPHeaderField: "User-Agent")
+        do {
+            _ = try await TrustedDataFetcher.fetch(
+                request: req,
+                maxBytes: 1_048_576,
+                proxyConfig: proxy,
+                urlValidator: UpdateTrustPolicy.isTrustedAPIURL
+            )
+            let elapsedMs = max(1, Int(((CFAbsoluteTimeGetCurrent() - start) * 1000).rounded()))
+            return .success(elapsedMs)
+        } catch {
+            return .failure(error)
+        }
+    }
+
     private func fetchLatestRelease() async throws -> GitHubReleasePayload {
         var req = URLRequest(url: UpdateTrustPolicy.latestReleaseAPIURL)
         req.timeoutInterval = 15
@@ -519,6 +550,7 @@ public final class UpdateManager: ObservableObject {
         let data = try await TrustedDataFetcher.fetch(
             request: req,
             maxBytes: 1_048_576,
+            proxyConfig: activeNetworkProxy,
             urlValidator: UpdateTrustPolicy.isTrustedAPIURL
         )
         return try JSONDecoder().decode(GitHubReleasePayload.self, from: data)
@@ -566,6 +598,8 @@ public final class UpdateManager: ObservableObject {
                 return (parsed, candidate.mirrorHost)
             } catch is CancellationError {
                 throw CancellationError()
+            } catch UpdateError.invalidProxy(let msg) {
+                throw UpdateError.invalidProxy(msg)
             } catch {
                 lastError = error
             }
@@ -605,7 +639,8 @@ public final class UpdateManager: ObservableObject {
                 try await downloader.download(
                     from: candidate.url,
                     to: destinationURL,
-                    allowedMirrorHost: candidate.mirrorHost
+                    allowedMirrorHost: candidate.mirrorHost,
+                    proxyConfig: activeNetworkProxy
                 ) { [weak self] received, total in
                     Task { @MainActor [weak self] in
                         guard let self,
@@ -637,6 +672,9 @@ public final class UpdateManager: ObservableObject {
             } catch UpdateError.cancelled {
                 if activeOperationID == opID { self.activeDownloader = nil }
                 throw UpdateError.cancelled
+            } catch UpdateError.invalidProxy(let msg) {
+                if activeOperationID == opID { self.activeDownloader = nil }
+                throw UpdateError.invalidProxy(msg)
             } catch {
                 if activeOperationID == opID { self.activeDownloader = nil }
                 lastError = error
@@ -653,6 +691,7 @@ public final class UpdateManager: ObservableObject {
         let data = try await TrustedDataFetcher.fetch(
             request: req,
             maxBytes: 65_536,
+            proxyConfig: activeNetworkProxy,
             urlValidator: { candidate in
                 UpdateTrustPolicy.isTrustedDownloadURL(candidate, allowedMirrorHost: allowedMirrorHost)
             }
@@ -831,20 +870,27 @@ private final class TrustedDataFetcher: NSObject, URLSessionDataDelegate, @unche
     static func fetch(
         request: URLRequest,
         maxBytes: Int,
+        proxyConfig: NetworkProxyConfig = NetworkProxyConfig(),
         urlValidator: @escaping @Sendable (URL) -> Bool
     ) async throws -> Data {
         guard let initialURL = request.url, urlValidator(initialURL) else {
             throw UpdateError.invalidResponse
         }
+        let proxyDict: [AnyHashable: Any]?
+        do {
+            proxyDict = try proxyConfig.buildCFNetworkProxyDictionary(forHost: initialURL.host)
+        } catch {
+            throw UpdateError.invalidProxy(error.localizedDescription)
+        }
         let fetcher = TrustedDataFetcher(urlValidator: urlValidator, maxBytes: maxBytes)
         return try await withTaskCancellationHandler {
-            try await fetcher.execute(request: request)
+            try await fetcher.execute(request: request, proxyDictionary: proxyDict)
         } onCancel: {
             fetcher.cancel()
         }
     }
 
-    private func execute(request: URLRequest) async throws -> Data {
+    private func execute(request: URLRequest, proxyDictionary: [AnyHashable: Any]?) async throws -> Data {
         try await withCheckedThrowingContinuation { cont in
             lock.lock()
             if settled {
@@ -856,6 +902,7 @@ private final class TrustedDataFetcher: NSObject, URLSessionDataDelegate, @unche
             let cfg = URLSessionConfiguration.ephemeral
             cfg.timeoutIntervalForRequest = 15
             cfg.timeoutIntervalForResource = 30
+            cfg.connectionProxyDictionary = proxyDictionary
             let sess = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
             self.session = sess
             let task = sess.dataTask(with: request)
@@ -988,10 +1035,17 @@ private final class TrustedFileDownloader: NSObject, URLSessionDownloadDelegate,
         from url: URL,
         to destination: URL,
         allowedMirrorHost: String? = nil,
+        proxyConfig: NetworkProxyConfig = NetworkProxyConfig(),
         onProgress: @escaping @Sendable (Int64, Int64) -> Void
     ) async throws {
         guard UpdateTrustPolicy.isTrustedDownloadURL(url, allowedMirrorHost: allowedMirrorHost) else {
             throw UpdateError.invalidResponse
+        }
+        let proxyDict: [AnyHashable: Any]?
+        do {
+            proxyDict = try proxyConfig.buildCFNetworkProxyDictionary(forHost: url.host)
+        } catch {
+            throw UpdateError.invalidProxy(error.localizedDescription)
         }
 
         try await withTaskCancellationHandler {
@@ -1012,6 +1066,7 @@ private final class TrustedFileDownloader: NSObject, URLSessionDownloadDelegate,
                 let cfg = URLSessionConfiguration.ephemeral
                 cfg.timeoutIntervalForRequest = 20
                 cfg.timeoutIntervalForResource = 600
+                cfg.connectionProxyDictionary = proxyDict
                 let sess = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
                 self.session = sess
                 var req = URLRequest(url: url)

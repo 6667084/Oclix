@@ -1373,4 +1373,419 @@ struct OclixCoreTests {
         #expect(loadedAfterFlush.shortcuts[.captureOCR]?.keyCode == 31)
         #expect(loadedAfterFlush.historyRetentionDays == 90)
     }
+
+    @Test("Streamlined shortcuts drop legacy redundant keys losslessly while preserving empty maps")
+    func streamlinedShortcutsAndLegacyMigration() throws {
+        #expect(ShortcutAction.allCases == [.unifiedCapture, .captureOCR, .captureTranslate, .clipboardOCR])
+
+        // 1. Legacy Swift alternating-array format containing retired selectionTranslate & toggleHoverTranslate
+        let legacyArrayJSON = """
+        {
+          "version": 2,
+          "historyRetentionDays": 30,
+          "shortcuts": [
+            "unifiedCapture", { "keyCode": 0, "modifiers": 2560 },
+            "selectionTranslate", { "keyCode": 2, "modifiers": 2560 },
+            "toggleHoverTranslate", { "keyCode": 4, "modifiers": 2560 },
+            "captureOCR", { "keyCode": 31, "modifiers": 2560 }
+          ],
+          "rightClick": { "iconStyle": "original" },
+          "ocr": { "formattingMode": "smartParagraph" },
+          "translation": { "engine": "appleOffline" }
+        }
+        """
+        let decodedArr = try JSONDecoder().decode(OclixSettings.self, from: Data(legacyArrayJSON.utf8))
+        #expect(decodedArr.shortcuts.count == 2)
+        #expect(decodedArr.shortcuts[.unifiedCapture]?.keyCode == 0)
+        #expect(decodedArr.shortcuts[.captureOCR]?.keyCode == 31)
+
+        // 2. Legacy object-key JSON format
+        let legacyObjJSON = """
+        {
+          "version": 2,
+          "historyRetentionDays": 30,
+          "shortcuts": {
+            "captureTranslate": { "keyCode": 17, "modifiers": 2560 },
+            "selectionTranslate": { "keyCode": 2, "modifiers": 2560 }
+          },
+          "rightClick": { "iconStyle": "original" },
+          "ocr": { "formattingMode": "smartParagraph" },
+          "translation": { "engine": "appleOffline" }
+        }
+        """
+        let decodedObj = try JSONDecoder().decode(OclixSettings.self, from: Data(legacyObjJSON.utf8))
+        #expect(decodedObj.shortcuts.count == 1)
+        #expect(decodedObj.shortcuts[.captureTranslate]?.keyCode == 17)
+
+        // 3. Explicitly cleared shortcuts map MUST stay empty rather than reverting to defaults
+        let clearedJSON = """
+        {
+          "version": 2,
+          "historyRetentionDays": 30,
+          "shortcuts": [],
+          "rightClick": { "iconStyle": "original" },
+          "ocr": { "formattingMode": "smartParagraph" },
+          "translation": { "engine": "appleOffline" }
+        }
+        """
+        let decodedCleared = try JSONDecoder().decode(OclixSettings.self, from: Data(clearedJSON.utf8))
+        #expect(decodedCleared.shortcuts.isEmpty)
+    }
+
+    @Test("Global NetworkProxyConfig migrates legacy translation proxy, builds HTTP/SOCKS5 CFNetwork dictionaries, and bypasses localhost")
+    func globalNetworkProxyAndCFNetworkDict() throws {
+        // 1. Legacy settings without top-level networkProxy migrate seamlessly from translation.onlineConfig
+        let legacyJSON = """
+        {
+          "version": 2,
+          "historyRetentionDays": 30,
+          "rightClick": { "iconStyle": "original" },
+          "ocr": { "formattingMode": "smartParagraph" },
+          "translation": {
+            "engine": "googleWeb",
+            "onlineConfig": {
+              "proxyMode": "custom",
+              "customProxyURL": "http://127.0.0.1:7890"
+            }
+          }
+        }
+        """
+        let migrated = try JSONDecoder().decode(OclixSettings.self, from: Data(legacyJSON.utf8))
+        #expect(migrated.networkProxy.mode == .custom)
+        #expect(migrated.networkProxy.customProxyURL == "http://127.0.0.1:7890")
+        #expect(migrated.translation.onlineConfig.proxyMode == .custom)
+
+        // 2. CFNetwork proxy dictionaries for system, direct, HTTP, SOCKS5, loopback bypass, and invalid error
+        let sysDict = try NetworkProxyConfig(mode: .system).buildCFNetworkProxyDictionary(forHost: "api.github.com")
+        #expect(sysDict == nil)
+
+        let directDict = try NetworkProxyConfig(mode: .direct).buildCFNetworkProxyDictionary(forHost: "api.github.com")
+        #expect(directDict != nil)
+        #expect((directDict?["HTTPEnable"] as? Int) == 0)
+        #expect((directDict?["SOCKSEnable"] as? Int) == 0)
+
+        let httpCfg = NetworkProxyConfig(mode: .custom, customProxyURL: "http://127.0.0.1:7890")
+        let httpDict = try httpCfg.buildCFNetworkProxyDictionary(forHost: "api.github.com")
+        #expect((httpDict?["HTTPEnable"] as? Int) == 1)
+        #expect((httpDict?["HTTPProxy"] as? String) == "127.0.0.1")
+        #expect((httpDict?["HTTPPort"] as? Int) == 7890)
+        #expect((httpDict?["HTTPSEnable"] as? Int) == 1)
+        #expect((httpDict?["HTTPSPort"] as? Int) == 7890)
+
+        // Loopback host must force direct bypass even under custom proxy
+        let loopbackDict = try httpCfg.buildCFNetworkProxyDictionary(forHost: "127.0.0.1")
+        #expect((loopbackDict?["HTTPEnable"] as? Int) == 0)
+        #expect((loopbackDict?["SOCKSEnable"] as? Int) == 0)
+
+        let socksCfg = NetworkProxyConfig(mode: .custom, customProxyURL: "socks5://127.0.0.1:1080")
+        let socksDict = try socksCfg.buildCFNetworkProxyDictionary(forHost: "translate.googleapis.com")
+        #expect((socksDict?["SOCKSEnable"] as? Int) == 1)
+        #expect((socksDict?["SOCKSProxy"] as? String) == "127.0.0.1")
+        #expect((socksDict?["SOCKSPort"] as? Int) == 1080)
+        #expect((socksDict?["HTTPEnable"] as? Int) == 0)
+
+        let badCfg = NetworkProxyConfig(mode: .custom, customProxyURL: "https://user:pass@bad:7890")
+        #expect(throws: NetworkProxyError.self) {
+            _ = try badCfg.buildCFNetworkProxyDictionary(forHost: "api.github.com")
+        }
+
+        // 3. Backup import sanitizes both top-level networkProxy and nested translation proxy
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("oclix-proxy-backup-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let store = SharedConfigStore(baseDirectory: tmpDir, secretStore: InMemorySecretStore())
+        var s = OclixSettings()
+        s.networkProxy = httpCfg
+        s.syncNetworkProxyToTranslation()
+        let data = try store.exportBackupData(settings: s, vocabulary: [])
+        let imported = try store.importBackupData(data, sanitizeHighRiskActions: true)
+        #expect(imported.settings.networkProxy.mode == .system)
+        #expect(imported.settings.networkProxy.customProxyURL == "")
+        #expect(imported.settings.translation.onlineConfig.proxyMode == .system)
+    }
+
+    @Test("Right-click full customization supports section removal/restoration, built-in deletion/renaming, and fine context scopes")
+    func rightClickFullCustomizationAndContextScopes() throws {
+        // Sidebar title shortened to "右键" in Simplified Chinese
+        #expect(L10n.tr("settings.rightclick", language: .zhHans) == "右键")
+        #expect(L10n.tr("settings.rightclick", language: .en) == "Right-Click")
+
+        var settings = OclixSettings()
+        #expect(settings.rightClick.quickFoldersScope == .emptySpaceOnly)
+        #expect(settings.rightClick.isSectionEnabled(.quickFolders) == true)
+
+        // User removes Quick Folders section and AirDrop built-in action, and renames Copy Path
+        settings.rightClick.removeSection(.quickFolders)
+        settings.rightClick.removeBuiltInAction(.airDrop)
+        if let idx = settings.rightClick.builtInActions.firstIndex(where: { $0.kind == .copyPath }) {
+            settings.rightClick.builtInActions[idx].customTitle = "复制绝对路径"
+        }
+
+        // Round-trip encode/decode must preserve removals without resurrecting removed built-ins
+        let encoded = try JSONEncoder().encode(settings)
+        let decoded = try JSONDecoder().decode(OclixSettings.self, from: encoded)
+        #expect(!decoded.rightClick.isSectionEnabled(.quickFolders))
+        #expect(decoded.rightClick.hiddenSections == [.quickFolders])
+        #expect(!decoded.rightClick.activeSectionsInOrder.contains(.quickFolders))
+        #expect(!decoded.rightClick.builtInActions.contains(where: { $0.kind == .airDrop }))
+        #expect(decoded.rightClick.missingBuiltInActionKinds.contains(.airDrop))
+        let copyCfg = decoded.rightClick.builtInActions.first(where: { $0.kind == .copyPath })
+        #expect(copyCfg?.resolvedDisplayTitle(language: .zhHans) == "复制绝对路径")
+
+        // Snapshot propagates disabledSections, quickFoldersScope, and custom shell scopes
+        let snap = decoded.makeFinderSnapshot()
+        #expect(snap.disabledSections == [.quickFolders])
+        #expect(snap.quickFoldersScope == .emptySpaceOnly)
+
+        // Restore section & built-in cleanly
+        var restored = decoded
+        restored.rightClick.restoreSection(.quickFolders)
+        restored.rightClick.restoreBuiltInAction(.airDrop)
+        #expect(restored.rightClick.isSectionEnabled(.quickFolders))
+        #expect(restored.rightClick.builtInActions.contains(where: { $0.kind == .airDrop }))
+
+        // Fine-grained RightClickContextScope matching across empty space, folder, file, mixed, sidebar
+        #expect(RightClickContextScope.emptySpaceOnly.matches(hasExplicitItems: false, allSelectedAreFolders: false, allSelectedAreFiles: false) == true)
+        #expect(RightClickContextScope.emptySpaceOnly.matches(hasExplicitItems: true, allSelectedAreFolders: true, allSelectedAreFiles: false) == false)
+        #expect(RightClickContextScope.emptySpaceOnly.matches(hasExplicitItems: true, allSelectedAreFolders: false, allSelectedAreFiles: true) == false)
+        #expect(RightClickContextScope.foldersAndEmptySpace.matches(hasExplicitItems: true, allSelectedAreFolders: true, allSelectedAreFiles: false) == true)
+        #expect(RightClickContextScope.foldersAndEmptySpace.matches(hasExplicitItems: true, allSelectedAreFolders: false, allSelectedAreFiles: true) == false)
+        #expect(RightClickContextScope.filesOnly.matches(hasExplicitItems: true, allSelectedAreFolders: false, allSelectedAreFiles: true) == true)
+        #expect(RightClickContextScope.filesOnly.matches(hasExplicitItems: true, allSelectedAreFolders: false, allSelectedAreFiles: false) == false)
+        #expect(RightClickContextScope.foldersOnly.matches(hasExplicitItems: true, allSelectedAreFolders: true, allSelectedAreFiles: false) == true)
+        #expect(RightClickContextScope.emptySpaceOnly.matches(hasExplicitItems: false, allSelectedAreFolders: false, allSelectedAreFiles: false, isSidebar: true) == false)
+
+        // Protected system paths
+        #expect(ProtectedPathPolicy.isProtectedSystemPath(URL(fileURLWithPath: "/")) == true)
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        #expect(ProtectedPathPolicy.isProtectedSystemPath(home.appendingPathComponent("Desktop")) == true)
+        #expect(ProtectedPathPolicy.isProtectedSystemPath(home.appendingPathComponent("Desktop/test-demo-file.txt")) == false)
+    }
+
+    @Test("AnnotationGeometry supports interactive hit-testing, moving, resizing (emoji/rect/arrow/line/pen) and crop-frame remapping")
+    func annotationInteractiveGeometry() {
+        let sel = CGRect(x: 100, y: 100, width: 400, height: 300)
+
+        // 1. Emoji hit-test, move, and corner-drag resize
+        let emoji = AnnotationElement(
+            tool: .emoji,
+            startNormalized: CGPoint(x: 0.5, y: 0.5),
+            endNormalized: CGPoint(x: 0.5, y: 0.5),
+            text: "👍",
+            fontSize: 36
+        )
+        let emojiCenter = CGPoint(x: 300, y: 250)
+        #expect(AnnotationGeometry.hitTestBody(at: emojiCenter, for: emoji, in: sel) == true)
+        #expect(AnnotationGeometry.hitTestBody(at: CGPoint(x: 110, y: 110), for: emoji, in: sel) == false)
+
+        let movedEmoji = AnnotationGeometry.translated(emoji, delta: CGPoint(x: 40, y: -30), in: sel)
+        #expect(abs(movedEmoji.startNormalized.x - 0.6) < 0.001)
+        #expect(abs(movedEmoji.startNormalized.y - 0.4) < 0.001)
+
+        // Dragging emoji corner further out scales up fontSize cleanly
+        let enlargedEmoji = AnnotationGeometry.resized(
+            emoji,
+            handle: .topRight,
+            to: CGPoint(x: emojiCenter.x + 50, y: emojiCenter.y + 50),
+            in: sel
+        )
+        #expect(enlargedEmoji.fontSize > emoji.fontSize)
+        #expect(enlargedEmoji.fontSize == 80)
+
+        let shrunkEmoji = AnnotationGeometry.resized(
+            emoji,
+            handle: .bottomLeft,
+            to: CGPoint(x: emojiCenter.x - 10, y: emojiCenter.y - 10),
+            in: sel
+        )
+        #expect(shrunkEmoji.fontSize == 16)
+
+        // 2. Rectangle move preserves exact dimensions when hitting selection edge (no squishing)
+        let rect = AnnotationElement(
+            tool: .rectangle,
+            startNormalized: CGPoint(x: 0.2, y: 0.2),
+            endNormalized: CGPoint(x: 0.5, y: 0.5)
+        )
+        let clampedRect = AnnotationGeometry.translated(rect, delta: CGPoint(x: 500, y: 500), in: sel)
+        #expect(abs((clampedRect.endNormalized.x - clampedRect.startNormalized.x) - 0.3) < 0.001)
+        #expect(abs((clampedRect.endNormalized.y - clampedRect.startNormalized.y) - 0.3) < 0.001)
+        #expect(abs(clampedRect.endNormalized.x - 1.0) < 0.001)
+        #expect(abs(clampedRect.endNormalized.y - 1.0) < 0.001)
+
+        // Rectangle resize via right handle
+        let widenedRect = AnnotationGeometry.resized(rect, handle: .right, to: CGPoint(x: 420, y: 200), in: sel)
+        #expect(abs(widenedRect.endNormalized.x - 0.8) < 0.001)
+        #expect(abs(widenedRect.startNormalized.x - 0.2) < 0.001)
+
+        // 3. Arrow / Line endpoint hit-test & drag + 45-degree Shift snap
+        let arrow = AnnotationElement(
+            tool: .arrow,
+            startNormalized: CGPoint(x: 0.1, y: 0.1),
+            endNormalized: CGPoint(x: 0.6, y: 0.1)
+        )
+        let arrowStart = CGPoint(x: 140, y: 130)
+        let arrowEnd = CGPoint(x: 340, y: 130)
+        #expect(AnnotationGeometry.hitTestHandle(at: arrowStart, for: arrow, in: sel) == .startPoint)
+        #expect(AnnotationGeometry.hitTestHandle(at: arrowEnd, for: arrow, in: sel) == .endPoint)
+        #expect(AnnotationGeometry.hitTestBody(at: CGPoint(x: 240, y: 134), for: arrow, in: sel) == true)
+        #expect(AnnotationGeometry.hitTestBody(at: CGPoint(x: 240, y: 200), for: arrow, in: sel) == false)
+
+        let stretchedArrow = AnnotationGeometry.resized(
+            arrow,
+            handle: .endPoint,
+            to: CGPoint(x: 340, y: 250),
+            in: sel
+        )
+        #expect(abs(stretchedArrow.endNormalized.y - 0.5) < 0.001)
+        #expect(stretchedArrow.startNormalized == arrow.startNormalized)
+
+        // 4. Pen freehand stroke scaling handles degenerate horizontal stroke without NaN
+        let flatPen = AnnotationElement(
+            tool: .pen,
+            startNormalized: CGPoint(x: 0.2, y: 0.5),
+            endNormalized: CGPoint(x: 0.6, y: 0.5),
+            pointsNormalized: [CGPoint(x: 0.2, y: 0.5), CGPoint(x: 0.4, y: 0.5), CGPoint(x: 0.6, y: 0.5)]
+        )
+        let scaledPen = AnnotationGeometry.resized(flatPen, handle: .topRight, to: CGPoint(x: 420, y: 310), in: sel)
+        #expect(scaledPen.pointsNormalized.allSatisfy { $0.x.isFinite && $0.y.isFinite })
+        #expect(abs((scaledPen.pointsNormalized.last?.x ?? 0) - 0.8) < 0.01)
+
+        // 5. Crop selection resize remaps annotations to preserve exact screen-space positions
+        let expandedSel = CGRect(x: 0, y: 0, width: 800, height: 600)
+        let remapped = AnnotationGeometry.remappedAnnotations([emoji], from: sel, to: expandedSel)
+        let oldScreenPt = AnnotationGeometry.canvasPoint(fromNormalized: emoji.startNormalized, in: sel)
+        let newScreenPt = AnnotationGeometry.canvasPoint(fromNormalized: remapped[0].startNormalized, in: expandedSel)
+        #expect(abs(oldScreenPt.x - newScreenPt.x) < 0.01)
+        #expect(abs(oldScreenPt.y - newScreenPt.y) < 0.01)
+
+        // 6. Mosaic shifted completely outside shrunken selection is detected as non-intersecting
+        let farMosaic = AnnotationElement(
+            tool: .mosaic,
+            startNormalized: CGPoint(x: 1.2, y: 1.2),
+            endNormalized: CGPoint(x: 1.5, y: 1.5)
+        )
+        #expect(AnnotationGeometry.intersectsSelection(farMosaic, selectionSize: CGSize(width: 400, height: 300)) == false)
+    }
+
+    @Test("Cross-model audit regressions: overhanging drag, anchored text/number resize, proxy reset, real home protection & safe presets")
+    func auditRemediationRegressions() throws {
+        let sel = CGRect(x: 0, y: 0, width: 400, height: 300)
+
+        // 1. Overhanging & oversized annotation translation must NEVER teleport on small nudges
+        let overhangRect = AnnotationElement(
+            tool: .rectangle,
+            startNormalized: CGPoint(x: -0.3, y: 0.2),
+            endNormalized: CGPoint(x: 0.4, y: 0.6)
+        )
+        let nudgedRight = AnnotationGeometry.translated(overhangRect, delta: CGPoint(x: 4, y: 0), in: sel)
+        #expect(abs(nudgedRight.startNormalized.x - (-0.29)) < 0.001)
+        let nudgedLeft = AnnotationGeometry.translated(overhangRect, delta: CGPoint(x: -4, y: 0), in: sel)
+        #expect(abs(nudgedLeft.startNormalized.x - (-0.3)) < 0.001)
+
+        let oversizedRect = AnnotationElement(
+            tool: .rectangle,
+            startNormalized: CGPoint(x: -0.2, y: 0.1),
+            endNormalized: CGPoint(x: 1.3, y: 0.9)
+        )
+        let pannedLeft = AnnotationGeometry.translated(oversizedRect, delta: CGPoint(x: -8, y: 0), in: sel)
+        #expect(abs(pannedLeft.startNormalized.x - (-0.22)) < 0.001)
+
+        // 2. Resizing right edge of left-overhanging rect preserves left overhanging edge without snapping inward
+        let resizedOverhang = AnnotationGeometry.resized(overhangRect, handle: .right, to: CGPoint(x: 240, y: 120), in: sel)
+        #expect(abs(resizedOverhang.startNormalized.x - (-0.3)) < 0.001)
+        #expect(abs(resizedOverhang.endNormalized.x - 0.6) < 0.001)
+
+        // 3. Text corner resize pins opposite anchor and never bounces back when dragged past anchor
+        let textElem = AnnotationElement(
+            tool: .text,
+            startNormalized: CGPoint(x: 0.3, y: 0.5),
+            endNormalized: CGPoint(x: 0.3, y: 0.5),
+            text: "Hello World",
+            fontSize: 24
+        )
+        let measured = CGSize(width: 120, height: 30)
+        let initBox = AnnotationGeometry.boundingBox(of: textElem, in: sel, measuredTextBounds: measured)
+        let enlargedLeft = AnnotationGeometry.resized(
+            textElem,
+            handle: .topLeft,
+            to: CGPoint(x: initBox.minX - 60, y: initBox.maxY + 15),
+            in: sel,
+            initialMeasuredTextBounds: measured
+        )
+        #expect(enlargedLeft.fontSize > textElem.fontSize)
+        #expect(enlargedLeft.startNormalized.x < textElem.startNormalized.x)
+
+        let draggedPastAnchor = AnnotationGeometry.resized(
+            textElem,
+            handle: .bottomRight,
+            to: CGPoint(x: initBox.minX - 200, y: initBox.maxY + 200),
+            in: sel,
+            initialMeasuredTextBounds: measured
+        )
+        #expect(draggedPastAnchor.fontSize == 10)
+
+        // 4. Number scaling updates fontSize without polluting stroke lineWidth
+        let numElem = AnnotationElement(
+            tool: .number,
+            startNormalized: CGPoint(x: 0.5, y: 0.5),
+            endNormalized: CGPoint(x: 0.5, y: 0.5),
+            lineWidth: 3.5,
+            fontSize: 18,
+            sequenceNumber: 1
+        )
+        let scaledNum = AnnotationGeometry.resized(numElem, handle: .topRight, to: CGPoint(x: 235, y: 185), in: sel)
+        #expect(scaledNum.fontSize > 18)
+        #expect(scaledNum.lineWidth == 3.5)
+
+        // 5. Small shape handle hit-testing leaves interior center draggable
+        let tinyRect = AnnotationElement(
+            tool: .rectangle,
+            startNormalized: CGPoint(x: 0.5, y: 0.5),
+            endNormalized: CGPoint(x: 0.54, y: 0.56) // 16x18pt box
+        )
+        let tinyCenter = CGPoint(x: 208, y: 159)
+        #expect(AnnotationGeometry.hitTestHandle(at: tinyCenter, for: tinyRect, in: sel) == nil)
+        #expect(AnnotationGeometry.hitTestBody(at: tinyCenter, for: tinyRect, in: sel) == true)
+
+        // 6. Overhanging left-anchored text that extends into selection still intersects selection
+        let leftOverhangText = AnnotationElement(
+            tool: .text,
+            startNormalized: CGPoint(x: -0.35, y: 0.5),
+            endNormalized: CGPoint(x: -0.35, y: 0.5),
+            text: "A very long annotation line extending into the crop region",
+            fontSize: 20
+        )
+        #expect(AnnotationGeometry.intersectsSelection(leftOverhangText, selectionSize: CGSize(width: 400, height: 300)) == true)
+
+        // 7. Resetting top-level networkProxy back to .system + "" does NOT revive stale legacy translation proxy
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("oclix-audit-proxy-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let store = SharedConfigStore(baseDirectory: tmpDir, secretStore: InMemorySecretStore())
+        var s = OclixSettings()
+        s.translation.onlineConfig.proxyMode = .custom
+        s.translation.onlineConfig.customProxyURL = "http://127.0.0.1:7890"
+        s.networkProxy = NetworkProxyConfig(mode: .system, customProxyURL: "")
+        try store.saveSettings(s)
+        let reloaded = store.loadSettings()
+        #expect(reloaded.networkProxy.mode == .system)
+        #expect(reloaded.networkProxy.customProxyURL == "")
+        #expect(reloaded.translation.onlineConfig.proxyMode == .system)
+        #expect(reloaded.translation.onlineConfig.customProxyURL == "")
+
+        // 8. Backup import strips custom updateMirrorPrefix as well
+        var backupSource = OclixSettings()
+        backupSource.updateMirrorPrefix = "https://untrusted.example.com/"
+        let backupData = try store.exportBackupData(settings: backupSource, vocabulary: [])
+        let imported = try store.importBackupData(backupData, sanitizeHighRiskActions: true)
+        #expect(imported.settings.updateMirrorPrefix == "")
+
+        // 9. Real user home directory resolution works consistently and preset-du avoids zsh glob NOMATCH
+        let realHome = ProtectedPathPolicy.realUserHomeDirectory()
+        #expect(realHome.hasPrefix("/"))
+        #expect(ProtectedPathPolicy.isProtectedSystemPath(URL(fileURLWithPath: "\(realHome)/Library")) == true)
+        let duPreset = PresetCatalog.shellActionPresets.first(where: { $0.id == "preset-du" })
+        #expect(duPreset?.script.contains("-hd 1") == true)
+        #expect(duPreset?.script.contains("/*") == false)
+    }
 }

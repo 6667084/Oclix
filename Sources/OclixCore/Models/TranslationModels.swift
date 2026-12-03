@@ -1,3 +1,4 @@
+import CFNetwork
 import Foundation
 
 public enum TranslationEngineKind: String, Codable, CaseIterable, Sendable, Identifiable {
@@ -73,6 +74,115 @@ public struct TranslationProxyEndpoint: Equatable, Hashable, Sendable {
         }
 
         return TranslationProxyEndpoint(scheme: scheme, host: rawHost, port: port)
+    }
+}
+
+public enum NetworkProxyError: LocalizedError, Sendable, Equatable {
+    case invalidAddress(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidAddress(let detail):
+            return detail
+        }
+    }
+}
+
+/// Global network proxy configuration shared by online translation engines (Google, DeepL, remote OpenAI)
+/// and one-click GitHub Releases auto-updates. Local loopback addresses automatically bypass proxies.
+public struct NetworkProxyConfig: Codable, Equatable, Hashable, Sendable {
+    public var mode: TranslationProxyMode
+    public var customProxyURL: String
+
+    public init(
+        mode: TranslationProxyMode = .system,
+        customProxyURL: String = ""
+    ) {
+        self.mode = mode
+        self.customProxyURL = customProxyURL
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case mode, customProxyURL
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mode = try c.decodeIfPresent(TranslationProxyMode.self, forKey: .mode) ?? .system
+        customProxyURL = try c.decodeIfPresent(String.self, forKey: .customProxyURL) ?? ""
+    }
+
+    public var cacheSignature: String {
+        switch mode {
+        case .system:
+            return "system"
+        case .direct:
+            return "direct"
+        case .custom:
+            if let parsed = TranslationProxyEndpoint.parse(customProxyURL) {
+                return "custom:\(parsed.normalizedURLString)"
+            }
+            return "custom:invalid:\(customProxyURL.trimmingCharacters(in: .whitespacesAndNewlines))"
+        }
+    }
+
+    /// Builds a `URLSessionConfiguration.connectionProxyDictionary` for the target host.
+    /// Returns `nil` when system proxy settings should be used; forces direct connection for loopback hosts.
+    public func buildCFNetworkProxyDictionary(forHost host: String? = nil) throws -> [AnyHashable: Any]? {
+        if let host, KeychainSecretStore.isLoopbackHost(host) {
+            return Self.directProxyDictionary()
+        }
+        switch mode {
+        case .system:
+            return nil
+        case .direct:
+            return Self.directProxyDictionary()
+        case .custom:
+            guard let ep = TranslationProxyEndpoint.parse(customProxyURL) else {
+                throw NetworkProxyError.invalidAddress(
+                    "Invalid proxy address. Use format http://127.0.0.1:7890 or socks5://127.0.0.1:1080."
+                )
+            }
+            let exceptions = ["localhost", "127.0.0.1", "::1", "*.local"]
+            switch ep.scheme {
+            case .http:
+                return [
+                    kCFNetworkProxiesHTTPEnable as String: 1,
+                    kCFNetworkProxiesHTTPProxy as String: ep.host,
+                    kCFNetworkProxiesHTTPPort as String: ep.port,
+                    kCFNetworkProxiesHTTPSEnable as String: 1,
+                    kCFNetworkProxiesHTTPSProxy as String: ep.host,
+                    kCFNetworkProxiesHTTPSPort as String: ep.port,
+                    kCFNetworkProxiesSOCKSEnable as String: 0,
+                    kCFNetworkProxiesProxyAutoConfigEnable as String: 0,
+                    kCFNetworkProxiesProxyAutoDiscoveryEnable as String: 0,
+                    kCFNetworkProxiesExcludeSimpleHostnames as String: 1,
+                    kCFNetworkProxiesExceptionsList as String: exceptions
+                ]
+            case .socks5:
+                return [
+                    kCFNetworkProxiesHTTPEnable as String: 0,
+                    kCFNetworkProxiesHTTPSEnable as String: 0,
+                    kCFNetworkProxiesSOCKSEnable as String: 1,
+                    kCFNetworkProxiesSOCKSProxy as String: ep.host,
+                    kCFNetworkProxiesSOCKSPort as String: ep.port,
+                    kCFNetworkProxiesProxyAutoConfigEnable as String: 0,
+                    kCFNetworkProxiesProxyAutoDiscoveryEnable as String: 0,
+                    kCFNetworkProxiesExcludeSimpleHostnames as String: 1,
+                    kCFNetworkProxiesExceptionsList as String: exceptions
+                ]
+            }
+        }
+    }
+
+    private static func directProxyDictionary() -> [AnyHashable: Any] {
+        [
+            kCFNetworkProxiesHTTPEnable as String: 0,
+            kCFNetworkProxiesHTTPSEnable as String: 0,
+            kCFNetworkProxiesSOCKSEnable as String: 0,
+            kCFNetworkProxiesProxyAutoConfigEnable as String: 0,
+            kCFNetworkProxiesProxyAutoDiscoveryEnable as String: 0
+        ]
     }
 }
 

@@ -67,7 +67,7 @@ public struct DashboardView: View {
         case .permissions:
             PermissionsView(coordinator: coordinator)
         case .general:
-            GeneralSettingsView(coordinator: coordinator)
+            GeneralSettingsView(coordinator: coordinator, router: router)
         case .rightClick:
             RightClickSettingsView(coordinator: coordinator)
         case .ocr:

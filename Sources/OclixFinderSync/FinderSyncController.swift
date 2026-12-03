@@ -179,6 +179,7 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
             && a.language == b.language
             && a.iconStyle == b.iconStyle
             && a.sectionOrder == b.sectionOrder
+            && a.disabledSections == b.disabledSections
             && a.enableOCRBridge == b.enableOCRBridge
             && a.enableTranslateBridge == b.enableTranslateBridge
             && a.externalApps == b.externalApps
@@ -186,6 +187,7 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
             && a.newFilePlacement == b.newFilePlacement
             && a.fileTemplates == b.fileTemplates
             && a.quickFoldersPlacement == b.quickFoldersPlacement
+            && a.quickFoldersScope == b.quickFoldersScope
             && a.quickFolders == b.quickFolders
             && a.customShellPlacement == b.customShellPlacement
             && a.customShellActions == b.customShellActions
@@ -277,14 +279,19 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
         let directoryPath = directoryURL?.path
 
         // Classify selected items: pure folders vs pure files vs mixed (packages like .app count as files)
+        let isSidebarMenu = (menuKind == .contextualMenuForSidebar)
+        let isContainerEmptySpaceMenu = (!hasExplicitItems && (menuKind == .contextualMenuForContainer || menuKind == .toolbarItemMenu))
         let folderCount = explicitItems.filter { Self.isRegularDirectory($0) }.count
         let allSelectedAreFolders = hasExplicitItems && folderCount == explicitItems.count
         let allSelectedAreFiles = hasExplicitItems && folderCount == 0
+        let hasProtectedSelection = hasExplicitItems && explicitItems.contains { ProtectedPathPolicy.isProtectedSystemPath($0) }
 
         let lang = snap.language
-        let hasVisualTargets = hasExplicitItems && explicitItems.contains {
-            Self.visualExtensions.contains($0.pathExtension.lowercased())
-        }
+        // Visual targets must be real image files (never a directory whose name happens to end with ".png")
+        let visualItems = hasExplicitItems
+            ? explicitItems.filter { !Self.isRegularDirectory($0) && Self.visualExtensions.contains($0.pathExtension.lowercased()) }
+            : []
+        let hasVisualTargets = !visualItems.isEmpty
 
         let topMenu = NSMenu(title: "Oclix")
         let subMenu = NSMenu(title: L10n.tr("rc.submenu_title", language: lang))
@@ -299,20 +306,19 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
 
         let openTargetPaths = containerTargets.map(\.path)
         let explicitPaths = explicitItems.map(\.path)
+        let disabledSectionSet = Set(snap.disabledSections)
 
-        for section in RightClickSectionKind.normalize(snap.sectionOrder) {
+        for section in RightClickSectionKind.normalize(snap.sectionOrder) where !disabledSectionSet.contains(section) {
             switch section {
             case .visualBridge:
-                // Visual OCR & Translate bridge items (explicitly selected images only)
+                // Visual OCR & Translate bridge items (explicitly selected image files only)
                 if hasVisualTargets {
-                    let visualPaths = explicitItems
-                        .filter { Self.visualExtensions.contains($0.pathExtension.lowercased()) }
-                        .map(\.path)
+                    let visualPaths = visualItems.map(\.path)
 
                     for cfg in snap.builtInActions where cfg.isEnabled {
                         if cfg.kind == .ocrImage && snap.enableOCRBridge {
                             addItem(makeActionItem(
-                                title: L10n.tr("rc.action.ocr_image", language: lang),
+                                title: cfg.resolvedDisplayTitle(language: lang),
                                 symbol: "text.viewfinder",
                                 command: .ocrFiles,
                                 targetPaths: visualPaths,
@@ -322,7 +328,7 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
                             ), placement: cfg.placement)
                         } else if cfg.kind == .translateImage && snap.enableTranslateBridge {
                             addItem(makeActionItem(
-                                title: L10n.tr("rc.action.translate_image", language: lang),
+                                title: cfg.resolvedDisplayTitle(language: lang),
                                 symbol: "translate",
                                 command: .translateFiles,
                                 targetPaths: visualPaths,
@@ -335,13 +341,19 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
                 }
 
             case .externalApps:
-                // External Apps (Open With) in user-defined order.
-                // When right-clicking empty folder background or folder-only selection, filter out pure file-only
-                // apps (such as Photoshop, Figma, Preview, TextEdit) that cannot meaningfully open a folder.
-                let isFolderOnlyContext = !hasExplicitItems || allSelectedAreFolders
+                // External Apps (Open With) in user-defined order with strict context matching:
+                // - Empty folder background / sidebar / pure folder selection: requires `showsInFolderContext`
+                // - Pure file selection: requires `showsInFileContext`
+                // - Mixed selection (both files & folders): requires BOTH capabilities so file-only apps never receive folders
+                let isPureFolderContext = !hasExplicitItems || allSelectedAreFolders
+                let isMixedFileAndFolderContext = hasExplicitItems && !allSelectedAreFolders && !allSelectedAreFiles
                 for app in snap.externalApps {
-                    if isFolderOnlyContext {
+                    if isSidebarMenu {
+                        guard app.showsInFolderContext, directoryPath != nil else { continue }
+                    } else if isPureFolderContext {
                         guard app.showsInFolderContext else { continue }
+                    } else if isMixedFileAndFolderContext {
+                        guard app.showsInFileContext && app.showsInFolderContext else { continue }
                     } else {
                         guard app.showsInFileContext else { continue }
                     }
@@ -359,8 +371,9 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
                 }
 
             case .newFile:
-                // New File Templates submenu (container / folder context) in user-defined order
-                if !snap.fileTemplates.isEmpty && directoryPath != nil {
+                // Strictly show "New File" ONLY on empty container background or toolbar menu —
+                // NEVER when right-clicking an existing folder, file, multi-selection, or sidebar item!
+                if isContainerEmptySpaceMenu && !snap.fileTemplates.isEmpty && directoryPath != nil {
                     let newFileParent = NSMenuItem(title: L10n.tr("rc.new_file", language: lang), action: nil, keyEquivalent: "")
                     applyIcon(to: newFileParent, symbol: "doc.badge.plus", appPath: nil, style: snap.iconStyle)
                     let tplMenu = NSMenu()
@@ -388,14 +401,15 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
                     case .copyPath:
                         // Only shown when right-clicking actual file(s) or folder(s); NEVER shown on empty container space!
                         if hasExplicitItems {
-                            let copyPathTitle: String
+                            let defaultKey: String
                             if allSelectedAreFolders {
-                                copyPathTitle = L10n.tr("rc.action.copy_folder_path", language: lang)
+                                defaultKey = "rc.action.copy_folder_path"
                             } else if allSelectedAreFiles {
-                                copyPathTitle = L10n.tr("rc.action.copy_file_path", language: lang)
+                                defaultKey = "rc.action.copy_file_path"
                             } else {
-                                copyPathTitle = L10n.tr("rc.action.copy_path", language: lang)
+                                defaultKey = "rc.action.copy_path"
                             }
+                            let copyPathTitle = cfg.resolvedDisplayTitle(language: lang, fallbackKey: defaultKey)
                             addItem(makeActionItem(
                                 title: copyPathTitle,
                                 symbol: cfg.kind.symbolName,
@@ -409,8 +423,9 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
 
                     case .copyFileName:
                         if hasExplicitItems {
+                            let defaultKey = allSelectedAreFolders ? "rc.action.copy_folder_name" : "rc.action.copy_filename"
                             addItem(makeActionItem(
-                                title: L10n.tr("rc.action.copy_filename", language: lang),
+                                title: cfg.resolvedDisplayTitle(language: lang, fallbackKey: defaultKey),
                                 symbol: cfg.kind.symbolName,
                                 command: .copyFileName,
                                 targetPaths: explicitPaths,
@@ -421,9 +436,9 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
                         }
 
                     case .toggleHidden:
-                        if hasExplicitItems {
+                        if hasExplicitItems && !hasProtectedSelection {
                             addItem(makeActionItem(
-                                title: L10n.tr("rc.action.toggle_hidden", language: lang),
+                                title: cfg.resolvedDisplayTitle(language: lang),
                                 symbol: cfg.kind.symbolName,
                                 command: .toggleHidden,
                                 targetPaths: explicitPaths,
@@ -434,9 +449,9 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
                         }
 
                     case .airDrop:
-                        if hasExplicitItems {
+                        if hasExplicitItems && !hasProtectedSelection {
                             addItem(makeActionItem(
-                                title: L10n.tr("rc.action.airdrop", language: lang),
+                                title: cfg.resolvedDisplayTitle(language: lang),
                                 symbol: cfg.kind.symbolName,
                                 command: .airDrop,
                                 targetPaths: explicitPaths,
@@ -447,10 +462,10 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
                         }
 
                     case .directDelete:
-                        // Strictly shown ONLY on explicitly selected items in an item menu; confirmation is always enforced by host.
-                        if hasExplicitItems {
+                        // Strictly shown ONLY on explicitly selected non-protected items; confirmation is always enforced by host.
+                        if hasExplicitItems && !hasProtectedSelection {
                             addItem(makeActionItem(
-                                title: L10n.tr("rc.action.direct_delete", language: lang),
+                                title: cfg.resolvedDisplayTitle(language: lang),
                                 symbol: cfg.kind.symbolName,
                                 command: .directDelete,
                                 targetPaths: explicitPaths,
@@ -466,8 +481,14 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
                 }
 
             case .quickFolders:
-                // Quick Access Folders in user-defined order
-                if !snap.quickFolders.isEmpty {
+                // Quick Access Folders filtered by user-configurable context scope (defaults to empty folder space / toolbar)
+                let showQuickFolders = !snap.quickFolders.isEmpty && snap.quickFoldersScope.matches(
+                    hasExplicitItems: hasExplicitItems,
+                    allSelectedAreFolders: allSelectedAreFolders,
+                    allSelectedAreFiles: allSelectedAreFiles,
+                    isSidebar: isSidebarMenu
+                )
+                if showQuickFolders {
                     let folderParent = NSMenuItem(title: L10n.tr("rc.quick_folders", language: lang), action: nil, keyEquivalent: "")
                     applyIcon(to: folderParent, symbol: "folder.badge.gearshape", appPath: nil, style: snap.iconStyle)
                     let fMenu = NSMenu()
@@ -488,19 +509,36 @@ final class OclixFinderSync: FIFinderSync, @unchecked Sendable {
                 }
 
             case .customShell:
-                // Custom Shell Actions in user-defined order
-                if !snap.customShellActions.isEmpty {
+                // Custom Shell Actions filtered per-action by user-configured context scope
+                let matchingShells = snap.customShellActions.filter { sh in
+                    let scope = sh.contextScope ?? .all
+                    return scope.matches(
+                        hasExplicitItems: hasExplicitItems,
+                        allSelectedAreFolders: allSelectedAreFolders,
+                        allSelectedAreFiles: allSelectedAreFiles,
+                        isSidebar: isSidebarMenu
+                    )
+                }
+                if !matchingShells.isEmpty {
                     let shellParent = NSMenuItem(title: L10n.tr("rc.custom_shell", language: lang), action: nil, keyEquivalent: "")
                     applyIcon(to: shellParent, symbol: "terminal", appPath: nil, style: snap.iconStyle)
                     let sMenu = NSMenu()
-                    for sh in snap.customShellActions {
+                    for sh in matchingShells {
+                        let effectiveDir: String?
+                        if (sh.contextScope == .foldersAndEmptySpace || sh.contextScope == .foldersOnly),
+                           allSelectedAreFolders,
+                           explicitItems.count == 1 {
+                            effectiveDir = explicitItems[0].path
+                        } else {
+                            effectiveDir = directoryPath
+                        }
                         sMenu.addItem(makeActionItem(
                             title: sh.title,
                             symbol: "chevron.right.square",
                             command: .runCustomShell,
                             itemId: sh.id,
                             targetPaths: openTargetPaths,
-                            directoryPath: directoryPath,
+                            directoryPath: effectiveDir,
                             isFromItemSelection: hasExplicitItems,
                             iconStyle: snap.iconStyle
                         ))

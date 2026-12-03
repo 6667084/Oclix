@@ -22,8 +22,8 @@ public enum AppRoute: String, CaseIterable, Identifiable, Sendable {
 
     public var id: String { rawValue }
 
-    public static let workspaceRoutes: [AppRoute] = [.overview, .history, .vocabulary, .permissions]
-    public static let settingsRoutes: [AppRoute] = [.general, .rightClick, .ocr, .translation, .shortcuts, .backup]
+    public static let workspaceRoutes: [AppRoute] = [.overview, .history, .vocabulary]
+    public static let settingsRoutes: [AppRoute] = [.general, .permissions, .rightClick, .translation, .ocr, .shortcuts, .backup]
 
     public var symbolName: String {
         switch self {
